@@ -152,7 +152,8 @@ function M.mount(hooks)
         }),
         f.file_picker("path", "文件、文件夹或快捷方式路径", {
           required = true,
-          placeholder = "点击选择文件或输入完整路径",
+          placeholder = "点击选择或输入完整路径",
+          directory = function(values) return values.kind == "folder" end,
           visible_when = function(values) return (values.kind or "url") ~= "url" end,
         }),
         f.select("group", "所属分组", {

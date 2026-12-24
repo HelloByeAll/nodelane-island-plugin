@@ -4,8 +4,8 @@
 
 ## 功能
 
-- **网址**：抓取页面声明的 `rel="icon"` / `apple-touch-icon` 图标，失败后回退到站点根目录 `/favicon.ico`；开启「在线图标服务兜底」时再尝试 DuckDuckGo 与 Google 的 favicon 接口。
-- **文件、文件夹、快捷方式与程序**：通过随包模块 `island.shortcuts`（`libs/island-shortcuts`）异步提取 Windows Shell 图标。
+- **网址**：抓取页面声明的 `rel="icon"` / `apple-touch-icon` 图标，失败后依次读取站点根目录 `/favicon.ico`、上级域名的 `/favicon.ico`；开启「在线图标服务兜底」时再尝试 DuckDuckGo 与 Google 的 favicon 接口。
+- **文件、文件夹、快捷方式与程序**：通过随包模块 `island.shortcuts`（`libs/island-shortcuts`）异步提取 Windows Shell 图标。编辑条目选择「文件夹」类型时，路径选择器切换为系统文件夹对话框。
 - **自定义图标**：每个条目可改用本地图片、图片网址或 Emoji；自定义来源失败时自动回退到自动图标。
 - **分组**：在偏好页管理分组与顺序；展开面板按分组翻页，每页 2 行（列数可在偏好页选择 4–6），最多显示 8 页。
 - **缓存**：自动图标与网址图标缓存在 `%LOCALAPPDATA%\Island\state\quick-shortcuts\icons\`，并在「外观与图标」页提供「清除并重取」。

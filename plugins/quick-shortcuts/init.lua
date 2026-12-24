@@ -3,11 +3,12 @@
 @id          quick-shortcuts
 @name        快捷打开
 @description 把常用网址、文件和快捷方式收进灵动岛，自动获取图标并支持自定义图标与分组
-@version     0.1.0
+@version     0.1.1
 @author      NodeLane
 @api         1
-@min_host    0.4.4
+@min_host    0.4.13
 @icon        quick-shortcuts.store/icon.png
+@tags        效率 快捷方式 文件夹 网址
 ==/IslandPlugin==
 
 ==Settings==
@@ -40,7 +41,7 @@ default = true
 [online_favicon]
 type = "toggle"
 label = "在线图标服务兜底"
-description = "网站自身没有可用图标时，再尝试 DuckDuckGo 与 Google 的图标服务。关闭后只读取站点自身图标。"
+description = "网站自身没有可用图标时，先读取上级域名的 favicon，再尝试 DuckDuckGo 与 Google 的图标服务。关闭后只读取站点自身与上级域名图标。"
 default = true
 ==/Settings==
 

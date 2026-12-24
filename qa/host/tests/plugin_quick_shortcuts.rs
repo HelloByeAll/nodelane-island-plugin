@@ -276,7 +276,56 @@ fn preferences_add_item_and_group_through_entities() {
     assert_eq!(item["icon_emoji"].as_str(), Some("🚀"));
     assert!(item["id"].as_str().is_some_and(|id| !id.is_empty()));
 
+    // 添加文件夹条目时，路径字段切换为系统文件夹选择器
+    assert!(session.action(add_item.on_click.clone(), None));
+    let draft = prefs::page(&session);
+    let edit = forms::change(
+        &session,
+        forms::rows(&draft),
+        "名称",
+        island_core::prefs::SettingValue::String("项目文件夹".into()),
+    );
+    let edit = forms::change(
+        &session,
+        forms::rows(&edit),
+        "类型",
+        island_core::prefs::SettingValue::String("folder".into()),
+    );
+    let path_label = "文件、文件夹或快捷方式路径";
+    let field = forms::rows(&edit)
+        .iter()
+        .find_map(|node| match node.content() {
+            PrefsNode::Input {
+                label: Some(label),
+                field,
+                ..
+            } if label == path_label => Some(field),
+            _ => None,
+        });
+    assert!(matches!(
+        field,
+        Some(island_core::prefs::PrefsInput::FilePicker {
+            directory: true,
+            ..
+        })
+    ));
+    let edit = forms::change(
+        &session,
+        forms::rows(&edit),
+        path_label,
+        island_core::prefs::SettingValue::String(r"C:\Users\asus\项目 文件夹".into()),
+    );
+    forms::press(&session, &edit, "保存");
+    let committed = writes
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("expected committed folder item draft");
+    let folder = &committed.settings["items"][1];
+    assert_eq!(folder["name"].as_str(), Some("项目文件夹"));
+    assert_eq!(folder["kind"].as_str(), Some("folder"));
+    assert_eq!(folder["path"].as_str(), Some(r"C:\Users\asus\项目 文件夹"));
+
     // 分组页签添加分组
+    let saved = prefs::page(&session);
     let add_group = saved.tabs[1]
         .children
         .iter()

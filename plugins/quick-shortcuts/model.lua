@@ -65,17 +65,38 @@ local function clean_path(value)
   return text
 end
 
+-- 与宿主 HTTP 校验一致：含空白、控制字符、反斜杠、用户信息或非法端口的地址直接拒绝，
+-- 避免异步请求在解析参数时抛出错误、中断整次同步。
+local function http_url_ok(url)
+  if type(url) ~= "string" or #url < 10 or #url > 2048 then return false end
+  if url:find("[\\%s%c]") then return false end
+  local rest = url:match("^[hH][tT][tT][pP][sS]?://(.+)$")
+  if not rest then return false end
+  local authority = rest:match("^([^/?#]+)")
+  if not authority or authority == "" or authority:find("@", 1, true) then return false end
+  local host, port
+  if authority:sub(1, 1) == "[" then
+    host, port = authority:match("^(%[[^%]]+%])(.*)$")
+  else
+    host, port = authority:match("^([^:]+)(.*)$")
+    if host and host:find("[<>\"{}|^`%%%[%]]") then return false end
+  end
+  if not host or host == "" then return false end
+  if port ~= "" then
+    local digits = port:match("^:(%d+)$")
+    local number = digits and tonumber(digits)
+    if not number or number < 1 or number > 65535 then return false end
+  end
+  return true
+end
+
 local function normalize_url(raw)
   local text = clean_line(raw)
   if text == "" then return nil end
   if not text:match("^[%a][%w+.-]*://") then
     text = "https://" .. text:gsub("^/+", "")
   end
-  if #text > 2048 then return nil end
-  local rest = text:match("^[hH][tT][tT][pP][sS]?://(.+)$")
-  if not rest then return nil end
-  local host = rest:match("^([^/?#]+)")
-  if not host or host == "" or host:find("%s") then return nil end
+  if not http_url_ok(text) then return nil end
   return text
 end
 M.normalize_url = normalize_url
@@ -229,12 +250,12 @@ end
 local function start_http(opts, handler)
   if state.closed then return nil end
   local entry = {}
-  local cancel = http.request_async(opts, function(reply, err)
+  local ok, cancel = pcall(http.request_async, opts, function(reply, err)
     state.requests[entry] = nil
     if state.closed then return end
     handler(reply, err)
   end)
-  if not cancel then return nil end
+  if not ok or not cancel then return nil end
   entry.cancel = cancel
   state.requests[entry] = true
   return entry
@@ -273,11 +294,19 @@ local function split_origin(url)
   local scheme, rest = url:match("^([%a][%w+.-]*)://(.+)$")
   if not scheme then return nil end
   scheme = scheme:lower()
-  local hostport = rest:match("^([^/?#]+)")
-  if not hostport or hostport == "" then return nil end
-  hostport = hostport:gsub("^[^@]*@", "")
-  if hostport == "" then return nil end
-  return scheme .. "://" .. hostport, hostport, scheme
+  local authority = rest:match("^([^/?#]+)")
+  if not authority or authority == "" then return nil end
+  authority = authority:gsub("^[^@]*@", "")
+  if authority == "" then return nil end
+  local hostname = authority
+  if authority:sub(1, 1) == "[" then
+    hostname = authority:match("^(%[[^%]]+%])") or authority
+  else
+    hostname = authority:gsub(":%d*$", "")
+  end
+  hostname = hostname:lower()
+  if hostname == "" then return nil end
+  return scheme .. "://" .. authority, hostname, scheme
 end
 
 local function decode_entities(text)
@@ -357,7 +386,7 @@ local fetch_favicon
 local start_resolve
 
 fetch_image = function(url, gen, done)
-  if type(url) ~= "string" or #url > 2048 or not url:match("^[hH][tT][tT][pP][sS]?://[^%s]+$") then
+  if not http_url_ok(url) then
     done(nil, "invalid")
     return
   end
@@ -372,6 +401,67 @@ fetch_image = function(url, gen, done)
   if not started then done(nil, "unavailable") end
 end
 
+-- 依次尝试候选图片地址，命中第一个有效图片后结束。
+local function try_images(list, gen, done)
+  local function alive()
+    return not state.closed and gen == state.generation
+  end
+  local index = 1
+  local function step()
+    if not alive() then return end
+    if index > #list then
+      done(nil)
+      return
+    end
+    local url = list[index]
+    index = index + 1
+    fetch_image(url, gen, function(bytes)
+      if not alive() then return end
+      if bytes then done(bytes) else step() end
+    end)
+  end
+  step()
+end
+
+local SECOND_LEVEL = {}
+for suffix in ([[ac.cn com.cn edu.cn gov.cn net.cn org.cn ac.uk co.uk gov.uk org.uk ac.jp co.jp ne.jp or.jp
+  com.au net.au org.au com.hk edu.hk com.tw edu.tw com.sg com.br co.kr co.in co.nz com.mx co.za com.tr com.vn
+  co.id co.th com.my com.ph com.ua com.ar com.co]]):gmatch("%S+") do
+  SECOND_LEVEL[suffix] = true
+end
+
+-- 子域名站点常不单独部署 favicon，例如 learn.example.edu.cn 的图标位于 www.example.edu.cn。
+local function parent_hosts(host)
+  local out = {}
+  local name = host:gsub("%.$", "")
+  if name:find(":", 1, true) or name:match("^%d+%.%d+%.%d+%.%d+$") then return out end
+  local labels = {}
+  for label in name:gmatch("[^%.]+") do labels[#labels + 1] = label end
+  for drop = 1, math.min(#labels - 2, 2) do
+    local parent = {}
+    for i = drop + 1, #labels do parent[#parent + 1] = labels[i] end
+    local candidate = table.concat(parent, ".")
+    if candidate ~= name and not SECOND_LEVEL[candidate] then
+      out[#out + 1] = candidate
+    end
+  end
+  return out
+end
+
+local function parent_favicons(scheme, host)
+  local list = {}
+  for _, name in ipairs(parent_hosts(host)) do
+    local bare = name:gsub("^www%.", "")
+    list[#list + 1] = scheme .. "://" .. bare .. "/favicon.ico"
+    if bare == name then
+      list[#list + 1] = scheme .. "://www." .. bare .. "/favicon.ico"
+    else
+      list[#list + 1] = scheme .. "://" .. name .. "/favicon.ico"
+    end
+  end
+  return list
+end
+
 fetch_favicon = function(url, gen, done)
   local origin, host, scheme = split_origin(url)
   if not origin then
@@ -384,42 +474,55 @@ fetch_favicon = function(url, gen, done)
   local function finish(bytes, err)
     if alive() then done(bytes, err) end
   end
-  local function try_list(list, index, after)
-    if not alive() then return end
-    if index > #list then
-      after()
-      return
-    end
-    fetch_image(list[index], gen, function(bytes)
-      if not alive() then return end
-      if bytes then
-        finish(bytes)
-      else
-        try_list(list, index + 1, after)
+  local seen = {}
+  local function unique(list)
+    local out = {}
+    for i = 1, #list do
+      local value = list[i]
+      if value and not seen[value] then
+        seen[value] = true
+        out[#out + 1] = value
       end
-    end)
+    end
+    return out
   end
-  local function try_fallback()
+  local function declared(ref, next_step)
+    if not alive() then return end
+    local started = http_get(ref, 7000, "text/html,application/xhtml+xml,*/*;q=0.8", function(body, err)
+      if not alive() then return end
+      local candidates = {}
+      if body and not err and #body > 0 and #body <= MAX_HTML_BYTES then
+        candidates = html_icon_candidates(body, origin, scheme)
+      end
+      try_images(unique(candidates), gen, function(bytes)
+        if not alive() then return end
+        if bytes then finish(bytes) else next_step() end
+      end)
+    end)
+    if not started then next_step() end
+  end
+  local function rest()
     if not alive() then return end
     local list = { origin .. "/favicon.ico" }
+    local parents = parent_favicons(scheme, host)
+    for i = 1, #parents do list[#list + 1] = parents[i] end
     if state.online_favicon then
       list[#list + 1] = "https://icons.duckduckgo.com/ip3/" .. host .. ".ico"
       list[#list + 1] = "https://www.google.com/s2/favicons?domain=" .. url_encode(host) .. "&sz=64"
     end
-    try_list(list, 1, function()
-      finish(nil, "unavailable")
+    try_images(unique(list), gen, function(bytes)
+      if bytes then finish(bytes) else finish(nil, "unavailable") end
     end)
   end
-  local started = http_get(url, 7000, "text/html,application/xhtml+xml,*/*;q=0.8", function(body, err)
+  declared(url, function()
     if not alive() then return end
-    if not body or err or #body == 0 or #body > MAX_HTML_BYTES then
-      try_fallback()
-      return
+    -- 深层页面可能没有声明图标，再读取站点首页；条目本身就是首页时不重复请求。
+    if url == origin or url == origin .. "/" then
+      rest()
+    else
+      declared(origin .. "/", rest)
     end
-    local candidates = html_icon_candidates(body, origin, scheme)
-    try_list(candidates, 1, try_fallback)
   end)
-  if not started then try_fallback() end
 end
 
 resolve_auto = function(item, sig, entry, token, gen, save)
@@ -444,11 +547,13 @@ resolve_auto = function(item, sig, entry, token, gen, save)
     end)
     return
   end
-  if shortcuts.path_kind(item.target) == "missing" then
+  local ok_kind, kind = pcall(shortcuts.path_kind, item.target)
+  if not ok_kind then failed("unavailable"); return end
+  if kind == "missing" then
     failed("missing")
     return
   end
-  local requested = shortcuts.icon(item.target, function(result)
+  local ok_call, requested = pcall(shortcuts.icon, item.target, function(result)
     if not current() then return end
     if result and result.icon then
       ok(result.icon)
@@ -456,7 +561,7 @@ resolve_auto = function(item, sig, entry, token, gen, save)
       failed(result and result.error or "unavailable")
     end
   end)
-  if not requested then failed("unavailable") end
+  if not ok_call or not requested then failed("unavailable") end
 end
 
 start_resolve = function(item, mode, value, sig, entry, gen)
@@ -571,7 +676,7 @@ function M.sync(settings)
   state.generation = state.generation + 1
   local gen = state.generation
   local previous = state.cache
-  local cache = {}
+  local cache, pending = {}, {}
   for _, item in ipairs(items) do
     local mode, value = effective_icon(item)
     local sig = signature(item, mode, value)
@@ -582,10 +687,15 @@ function M.sync(settings)
     else
       local entry = { sig = sig, status = "loading", gen = gen }
       cache[item.id] = entry
-      start_resolve(item, mode, value, sig, entry, gen)
+      pending[#pending + 1] = { item = item, mode = mode, value = value, sig = sig, entry = entry }
     end
   end
+  -- 先发布新缓存再开始解析：同步失败的结果也能被 current() 找到对应条目。
   state.cache = cache
+  for i = 1, #pending do
+    local job = pending[i]
+    start_resolve(job.item, job.mode, job.value, job.sig, job.entry, gen)
+  end
   state.syncing = false
   bump()
 end
