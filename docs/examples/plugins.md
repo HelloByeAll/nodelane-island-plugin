@@ -10,7 +10,7 @@
 | [`devices`](../modules/system.md) | `island/devices.dll` | 宿主 0.4.12 起。「显示与设备」常驻显示蓝牙与 2.4G 无线外设电量，充电时显示闪电和流光。展开时电量环和读数移入对应设备行；超过四台时移入固定顶栏，下方分页浏览。支持单设备显示开关、自动与手动刷新、预警与告警阈值、颜色和电量提示 |
 | [`dock-avoidance`](../modules/obstacles.md) | `island/obstacles.dll` | 宿主 0.4.13 起。顶部和右侧胶囊自动避开标题栏按钮、Chrome / Edge / 360 标签栏操作区及 WPS 标签页和工具栏。可分别开关应用避让，调整安全间距和归位延迟 |
 | [`fluxdown`](fluxdown.md) | `fluxdown.store/NOTICE.txt` | 宿主 0.4.9 起。查看本机 FluxDown 下载任务、分段进度、速度和剩余时间，接收完成或失败提醒。启用本机管理 API 后可逐个暂停、继续 |
-| [`football`](../football.md) | `island/json.dll` | 宿主 0.4.12 起。查看西甲赛程与比分，关注球队或预约单场，接收赛前和改期提醒，可隐藏比分防剧透 |
+| [`football`](../football.md) | `island/json.dll` | 宿主 0.4.13 起。切换英超、西甲、德甲、意甲和法甲，同屏看赛程、比分与技术统计，跨联赛关注球队、预约提醒或隐藏比分 |
 | [`ime`](#输入法指示) | `island/ime.dll` | 宿主 0.4.2 起。自选中英、大小写、全半角与标点的顺序、布局和样式，展开可切换四项状态并打开系统语言设置 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.7 起。合并多个 IMAP 收件箱近 3 天的邮件，可在岛上通过 SMTP 写信、回复和转发。默认只显示未读并同步已读，点 × 仅在本机关闭通知。可开启「只显示验证码」或关闭「只显示未读」 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`island/apps.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 宿主 0.4.7 起。系统播控、打开 QQ 音乐和汽水音乐、网易云红心、进度跳转、封面配色、收起态与整页同步歌词、系统主音量 |
