@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 电脑定位或手动选城，查看实况、逐时和未来 6 天预报。可单独订阅多地气象预警，在岛上阅读正文和防御指南。
-@version     0.4.6
+@description 电脑定位、搜索地名或输入经纬度，查看实况、逐时和未来 6 天预报。可单独订阅多地气象预警，在岛上阅读正文和防御指南。
+@version     0.5.0
 @author      NodeLane
 @api         1
 @min_host    0.4.13
@@ -51,7 +51,7 @@ local ui, p = island.ui, require "island.presentation"
 local warnings = require "warnings"
 local color, gap = p.color, p.gap
 local sky_blue, gold, ice = "#85D9FF", "#FFD479", "#D9F2FF"
-local act, refresh, activate
+local act, refresh, activate, providers
 local cache = {}
 local conditions = {
     [0] = "晴", [1] = "晴间少云", [2] = "多云", [3] = "阴", [5] = "霾", [6] = "浮尘", [7] = "扬沙",
@@ -94,9 +94,19 @@ local function moon(g, x, y, r)
     g:fill(points, { color = ice })
 end
 
--- 图标共用 64×64 坐标系，同一云底高度只需一支渐变画刷。
+local function wind(g)
+    local pen = { color = sky_blue, width = 1.4 }
+    g:line(2, 5, 9, 5, pen)
+    g:arc(9, 3, 2, 90, -250, pen)
+    g:line(1, 8, 12, 8, pen)
+    g:arc(12, 10, 2, -90, 245, pen)
+    g:line(4, 11, 7, 11, pen)
+end
+
+-- 天空图标共用 64×64 坐标系，同一云底高度只需一支渐变画刷。
 local cloud_brushes = {}
 local function icon(kind, day, size, key)
+    if kind == "wind" then return ui.canvas(16, 14, wind, { key = key, frame = { w = size, h = size * 7 / 8 } }) end
     return ui.canvas(64, 64, function(g)
         if kind == "clear" or kind == "cloud" then
             local x, y, r = 22, 20, 12
@@ -443,7 +453,7 @@ local function decode_meteo(data)
     local s = {
         at = time, day = c.is_day == 1, kind = scene(c.weather_code),
         weather = conditions[c.weather_code] or "天气未知", temperature = temperature,
-        feels = degrees(c.apparent_temperature) or "—",
+        feels = degrees(c.apparent_temperature),
         sunrise = clock(today(daily.sunrise)), sunset = clock(today(daily.sunset)), uv = number(c.uv_index, 0, 100),
         wind = velocity == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
         speed = velocity, extra = "阵风", extra_value = speed(number(c.wind_gusts_10m, 0, 200)),
@@ -508,7 +518,7 @@ local function decode_stoeaves(realtime, hourly, daily)
     -- 和风风速是 km/h，统一换算为 m/s；能见度已是 km。
     local velocity, pressure = number(tonumber(c.windSpeed), 0, 720), number(tonumber(c.pressure), 0, 1200)
     local s = {
-        at = at, temperature = temperature, feels = degrees(tonumber(c.feelsLike)) or "—",
+        at = at, temperature = temperature, feels = degrees(tonumber(c.feelsLike)),
         weather = label(c.text) or "天气未知", wind = velocity == 0 and "静风" or label(c.windDir),
         speed = velocity and velocity / 3.6, extra = "气压", extra_value = pressure and ("%.0f hPa"):format(pressure),
         humidity = number(tonumber(c.humidity), 0, 100), visibility = number(tonumber(c.vis), 0, 1000),
@@ -601,25 +611,29 @@ local function day_part(at, sunrise, sunset)
     return hour ~= nil and hour >= 6 and hour < 18 or false
 end
 
-local function xiaomi_hours(source, full, sunrise, sunset)
+local function xiaomi_hours(source, sunrise, sunset)
     local box = type(source) == "table" and source.temperature or nil
     if type(box) ~= "table" then return {} end
     local start = clock(box.pubTime)
     local temps = xiaomi_values(source, "temperature")
     if not start or #temps == 0 then return {} end
     local weathers = xiaomi_values(source, "weather")
-    local chances = full and xiaomi_values(source, "precipitationProbability") or {}
-    local winds = full and xiaomi_values(source, "wind") or {}
+    local chances = xiaomi_values(source, "precipitationProbability")
+    local winds = xiaomi_values(source, "wind")
     local start_hour, start_minute = tonumber(start:sub(1, 2)), tonumber(start:sub(4, 5))
     if not start_hour or not start_minute then return {} end
-    local rows = {}
+    local rows, date = {}, date_only(box.pubTime)
     for i = 1, math.min(#temps, 6) do
         local wind = type(winds[i]) == "table" and winds[i] or nil
-        local at = wind and clock(wind.datetime)
-            or ("%02d:%02d"):format((start_hour + i - 1) % 24, start_minute)
+        if start_hour + i - 1 == 24 then date = add_days(date, 1) end
+        local at = ("%02d:%02d"):format((start_hour + i - 1) % 24, start_minute)
         local code = xiaomi_code(weathers[i])
+        -- 风速和温度可能不同步，不能用风的时间覆盖温度列。小米风速由 km/h 换算为 m/s。
+        local kmh = wind and date_only(wind.datetime) == date and clock(wind.datetime) == at
+            and number(xiaomi_number(wind.speed), 0, 720)
         rows[#rows + 1] = {
             at = at, chance = xiaomi_percent(chances[i]),
+            speed = kmh and kmh / 3.6,
             temperature = celsius(xiaomi_number(temps[i])), kind = scene(code),
             day = day_part(at, sunrise, sunset),
         }
@@ -663,11 +677,6 @@ local function decode_xiaomi(all, hourly)
             break
         end
     end
-    if not sunrise and count >= 1 then
-        local row = type(d_temps[1]) == "table" and d_temps[1] or {}
-        sunrise, sunset = sun_of(1)
-        high, low = xiaomi_number(row.from), xiaomi_number(row.to)
-    end
     local wind = type(c.wind) == "table" and c.wind or {}
     local direction = type(wind.direction) == "table" and xiaomi_number(wind.direction.value) or nil
     local kmh = type(wind.speed) == "table" and xiaomi_number(wind.speed.value) or nil
@@ -683,15 +692,20 @@ local function decode_xiaomi(all, hourly)
     local s = {
         at = at, day = day, kind = scene(code),
         weather = conditions[code] or "天气未知", temperature = temperature,
-        feels = degrees(value("feelsLike")) or "—",
+        feels = degrees(value("feelsLike")),
         sunrise = sunrise, sunset = sunset, uv = uv, uv_label = "今日紫外线",
         wind = kmh == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
         speed = speed, extra = "气压", extra_value = pressure and ("%.0f hPa"):format(pressure),
         humidity = humidity, visibility = visibility,
     }
     set_range(s, temp, low, high)
-    local hours = xiaomi_hours(hourly, true, sunrise, sunset)
-    if #hours == 0 then hours = xiaomi_hours(all.forecastHourly, false, sunrise, sunset) end
+    -- 小米有时返回空能见度，优先用同日发布的空气质量指数补位。
+    local air = all.aqi
+    if not visibility and type(air) == "table" and date_only(air.pubTime) == start_date and clock(air.pubTime) then
+        s.aqi = number(xiaomi_number(air.aqi), 0, 500)
+    end
+    local hours = xiaomi_hours(hourly, sunrise, sunset)
+    if #hours == 0 then hours = xiaomi_hours(all.forecastHourly, sunrise, sunset) end
     if #hours > 0 then s.hours = hours end
     local days = {}
     for i = 1, count do
@@ -721,16 +735,11 @@ local function metric(value, tint)
     return ui.text(value, { style = "metric", color = tint or color.primary, transition = "numeric" })
 end
 
-local function reading(label, value)
-    return ui.vstack { frame = { w = "fill" }, spacing = gap.inline,
-        caption(label), metric(value or "—") }
-end
-
 local function temperature_range(d)
     local function row(label, value, tint)
         return ui.hstack { frame = { w = "fill" }, caption(label, tint), ui.spacer(), metric(value or "—") }
     end
-    return ui.hstack { spacing = gap.controls, frame = { w = 84 },
+    return ui.hstack { spacing = gap.inline, frame = { w = 78 },
         ui.vstack { spacing = gap.inline, frame = { w = "fill" },
             row("最高", d.high, gold), row("最低", d.low, sky_blue) },
         d.position and ui.canvas(8, 38, function(g)
@@ -740,6 +749,40 @@ local function temperature_range(d)
             disc(g, 4, y, 4, "#10243F")
             disc(g, 4, y, 2.75, color.primary)
         end, { key = "range", shrink = false }) or nil,
+    }
+end
+
+-- 四项实况固定在预报上方。用数据本身决定第四项，故障回退时也能跟随实际来源。
+local function observations(d)
+    local function reading(name, value, draw)
+        return ui.vstack { spacing = 3, frame = { w = "fill" },
+            ui.hstack { spacing = 4, ui.canvas(16, 14, draw), caption(name) },
+            metric(value or "—") }
+    end
+    local pen = { color = sky_blue, width = 1.4 }
+    local function gauge(g)
+        g:arc(8, 8, 5.8, 150, 240, pen)
+        g:line(8, 9, 11, 5, pen)
+        disc(g, 8, 9, 1.5, sky_blue)
+    end
+    return ui.zstack { key = "observations", frame = { w = "fill", h = 48 },
+        ui.canvas(512, 48, function(g)
+            g:rect(0, 0, 512, 48, { corner = 16, color = "#DBF2FF13" })
+            for x = 128, 384, 128 do g:line(x, 12, x, 36, { color = "#DBF2FF29", width = 1 }) end
+        end, { frame = { w = "fill" } }),
+        ui.hstack { frame = { w = "fill" },
+            reading(d.wind or "风速", speed(d.speed), wind),
+            reading("相对湿度", d.humidity and ("%.0f%%"):format(d.humidity), function(g)
+                g:bezier({{8, 1}, {-6, 16}, {22, 16}, {8, 1}}, pen)
+            end),
+            d.aqi and reading("空气质量", ("AQI %.0f"):format(d.aqi), function(g)
+                for i = 1, 3 do g:rect(i * 4 - 1, 13 - 4 * i, 2, 4 * i, { corner = 1, color = sky_blue }) end
+            end) or reading("能见度", d.visibility and ("%.1f km"):format(d.visibility), function(g)
+                g:bezier({{1, 7}, {5, 1}, {11, 1}, {15, 7}}, pen)
+                g:bezier({{1, 7}, {5, 13}, {11, 13}, {15, 7}}, pen)
+                disc(g, 8, 7, 2, sky_blue)
+            end),
+            reading(d.extra, d.extra_value, d.extra == "阵风" and wind or gauge) },
     }
 end
 
@@ -753,21 +796,25 @@ local function trend(series, daily)
             if t then low, high = math.min(low, t), math.max(high, t) end
         end
     end
-    return ui.canvas(348, 28, function(g)
-        local step = 348 / #series
+    return ui.canvas(420, 36, function(g)
+        local step = 420 / #series
+        for i = 1, #series do
+            local x = (i - 0.5) * step
+            g:line(x, 0, x, 36, { color = "#D9F2FF25", width = 1 })
+        end
         for _, field in ipairs(fields) do
             local tint = field == "low" and sky_blue or gold
             local prev
             for i, item in ipairs(series) do
                 local t = item[field]
                 local x = (i - 0.5) * step
-                local y = t and (high == low and 14 or 4 + 20 * (high - t) / (high - low))
+                local y = t and (high == low and 18 or 5 + 26 * (high - t) / (high - low))
                 -- 相邻点之间用水平切线，避免曲线超出预报范围；缺测处断开。
                 if prev and y then
                     local mid = x - step / 2
-                    g:bezier({{x - step, prev}, {mid, prev}, {mid, y}, {x, y}}, { width = 1.6, color = tint })
+                    g:bezier({{x - step, prev}, {mid, prev}, {mid, y}, {x, y}}, { width = 2, color = tint })
                 end
-                if y then disc(g, x, y, 2.5, tint) end
+                if y then disc(g, x, y, 3, tint) end
                 prev = y
             end
         end
@@ -778,30 +825,37 @@ local function chart(d, daily)
     local series = d[daily and "days" or "hours"]
     if not series then return ui.text((daily and "逐日" or "逐时") .. "预报暂不可用，请刷新") end
     local top, bottom = { frame = { w = "fill" } }, { frame = { w = "fill" } }
-    local has_amount = series.amount_label ~= nil
+    -- 整行没有读数就省略；单个时段缺测则在原列占位。零降水也是有效数据。
+    local chance, amount, wind
+    for _, item in ipairs(series) do
+        chance, amount, wind = chance or item.chance, amount or item.amount, wind or item.speed
+    end
+    local last_label = amount and series.amount_label or wind and "风速 m/s" or daily and chance and "降水概率"
     local function column(at, sky, first, second, last)
         local header = #top == 0
         local frame = { w = header and 60 or "fill" }
-        top[#top + 1] = ui.vstack { frame = frame, shrink = not header, spacing = 3,
+        top[#top + 1] = ui.vstack { frame = frame, shrink = not header, spacing = 4,
             caption(at), sky, metric(first, gold) }
-        bottom[#bottom + 1] = ui.vstack { frame = frame, shrink = not header, spacing = 3,
-            metric(second, sky_blue), last and caption(last) or nil }
+        bottom[#bottom + 1] = ui.vstack { frame = frame, shrink = not header, spacing = 4,
+            second and metric(second, sky_blue) or nil, last and caption(last) or nil }
     end
-    local weather = ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } })
-    -- 小米天气没有逐时降水量，逐时表只保留四列；逐日末列改用降水概率。
-    if daily then column("当地日期", weather, "最高气温", "最低气温", has_amount and series.amount_label or "降水概率")
-    else column("当地时间", weather, "气温", "降水概率", has_amount and series.amount_label or nil) end
+    local weather = ui.text("天气", { style = "caption", color = ice, frame = { h = 26 } })
+    if daily then column("当地日期", weather, "最高气温", "最低气温", last_label)
+    else column("当地时间", weather, "气温", chance and "降水概率", last_label) end
     for i, item in ipairs(series) do
-        local sky = item.kind ~= "unknown" and icon(item.kind, item.day, 22, (daily and "day:" or "hour:") .. i)
-            or ui.text("—", { frame = { h = 22 } })
-        local chance = item.chance and ("%.0f%%"):format(item.chance) or "—"
-        local amount = item.amount and ("%.1f"):format(item.amount) or "—"
-        if daily then column(item.at, sky, degrees(item.high) or "—", degrees(item.low) or "—", has_amount and amount or chance)
-        else column(item.at, sky, degrees(item.temperature) or "—", chance, has_amount and amount or nil) end
+        local sky = item.kind ~= "unknown" and icon(item.kind, item.day, 26, (daily and "day:" or "hour:") .. i)
+            or ui.text("—", { frame = { h = 26 } })
+        local pop = item.chance and ("%.0f%%"):format(item.chance) or "—"
+        local value = item.amount or item.speed
+        local last
+        if amount or wind then last = value and ("%.1f"):format(value) or "—"
+        elseif daily and chance then last = pop end
+        if daily then column(item.at, sky, degrees(item.high) or "—", degrees(item.low) or "—", last)
+        else column(item.at, sky, degrees(item.temperature) or "—", chance and pop, last) end
     end
     -- 窄屏末列比行标题窄，右侧多留空，保证首末行读数中心仍在圆角按钮内。
-    return ui.vstack { frame = { w = "fill" }, padding = { left = 8, right = 16 }, spacing = 3,
-        ui.hstack(top), trend(series, daily), ui.hstack(bottom) }
+    return ui.vstack { frame = { w = "fill" }, padding = { left = 12, right = 26 }, spacing = 4,
+        ui.hstack(top), trend(series, daily), (daily or chance or last_label) and ui.hstack(bottom) or nil }
 end
 
 local function open(url)
@@ -812,14 +866,37 @@ local function open(url)
 end
 
 local function details(d)
+    local function minutes(time)
+        return tonumber(time:sub(1, 2)) * 60 + tonumber(time:sub(4, 5))
+    end
+    local duration, arc
+    -- 用同一天的当地日出日落和实况时间标记白昼进度；夜间不虚构太阳位置。
+    if d.sunrise and d.sunset and d.sunrise < d.sunset then
+        local start = minutes(d.sunrise)
+        duration = minutes(d.sunset) - start
+        local t = (minutes(d.at) - start) / duration
+        arc = ui.canvas(512, 64, function(g)
+            -- 两端对齐下方日出、日落列，亮点沿同一条二次贝塞尔曲线定位。
+            g:line(30, 56, 482, 56, { color = "#D9F2FF40", width = 1 })
+            g:bezier({{64, 56}, {256, -36}, {448, 56}}, { color = gold .. "B3", width = 2 })
+            for _, x in ipairs { 64, 448 } do disc(g, x, 56, 3, gold) end
+            if t >= 0 and t <= 1 then
+                local x, y = 64 + 384 * t, 56 - 184 * t * (1 - t)
+                disc(g, x, y, 10, gold .. "44")
+                disc(g, x, y, 6, gold)
+            end
+        end, { key = "daylight", frame = { w = "fill" } })
+    end
+    local function reading(label, value)
+        return ui.vstack { spacing = 5, frame = { w = "fill" }, caption(label), metric(value or "—") }
+    end
     return ui.vstack { spacing = 16, frame = { w = "fill" },
-        ui.hstack {
-            reading("风向", d.wind), reading("风速", speed(d.speed)), reading(d.extra, d.extra_value),
-            reading("相对湿度", d.humidity and ("%.0f%%"):format(d.humidity)) },
-        ui.hstack {
+        arc,
+        ui.hstack { frame = { w = "fill" },
+            reading("日出", d.sunrise),
+            duration and reading("白昼时长", ("%d时%02d分"):format(math.floor(duration / 60), duration % 60)) or nil,
             reading(d.uv_label or "紫外线指数", d.uv and ("%.1f"):format(d.uv)),
-            reading("能见度", d.visibility and ("%.1f km"):format(d.visibility)),
-            reading("日出", d.sunrise), reading("日落", d.sunset) },
+            reading("日落", d.sunset) },
     }
 end
 
@@ -847,13 +924,13 @@ local function city_page(s, first)
             current and caption("当前", sky_blue) or d and caption("上次 " .. d.at .. " · " .. d.temperature) or nil }
         rows[#rows + 1] = ui.button(row, function() activate(s.cities, i) end, {
             key = "city:" .. city.id, accessible_name = "查看" .. city.name .. (city.region or "") .. "天气",
-            frame = { w = "fill", h = p.size.control }, accent = current and "#85D9FF80" or "#FFFFFF40" })
+            frame = { w = "fill", h = 52 }, accent = current and "#85D9FF80" or "#FFFFFF40" })
     end
     return ui.vstack(rows)
 end
 
 local function footnote(symbol, text, action, opts)
-    opts.frame, opts.accent = { h = 26 }, "#FFFFFF38"
+    opts.frame, opts.accent = { h = 30 }, "#FFFFFF38"
     return ui.button(ui.hstack { spacing = gap.inline, padding = { x = gap.controls },
         ui.symbol(symbol, { size = 12, color = ice }), caption(text) }, action, opts)
 end
@@ -865,30 +942,39 @@ local function pages(s)
         act:set { details = not act.state.details }
     end, { key = (s.details and "forecast" or "details") .. revision,
         accessible_name = s.details and (s.daily and "查看未来6天预报" or "查看逐时预报") or "查看天气详情",
-        frame = { w = "fill", h = 128 }, accent = "#FFFFFF00" })
-        or ui.zstack { frame = { w = "fill", h = 128 },
+        frame = { w = "fill", h = 146 }, accent = "#FFFFFF00" })
+        or ui.zstack { frame = { w = "fill", h = 204 },
             ui.text(s.failed or "正在获取天气…") }
     local stamp = d and (s.failed and "上次 " .. d.at or d.at .. " 更新") or "重试"
     local update = footnote("Refresh", stamp, function() refresh(true) end,
         { key = "refresh" .. revision, accessible_name = "刷新天气", loading = s.loading, shrink = false })
-    local footer = { spacing = gap.inline, update }
-    if d and not s.details then
-        local label = s.daily and "逐时" or "未来6天"
-        footer[2] = ui.button(caption(label), function() act:set { daily = not s.daily } end, {
-            key = (s.daily and "hours" or "days") .. revision, accessible_name = "查看" .. label .. "预报",
-            frame = { w = 60, h = 26 }, accent = "#FFFFFF38", shrink = false })
+    local switch
+    if d then
+        local mode = s.details and "details" or s.daily and "days" or "hours"
+        switch = ui.segmented(mode, function(tab)
+            -- 从详情点回读数时仍回到上一次预报，不丢失逐日选择。
+            if tab == "details" then act:set { details = true }
+            else act:set { details = false, daily = tab == "days" } end
+        end, { key = "period" .. revision, color = sky_blue, frame = { w = 174, min_w = 120, h = 30 },
+            { key = "hours", label = "逐时" }, { key = "days", label = "六天" }, { key = "details", label = "详情" } })
     end
-    footer[#footer + 1] = ui.spacer()
+    local note
     if d and s.details then
         local source = d.source
-        footer[#footer + 1] = footnote("Globe", s.source_error and "见插件偏好" or source.name, function()
+        note = footnote("Globe", s.source_error and "见插件偏好" or source.name, function()
             if not open(source.url) then act:set { source_error = true } end
         end, { key = "source" .. revision, accessible_name = "打开天气数据来源 " .. source.name })
-    else
-        if #s.cities > 1 then footer[#footer + 1] = caption(d and "点开详情，滚动选城" or "滚动选城")
-        elseif d then footer[#footer + 1] = caption("点按预报看详情") end
+    elseif #s.cities > 1 then
+        note = caption("滚动选城")
+    elseif d then
+        note = caption(d.source.name)
     end
-    local home = ui.vstack { key = "overview", spacing = 4, frame = { w = "fill" }, body, ui.hstack(footer) }
+    -- 窄屏优先保留刷新时间和三个选项，允许长来源名称截断。
+    local footer = ui.hstack { frame = { w = "fill", h = 30 }, spacing = 5, shrink = false,
+        ui.hstack { frame = { min_w = 90 }, update, ui.spacer() }, switch,
+        ui.hstack { frame = { min_w = 50 }, layout_priority = 1, ui.spacer(), note } }
+    local home = ui.vstack { key = "overview", spacing = 10, frame = { w = "fill" },
+        d and observations(d) or nil, body, footer }
     if #s.cities == 1 then return home end
     -- 翻页只切换宿主预排的视图，不触发网络请求。点选城市再换分页器 Key，回首页并同步整片天空。
     local list = { key = "weather" .. revision, home }
@@ -898,15 +984,19 @@ local function pages(s)
     return ui.pager(list)
 end
 
+local panel = { tier = "xl", w = 560, h = 350 }
 local function view(s)
     local city, d = s.cities[s.index], s.data
+    -- 切换预报、预警列表和正文时共用外形，避免读一条消息反复缩放。
+    local bulletin = s.bulletin and warnings.bulletin(s, icon)
+    if bulletin then bulletin.size = panel end
     if not city then
         local empty = p.activity { size = "s", icon = "Location", color = sky_blue, title = "天气",
             subtitle = s.locating and "正在获取位置…" or "电脑定位或手动选城",
             status = ui.text(s.locating and "定位中" or "选城市"),
             trailing = s.signals and warnings.button(s) or ui.button(ui.text("添加城市"), island.open_settings,
                 { key = "add-city", accessible_name = "添加城市", accent = sky_blue, frame = { w = 88, h = 36 } }) }
-        if s.bulletin then empty.expanded = warnings.bulletin(s) end
+        if bulletin then empty.expanded = bulletin end
         return empty
     end
     local title = city.name
@@ -938,18 +1028,18 @@ local function view(s)
             leading = ui.hstack { frame = { w = "fit" }, spacing = gap.inline, small, temperature("metric"), badge },
             vertical = ui.vstack { spacing = 4, small, badge or d and temperature("caption") or ui.spinner() },
         }, minimal = small,
-        expanded = s.bulletin and warnings.bulletin(s) or {
-            size = "xl", header_height = 46, leading = sky(46), bottom = pages(s),
+        expanded = bulletin or {
+            size = panel, header_height = 50, leading = sky(50), bottom = pages(s),
             background = sky_bg,
             center = ui.vstack { spacing = gap.title, align = "start",
-                ui.hstack { spacing = gap.columns,
-                    ui.text(title, { key = "title", style = "title" }),
+                ui.hstack { spacing = s.signals and 5 or gap.columns,
+                    ui.text(title, { key = "title", style = "title", frame = { min_w = 36 } }),
                     d and temperature("kpi") or nil,
                     -- 分页内容不参与胶囊迁移，预警入口常驻顶栏。
                     s.signals and warnings.button(s) or nil },
                 ui.hstack { spacing = gap.controls,
-                    d and ui.text(d.weather, { style = "subtitle" }) or temperature("subtitle"),
-                    d and metric("体感 " .. d.feels, ice) or nil,
+                    d and ui.text(d.weather, { style = "subtitle", layout_priority = 1 }) or temperature("subtitle"),
+                    d and not warning and d.feels and metric("体感 " .. d.feels, ice) or nil,
                     warning and ui.hstack { spacing = 4, warning, caption("更新失败", gold), shrink = false } or nil } },
             trailing = d and temperature_range(d) or nil },
     }
@@ -959,7 +1049,8 @@ island.preview(function(r)
     if r.kind == "alert" and r.channel == "warning" then return warnings.preview() end
     if r.kind ~= "activity" or r.channel ~= "forecast" then return end
     local current = { weather_code = 80, is_day = 1, temperature_2m = 23.1, time = "2026-06-12T14:15",
-        wind_speed_10m = 3.6, wind_direction_10m = 135, apparent_temperature = 24.3 }
+        wind_speed_10m = 3.6, wind_direction_10m = 135, apparent_temperature = 24.3,
+        relative_humidity_2m = 78, visibility = 12600, wind_gusts_10m = 6.2, uv_index = 3 }
     local hourly = {
         time = {"2026-06-12T14:00", "2026-06-12T15:00", "2026-06-12T16:00", "2026-06-12T17:00",
             "2026-06-12T18:00", "2026-06-12T19:00", "2026-06-12T20:00"},
@@ -969,11 +1060,13 @@ island.preview(function(r)
     }
     local daily = {
         time = {"2026-06-12", "2026-06-13", "2026-06-14", "2026-06-15", "2026-06-16", "2026-06-17", "2026-06-18"},
+        sunrise = {"2026-06-12T04:56"}, sunset = {"2026-06-12T19:01"},
         temperature_2m_min = {18, 19, 20, 21, 23, 22, 20}, temperature_2m_max = {27, 25, 28, 30, 31, 29, 26},
         weather_code = {80, 61, 2, 0, 1, 95, 80}, precipitation_probability_max = {90, 75, 30, 5, 15, 80, 60},
     }
-    return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1,
-        data = decode_meteo { current = current, hourly = hourly, daily = daily } } }
+    local data = decode_meteo { current = current, hourly = hourly, daily = daily }
+    data.source = providers.open_meteo
+    return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1, data = data } }
 end)
 
 local http, json = require "island.http", require "island.json"
@@ -1121,7 +1214,7 @@ local function xiaomi_fetch(place, done)
     return stop
 end
 
-local providers = {
+providers = {
     open_meteo = {
         name = "Open-Meteo", url = "https://open-meteo.com/", decode = decode_meteo,
         requests = function(place) return { forecast:format(place.latitude, place.longitude) } end,
@@ -1238,7 +1331,7 @@ activate = function(list, index, changed)
     refresh()
 end
 
-local function apply(settings)
+local function apply(settings, preferred)
     local list, indices, _, located = cities(settings.cities)
     local source = selected(settings)
     local changed = provider ~= source
@@ -1246,7 +1339,8 @@ local function apply(settings)
     if changed then provider, cache = source, {} end
     for key in pairs(cache) do if not indices[key] then cache[key] = nil end end
     local current = act.state.cities[act.state.index]
-    activate(list, current and current.located and located or indices[location(current)] or 1, changed)
+    local index = indices[preferred] or current and current.located and located or indices[location(current)] or 1
+    activate(list, index, changed)
     warnings.watch(settings, act, request, open)
 end
 
@@ -1273,6 +1367,7 @@ local prefs = island.prefs
 local function mount(ctx)
     local query, results, notice, search = "", {}
     local fix, tick, reverse, denied
+    local draft
     local function cancel_location()
         if not fix then return end
         if tick then tick:cancel() end
@@ -1286,7 +1381,7 @@ local function mount(ctx)
         if search then search(); search = nil end
         notice, denied, results = nil, nil, {}
     end
-    local function save(items, removed)
+    local function save(items, removed, preferred)
         cancel_location()
         -- 已经手选过的用户删除最后一项，也不应重新触发自动定位。
         local settings = { cities = items }
@@ -1295,10 +1390,52 @@ local function mount(ctx)
             remove = removed and { title = removed, slots = {} } or nil })
         if ok then
             reset()
-            query = ""
-            apply(ctx.settings)
+            query, draft = "", nil
+            apply(ctx.settings, preferred)
         else notice, denied = "无法保存城市，请重试", nil end
         ctx.session:set {}
+    end
+    -- 只接受十进制度，空白不能当成零；负零与零用同一个地点键。
+    local function coordinate(text, limit)
+        if #text > 40 then return end
+        local decimal = text:match("^%s*([+-]?%d*%.?%d+)%s*$")
+        local value = number(tonumber(decimal), -limit, limit)
+        return value == 0 and 0 or value
+    end
+    local function add_point()
+        local lon, lat = coordinate(draft.longitude, 180), coordinate(draft.latitude, 90)
+        local name = draft.name:match("^%s*(.-)%s*$")
+        if not lon then notice = "经度请输入 -180 到 180 之间的十进制数"
+        elseif not lat then notice = "纬度请输入 -90 到 90 之间的十进制数"
+        elseif name ~= "" and not label(name) then notice = "地点名称不能包含控制字符，最多 160 字节"
+        else
+            -- 不经地名搜索或反查；手填点和搜索、定位结果按同一精度去重。
+            local list, indices = cities(ctx.settings.cities)
+            local point = { longitude = lon, latitude = lat, name = name ~= "" and name or "坐标点",
+                region = ("经度 %.5f · 纬度 %.5f"):format(lon, lat) }
+            local key = location(point)
+            if not indices[key] then
+                point.id = ctx.new_id()
+                list[#list + 1] = point
+                return save(list, nil, key)
+            end
+            notice = "此地点已在关注列表中"
+        end
+        ctx.session:set {}
+    end
+    local function point_editor()
+        return prefs.subview { title = "输入经纬度", on_close = "cancel_point", children = {
+            prefs.text { id = "longitude", label = "经度（东正西负）", placeholder = "例如 120.16142",
+                value = draft.longitude, on_change = "longitude" },
+            prefs.text { id = "latitude", label = "纬度（北正南负）", placeholder = "例如 30.29365",
+                value = draft.latitude, on_change = "latitude" },
+            prefs.text { id = "point_name", label = "地点名称（可选）", placeholder = "例如 西湖区",
+                value = draft.name, on_change = "point_name" },
+            prefs.text { value = "请填写 WGS84 十进制度。坐标保存在本机，查询时发送给天气数据源，失败时会尝试备用源。" },
+            notice and prefs.callout { title = notice, tone = "warning" } or nil,
+        }, footer_actions = {
+            prefs.action { label = "添加并查看", style = "primary", on_click = "add_point" },
+        } }
     end
     local function empty(items) return type(items) == "table" and not next(items) end
     local function privacy()
@@ -1454,6 +1591,16 @@ local function mount(ctx)
     return {
         actions = {
             locate = locate, privacy = privacy,
+            coordinates = function()
+                reset()
+                draft = { longitude = "", latitude = "", name = "" }
+                ctx.session:set {}
+            end,
+            longitude = function(text) draft.longitude, notice = text, nil; ctx.session:set {} end,
+            latitude = function(text) draft.latitude, notice = text, nil; ctx.session:set {} end,
+            point_name = function(text) draft.name, notice = text, nil; ctx.session:set {} end,
+            cancel_point = function() draft, notice = nil, nil; ctx.session:set {} end,
+            add_point = add_point,
             cancel = function() cancel_location(); ctx.session:set {} end,
             edit = function(text) reset(); query = text; ctx.session:set {} end,
             search = lookup,
@@ -1468,7 +1615,7 @@ local function mount(ctx)
                 prefs.text { visible = not fix, id = "query", label = "地名", value = query, placeholder = "例如 杭州、闵行区", on_change = "edit" },
                 prefs.action { visible = not fix, label = "搜索城市", icon = "Search", on_click = "search", loading = search ~= nil },
             }
-            if notice then
+            if notice and not draft then
                 rows[#rows + 1] = prefs.callout { title = notice, tone = "warning",
                     action = denied and prefs.action { label = "位置设置", on_click = "privacy" } or nil }
             end
@@ -1482,15 +1629,21 @@ local function mount(ctx)
                             save(list)
                         end } }
             end
-            return prefs.page { tabs = {{ id = "weather", title = "天气城市", children = {
+            return prefs.page { subview = draft and point_editor(), tabs = {{ id = "weather", title = "天气城市", children = {
                 prefs.section { title = "关注的城市", children = rows,
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
-                        icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
+                        icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" },
+                        prefs.action { label = "输入经纬度", on_click = "coordinates" } },
                     description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
                 prefs.section { title = "收起胶囊背景", description = "默认不更换胶囊背景，保持宿主默认的纯黑外观。开启后在收起胶囊上显示随天气变化的深色天空，所有颜色都经过校验，白色读数对比度不低于 4.5:1。", children = {
                     prefs.setting { key = "capsule_background" },
                 } },
-                prefs.section { title = "数据来源", description = "天气查询先向所选数据源发送当前城市的中心坐标或大致位置；所选源获取失败时按顺序自动改试其他可用源。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
+                prefs.section { title = "多地气象预警", description = "每 5 分钟查询中央气象台全国列表，在本机匹配近 1 小时发布的预警。预警按地名匹配，手填坐标时可在下方指定订阅地区。", children = {
+                    prefs.setting { key = "warnings" },
+                    prefs.setting { key = "warning_regions" },
+                    prefs.link { label = "中央气象台 · 预警信号", url = warnings.url },
+                } },
+                prefs.section { title = "数据来源", description = "天气查询将手填坐标、城市中心坐标或电脑定位的大致位置发送给所选数据源；获取失败时按顺序尝试备用源。天气值已取整或换算。搜索只把输入的地名发给 Photon。", children = {
                     prefs.setting { key = "provider" },
                     prefs.link { label = "天气数据 · StoneLeaves · 和风天气", url = providers.stoeaves.url },
                     prefs.link { label = "天气数据 · 小米天气（中国大陆）", url = providers.xiaomi.url },
@@ -1498,11 +1651,6 @@ local function mount(ctx)
                     prefs.link { label = "Open-Meteo 使用条款与隐私（仅限非商业使用）", url = "https://open-meteo.com/en/terms" },
                     prefs.link { label = "定位城市名 · BigDataCloud", url = "https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api" },
                     prefs.link { label = "地名数据 · © OpenStreetMap 贡献者 · ODbL", url = "https://www.openstreetmap.org/copyright" },
-                } },
-                prefs.section { title = "多地气象预警", description = "每 5 分钟查询中央气象台全国列表，在本机匹配近 1 小时发布的预警。自动读取首条正文，点其他条目时再获取详情。", children = {
-                    prefs.setting { key = "warnings" },
-                    prefs.setting { key = "warning_regions" },
-                    prefs.link { label = "中央气象台 · 预警信号", url = warnings.url },
                 } },
             } }} }
         end,

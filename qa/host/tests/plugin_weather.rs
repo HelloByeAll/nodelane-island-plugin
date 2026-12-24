@@ -243,6 +243,24 @@ fn has(view: &Layout, value: &str) -> bool {
     text_rect(view, value).is_some()
 }
 
+fn tab<'a>(view: &'a Layout, label: &str) -> &'a layout::Primitive {
+    view.primitives
+        .iter()
+        .find(|p| matches!(&p.paint, Paint::Choice(c) if c.label.as_ref() == label && !c.disabled))
+        .unwrap_or_else(|| panic!("缺少预报选项 {label}"))
+}
+
+fn select(host: &PluginHost, view: &Layout, label: &str) {
+    let option = tab(view, label);
+    assert!(host.route(StageEvent::Click {
+        serial: 1,
+        owner: Owner::Activity(activity_id()),
+        node: option.id.clone(),
+        path: option.path.clone(),
+        toggle: None,
+    }));
+}
+
 fn refreshing(view: &Layout) -> bool {
     view.primitives
         .iter()
@@ -371,7 +389,7 @@ fn live_forecast(config: &str, daily_metric: &str) {
         assert!(!has(&view, "暂时无法获取天气，请重试"));
         if has(&view, "降水概率") {
             readings(&view, &["杭州", "气温", "最高", "最低"]);
-            click(&host, &view, "查看未来6天预报");
+            select(&host, &view, "六天");
             let HostCommand::Upsert(days) = next(&host) else {
                 panic!("逐日预报切换失败")
             };
@@ -628,6 +646,24 @@ fn reading_a_warning_keeps_its_page_and_late_text_does_not_reopen_it() {
     assert!(movement(&compact(&snapshot, None)).is_none());
     let list = expanded(&snapshot);
     let label = "阅读预警：北京市朝阳区气象台发布大风蓝色预警信号";
+    assert_eq!(list.size, expanded(&home).size);
+    let narrow = layout::expanded(
+        &snapshot.views,
+        snapshot.views.expanded.size,
+        384.,
+        &Monospace,
+    );
+    for view in [&list, &narrow] {
+        // 窄屏也要分行显示等级和发布台站，保留完整时间，末页从同一高度起排。
+        let title = text_rect(view, "暴雨红色预警").unwrap();
+        let station = text_rect(view, "北京市气象台").unwrap();
+        let time = text_rect(view, "06:10").unwrap();
+        assert!(title.y + title.height <= station.y);
+        assert!(station.x + station.width <= time.x);
+        assert_eq!(time.width, text_rect(&list, "06:10").unwrap().width);
+        let first = button(view, "阅读预警：北京市气象台发布暴雨红色预警信号");
+        assert_eq!(first.rect.y, button(view, label).rect.y);
+    }
     assert_eq!(button(&list, label).page, Some(1));
     assert_eq!(
         button(&list, "返回天气").rect.x,
@@ -635,6 +671,7 @@ fn reading_a_warning_keeps_its_page_and_late_text_does_not_reopen_it() {
     );
     click(&host, &list, label);
     let article = view_after(&host, "count 3");
+    assert_eq!(article.size, list.size);
     readings(&article, &["大风蓝色预警", "北京市朝阳区气象台 · 06:09"]);
     let body = article
         .primitives
@@ -642,6 +679,7 @@ fn reading_a_warning_keeps_its_page_and_late_text_does_not_reopen_it() {
         .find(|p| matches!(p.paint, Paint::ScrollText(_)))
         .unwrap();
     assert_eq!(button(&article, "返回预警列表").rect.x, body.rect.x);
+    assert_eq!(body.rect.height, 244.);
     click(&host, &article, "返回预警列表");
     let returned = step(&host, "sync").unwrap();
     assert!(matches!(
@@ -862,7 +900,11 @@ fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps
     for invalid in ["雨量 mm", "05:00", "99°", "31%", "110%", "-1.0"] {
         assert!(!has(&hours, invalid));
     }
-    click(&host, &hours, "查看未来6天预报");
+    readings(
+        &hours,
+        &["西北风", "3.1 m/s", "相对湿度", "33%", "气压", "1022 hPa"],
+    );
+    select(&host, &hours, "六天");
     let days = view_after(&host, "count 3");
     readings(
         &days,
@@ -888,7 +930,7 @@ fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps
     let partial = view_after(&host, REALTIME);
     readings(&partial, &["逐日预报暂不可用，请刷新", "-1°"]);
     assert!(marker(&partial).is_none());
-    click(&host, &partial, "查看逐时预报");
+    select(&host, &partial, "逐时");
     let hours = view_after(&host, "count 6");
     readings(&hours, &["00:00", "05:00", "78%"]);
     assert!(!has(&hours, "22:00"));
@@ -918,8 +960,9 @@ fn provider_changes_cancel_the_batch_and_clear_cached_cities_without_a_key() {
     let session = host.router().open_preferences("weather").unwrap().unwrap();
     let controls = || {
         let page = prefs_page(&session);
-        let PrefsNode::Section { children, .. } = page.tabs[0].children[2].content() else {
-            panic!("缺少数据来源区")
+        let PrefsNode::Section { children, .. } = page.tabs[0].children.last().unwrap().content()
+        else {
+            panic!("数据来源应在页底")
         };
         children
             .iter()
@@ -981,7 +1024,7 @@ fn stoeaves_recovers_from_start_failures() {
     let partial = view_after(&host, DAILY);
     readings(&partial, &["逐时预报暂不可用，请刷新", "-1°"]);
     assert!(marker(&partial).is_none());
-    click(&host, &partial, "查看未来6天预报");
+    select(&host, &partial, "六天");
     readings(&view_after(&host, "sync"), &["12/31", "01/01", "12.3"]);
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
@@ -1015,6 +1058,7 @@ fn xiaomi_source_parses_china_lookup_hourly_daily_and_bundled_fallback() {
     assert!(marker(&hours).is_some());
     assert_eq!(forecast_icons(&hours), 6);
     assert!(!has(&hours, "降水 mm") && !has(&hours, "雨量 mm"));
+    readings(&hours, &["风速 m/s", "3.0", "3.1", "3.3", "1012 hPa"]);
 
     // 逐时接口失败时改用 weather/all 自带的逐小时温度，不换源。
     step(&host, "fail_start xhourly");
@@ -1023,10 +1067,11 @@ fn xiaomi_source_parses_china_lookup_hourly_daily_and_bundled_fallback() {
     assert!(refreshing(&loading));
     step(&host, XIAOMI_GEO);
     let bundled = view_after(&host, XIAOMI_ALL);
-    readings(&bundled, &["13°", "09:00", "14:00", "—"]);
+    readings(&bundled, &["13°", "09:00", "14:00"]);
+    assert!(!has(&bundled, "风速 m/s") && !has(&bundled, "降水概率"));
     assert_eq!(forecast_icons(&bundled), 6);
 
-    click(&host, &bundled, "查看未来6天预报");
+    select(&host, &bundled, "六天");
     let days = view_after(&host, "sync");
     readings(
         &days,
@@ -1065,6 +1110,37 @@ fn xiaomi_source_parses_china_lookup_hourly_daily_and_bundled_fallback() {
 }
 
 #[test]
+fn xiaomi_uses_same_day_aqi_and_only_time_aligned_bundled_wind() {
+    let f = files(&format!("{CITIES}provider = 'xiaomi'\n"), false);
+    let mut host = f.start();
+    step(&host, "xiaomi on");
+    step(&host, "fail_start xhourly");
+    present(&host, Some(Presentation::Expanded));
+    step(&host, XIAOMI_GEO);
+    let feed = XIAOMI_ALL
+        .replace("\"12.5\"", "\"\"")
+        .replace(
+            "xall {",
+            r#"xall {"aqi":{"aqi":"98","pubTime":"2026-12-31T07:00:00+08:00"},"#,
+        )
+        .replace(
+            r#""forecastHourly":{"#,
+            r#""forecastHourly":{"wind":{"value":[
+            {"datetime":"2026-12-31T09:00:00+08:00","speed":"0"},
+            {"datetime":"2026-12-31T12:00:00+08:00","speed":"36"},
+            {"datetime":"2026-12-30T11:00:00+08:00","speed":"36"}]},"#,
+        );
+    let home = view_after(&host, &feed);
+    readings(&home, &["空气质量", "AQI 98", "风速 m/s", "0.0", "10:00"]);
+    assert!(!has(&home, "能见度") && !has(&home, "降水概率") && !has(&home, "10.0"));
+    click(&host, &home, "刷新天气");
+    step(&host, XIAOMI_GEO);
+    let stale = view_after(&host, &feed.replace("2026-12-31T07:00", "2026-12-30T07:00"));
+    assert!(!has(&stale, "AQI 98"));
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
 fn failed_primary_source_switches_to_xiaomi_then_open_meteo() {
     let f = files(CITIES, false);
     let mut host = f.start();
@@ -1078,7 +1154,7 @@ fn failed_primary_source_switches_to_xiaomi_then_open_meteo() {
     assert!(step(&host, XIAOMI_ALL).is_none());
     let xiaomi = view_after(&host, XIAOMI_HOURLY);
     readings(&xiaomi, &["13°", "多云", "10%", "09:00"]);
-    click(&host, &xiaomi, "查看天气详情");
+    select(&host, &xiaomi, "详情");
     let detail = view_after(&host, "sync");
     button(&detail, "打开天气数据来源 小米天气");
     readings(&detail, &["东风", "4.0 m/s", "1012 hPa"]);
@@ -1093,6 +1169,8 @@ fn failed_primary_source_switches_to_xiaomi_then_open_meteo() {
     assert!(refreshing(&loading));
     let meteo = view_after(&host, REPORT);
     readings(&meteo, &["阵雨", "体感 15°", "18°"]);
+    readings(&meteo, &["阵风", "6.3 m/s"]);
+    assert!(!has(&meteo, "气压"));
     button(&meteo, "打开天气数据来源 Open-Meteo");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
@@ -1177,12 +1255,12 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     assert_eq!(temp.x - sky.rect.right(), 6.);
     assert_eq!(small.size.width, sky.rect.width + 6. + temp.width + 24.);
     let full = expanded(&data);
-    assert_eq!(full.size, Size::new(480., 260.));
+    assert_eq!(full.size, Size::new(560., 350.));
     let narrow = layout::expanded(&data.views, data.views.expanded.size, 384., &Monospace);
     for view in [&full, &narrow] {
         for layer in &view.primitives[..4] {
             assert_eq!(layer.path.slot, Slot::Background);
-            assert_eq!(layer.rect, Rect::new(0., 0., view.size.width, 260.));
+            assert_eq!(layer.rect, Rect::new(0., 0., view.size.width, 350.));
         }
         assert_eq!(forecast_icons(view), 6);
         readings(view, &["22:00", "03:00", "9%"]);
@@ -1214,7 +1292,12 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
             );
         }
         let refresh = button(view, "刷新天气").rect;
-        let switch = button(view, "查看未来6天预报").rect;
+        let switch = tab(view, "逐时").rect;
+        readings(
+            view,
+            &["北风", "3.6 m/s", "79%", "13.8 km", "阵风", "6.3 m/s"],
+        );
+        assert!(text_rect(view, "79%").unwrap().bottom() <= body.rect.y);
         assert!(refresh.y >= body.rect.bottom() && switch.y >= body.rect.bottom());
         assert!(refresh.right() <= switch.x);
     }
@@ -1245,7 +1328,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     );
     readings(&detail, &["北风", "3.6 m/s", "6.3 m/s", "79%"]);
     readings(&detail, &["紫外线指数", "0.0", "13.8 km"]);
-    readings(&detail, &["05:22", "18:34", "Open-Meteo"]);
+    readings(&detail, &["05:22", "18:34", "13时12分", "Open-Meteo"]);
     let attribution = button(&detail, "打开天气数据来源 Open-Meteo").rect;
     assert!(attribution.y >= button(&detail, "查看逐时预报").rect.bottom());
     assert_eq!(movement(&detail), Some(rain));
@@ -1263,7 +1346,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     let failed = expanded(&stale);
     assert!(has(&failed, "18°"));
     let narrow = layout::expanded(&stale.views, stale.views.expanded.size, 384., &Monospace);
-    for value in ["更新失败", "上次 21:45", "未来6天", "点开详情，滚动选城"] {
+    for value in ["更新失败", "上次 21:45", "滚动选城"] {
         let width = |view| text_rect(view, value).unwrap().width;
         assert_eq!(width(&narrow), width(&failed), "窄屏截断了 {value}");
     }
@@ -1297,7 +1380,7 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     step(&host, "stoeaves off");
     present(&host, Some(Presentation::Expanded));
     let hours = view_after(&host, REPORT);
-    click(&host, &hours, "查看未来6天预报");
+    select(&host, &hours, "六天");
     let data = step(&host, "count 1").unwrap();
     let days = expanded(&data);
     assert_eq!(days.size, hours.size);
@@ -1305,7 +1388,8 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     let narrow = layout::expanded(&data.views, data.views.expanded.size, 384., &Monospace);
     for view in [&days, &narrow] {
         assert_eq!(forecast_icons(view), 6);
-        readings(view, &["当地日期", "逐时", "01/04", "01/05", "—", "0%"]);
+        readings(view, &["当地日期", "01/04", "01/05", "—", "0%"]);
+        assert!(matches!(&tab(view, "六天").paint, Paint::Choice(c) if c.selected));
         let pos = |value| text_rect(view, value).unwrap().center();
         assert!(pos("最高气温").1 < pos("最低气温").1);
         let lines = curves(view);
@@ -1322,7 +1406,7 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
         ] {
             assert_eq!(pos(value), (pos(date).0, pos(row).1));
         }
-        assert!(button(view, "查看逐时预报").rect.y >= button(view, "查看天气详情").rect.bottom());
+        assert!(tab(view, "逐时").rect.y >= button(view, "查看天气详情").rect.bottom());
     }
     click(&host, &days, "查看天气详情");
     let detail = view_after(&host, "count 1");
@@ -1348,7 +1432,7 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     assert_eq!(forecast_icons(&partial), 5);
     assert!(!has(&partial, "31%") && !has(&partial, "更新失败"));
     readings(&partial, &["01/04", "42%", "01/06"]);
-    click(&host, &partial, "查看逐时预报");
+    select(&host, &partial, "逐时");
     let hours = view_after(&host, "count 4");
     readings(&hours, &["当地时间", "22:00", "雨量 mm"]);
 }
@@ -1365,8 +1449,8 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
     let host = f.start();
     present(&host, Some(Presentation::Expanded));
     let hours = view_after(&host, REPORT);
-    assert_eq!(button(&hours, "查看未来6天预报").page, Some(0));
-    click(&host, &hours, "查看未来6天预报");
+    assert_eq!(tab(&hours, "六天").page, Some(0));
+    select(&host, &hours, "六天");
     let mut view = view_after(&host, "count 1");
     assert_eq!(button(&view, "查看天气详情").page, Some(0));
     for i in 1..=23 {
@@ -1396,7 +1480,7 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     let first = view_after(&host, REPORT);
     assert!(has(&first, "杭州") && !has(&first, "哈尔滨"));
     assert_eq!(button(&first, "查看哈尔滨天气").page, Some(1));
-    click(&host, &first, "查看未来6天预报");
+    select(&host, &first, "六天");
     let first = view_after(&host, "count 1");
     click(&host, &first, "查看哈尔滨天气");
     let loading = view_after(&host, "url latitude=45.75000&longitude=126.65000");
@@ -1527,6 +1611,76 @@ fn echo_marker(f: &Fixture, host: &mut PluginHost, session: &PrefsSession) {
     rows(session);
     step(host, "fix pending");
     assert!(session.try_take().is_none());
+}
+
+#[test]
+fn manual_coordinates_validate_before_saving_and_query_the_point_directly() {
+    let f = files(&format!("{CITIES}{METEO}"), false);
+    let (mut host, rx) = editable(&f);
+    present(&host, Some(Presentation::Expanded));
+    let _ = view_after(&host, REPORT);
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let page = prefs_page(&session);
+    let PrefsNode::Section { actions, .. } = page.tabs[0].children[0].content() else {
+        panic!("缺少选城区")
+    };
+    let open = actions.iter().find(|a| a.label == "输入经纬度").unwrap();
+    assert!(session.action(open.on_click.clone(), None));
+    let editor = prefs_page(&session);
+    let draft = editor.subview.as_ref().unwrap();
+    let edit = |id: &str, value: &str| {
+        let field = draft.children.iter().find(|n| n.id() == Some(id)).unwrap();
+        let PrefsNode::Input { on_change, .. } = field.content() else {
+            panic!("缺少坐标输入框")
+        };
+        assert!(session.action(on_change.clone(), Some(SettingValue::String(value.into()))));
+        prefs_page(&session);
+    };
+    let submit = || {
+        assert!(session.action(draft.footer_actions[0].on_click.clone(), None));
+        prefs_page(&session)
+    };
+    for (lon, lat, message) in [
+        ("", "0", "经度"),
+        ("0x20", "20", "经度"),
+        ("180.01", "0", "经度"),
+        ("0", "-90.1", "纬度"),
+        ("120.16142", "30.29365", "此地点已在关注列表中"),
+    ] {
+        edit("longitude", lon);
+        edit("latitude", lat);
+        let result = submit();
+        assert!(result.subview.as_ref().unwrap().children.iter().any(|n|
+            matches!(n.content(), PrefsNode::Callout { title, .. } if title.starts_with(message))));
+        assert!(rx.try_recv().is_err());
+    }
+    edit("longitude", " -43.172896 ");
+    edit("latitude", "-22.906847");
+    edit("point_name", " 里约 ");
+    step(&host, "count 1");
+    assert!(submit().subview.is_none());
+    let (saved, _) = rx.try_recv().unwrap();
+    assert_eq!(saved.len(), 4);
+    assert_eq!(saved[3]["name"].as_str(), Some("里约"));
+    assert_eq!(saved[3]["longitude"].as_float(), Some(-43.172896));
+    assert_eq!(saved[3]["latitude"].as_float(), Some(-22.906847));
+    assert!(saved[3].get("located").is_none());
+    let loading = view_after(&host, "url latitude=-22.90685&longitude=-43.17290");
+    readings(&loading, &["里约", "正在获取天气…"]);
+    step(&host, "count 2");
+    step(&host, "attempts 0");
+    assert!(has(&view_after(&host, REPORT), "里约"));
+    // 不填别名也能直接使用坐标；合法边界和零值不能被当成空输入。
+    assert!(session.action(open.on_click.clone(), None));
+    prefs_page(&session);
+    edit("longitude", "180");
+    edit("latitude", "-0");
+    assert!(submit().subview.is_none());
+    let (saved, _) = rx.try_recv().unwrap();
+    assert_eq!(saved[4]["name"].as_str(), Some("坐标点"));
+    let loading = view_after(&host, "url latitude=0.00000&longitude=180.00000");
+    assert!(has(&loading, "坐标点"));
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
 #[test]

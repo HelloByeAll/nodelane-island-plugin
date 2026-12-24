@@ -39,6 +39,8 @@ local function matches(area, place)
     return true
 end
 
+local scenes = { ["暴雨"] = "rain", ["雷电"] = "storm", ["雷雨大风"] = "storm", ["大风"] = "wind",
+    ["大雾"] = "fog", ["暴雪"] = "snow", ["高温"] = "clear" }
 local function parse(row)
     if type(row) ~= "table" or type(row.alertid) ~= "string" or #row.alertid ~= 29
         or not row.alertid:match("^%d+_%d+$") or row.alertid:sub(15, 15) ~= "_"
@@ -53,7 +55,7 @@ local function parse(row)
     if not station or station == "" then return end
     local style = levels[level]
     return { id = row.alertid, time = row.issuetime, station = station, area = station:match("^(.-)气象") or station,
-        raw = row.title, title = style and hazard .. level .. "预警" or row.title,
+        raw = row.title, title = style and hazard .. level .. "预警" or row.title, scene = scenes[hazard],
         rank = style and style[1] or 0, tint = style and style[2] or "#C2D9F2" }
 end
 
@@ -82,36 +84,53 @@ end
 
 -- 警戒线与底色合成一张静态画布，阅读期间不需要逐帧刷新。
 local function backdrop(tint)
-    return ui.canvas(380, 144, function(g)
-        g:rect(0, 0, 380, 144, { color = "#10141F" })
-        g:rect(0, 0, 380, 144, { color = g:radial_gradient(34, 38, 200,
-            {{0, tint .. "42"}, {1, tint .. "00"}}) })
-        for r = 44, 112, 34 do g:arc(42, 46, r, -90, 270, { width = 1, color = tint .. "18" }) end
-        for x = 0, 360, 20 do
-            g:fill({{x, 5}, {x + 5, 0}, {x + 15, 0}, {x + 10, 5}}, { color = tint })
+    return ui.canvas(560, 350, function(g)
+        g:rect(0, 0, 560, 350, { color = "#101622" })
+        g:rect(0, 0, 560, 350, { color = g:radial_gradient(64, 46, 290,
+            {{0, tint .. "36"}, {1, tint .. "00"}}) })
+        for r = 56, 148, 46 do g:arc(64, 46, r, -90, 270, { width = 1, color = tint .. "18" }) end
+        for x = 0, 540, 20 do
+            g:fill({{x, 4}, {x + 4, 0}, {x + 14, 0}, {x + 10, 4}}, { color = tint })
         end
     end, { key = "radar" })
 end
 
 local read_article
-local function rows(items, first, summary)
-    local list = { key = "signals:" .. first, spacing = summary and 4 or 8, frame = { w = "fill" } }
+local function rows(items, first, summary, icon)
+    local list = { key = "signals:" .. first, spacing = summary and 4 or 14, frame = { w = "fill" } }
+    local height = 72
     if summary then
+        -- 按 L 档横幅排版，三条合并时为摘要留出一行。
+        height = #items >= 3 and 26 or 32
         list[1] = ui.text(summary, { lines = math.max(1, 4 - #items), style = "label",
             frame = { w = "fill" }, color = "#F0F5FF" })
     end
     for i = first, math.min(first + 2, #items) do
         local item = items[i]
-        local row = ui.hstack { spacing = 8, padding = { x = 10 }, frame = { w = "fill" },
-            ui.text(item.station, { frame = { w = "fill" }, truncate = "head", style = "label" }),
-            ui.text(summary and #items == 1 and "阅读详情" or item.title, { style = "caption", color = item.tint }),
+        local station = ui.text(item.station, { frame = { w = "fill" }, truncate = "head",
+            style = summary and "label" or "subtitle", color = "#DFE9F6" })
+        local leading, label
+        if summary then
+            leading = station
+            label = ui.text(#items == 1 and "阅读详情" or item.title, { style = "caption", color = item.tint })
+        else
+            leading = item.scene and icon(item.scene, true, 36, "hazard:" .. item.id)
+                or ui.symbol("Warning", { size = 30, color = item.tint, frame = { w = 36 } })
+            label = ui.vstack { align = "start", spacing = 4, frame = { w = "fill" },
+                ui.text(item.title, { style = "title", color = item.tint, truncate = "head" }), station }
+        end
+        local row = ui.hstack { spacing = summary and 8 or 12, padding = { x = summary and 10 or 20 },
+            frame = { w = "fill" }, leading, label,
             ui.text(item.time:sub(12), { style = "metric", shrink = false }),
             ui.symbol("ChevronRight", { size = 11, color = item.tint }) }
         list[#list + 1] = ui.button(row, function() read_article(item, summary ~= nil) end, {
             key = "article:" .. item.id, accessible_name = "阅读预警：" .. item.raw,
-            frame = { w = "fill", h = summary and (#items >= 3 and 22 or 29) or 40 }, accent = item.tint .. "42" })
+            frame = { w = "fill", h = height }, accent = item.tint .. "58" })
     end
-    if not summary then list.frame.h = 140 end
+    if not summary then
+        list.frame.h = 244
+        if #list < 3 then list[#list + 1] = ui.spacer() end
+    end
     return ui.vstack(list)
 end
 
@@ -141,7 +160,7 @@ local function banner(items, preview)
         leading = ui.hstack { spacing = 5, M.icon(top.tint, 16),
             ui.text(top.area, { truncate = "head" }) },
         trailing = ui.text(top.title, { color = top.tint, style = "metric" }) },
-        expanded = { size = "l", background = backdrop(top.tint),
+        expanded = { size = "l", header_height = 48, background = backdrop(top.tint),
             leading = M.icon(top.tint, 38),
             center = ui.vstack { align = "start", spacing = 4,
                 ui.hstack { spacing = 8, ui.text(label, { style = "caption", color = top.tint }),
@@ -162,17 +181,17 @@ end
 local function reading(item, index)
     local data = details[item.id]
     local body = data and data.text or item.raw .. (data and data.failed and "\n\n正文暂不可用，请查看官网原文。" or "\n\n正在获取正文…")
-    return { size = "xl", background = backdrop(item.tint),
+    return { header_height = 50, background = backdrop(item.tint),
         leading = back("返回预警列表", item.tint, function()
             -- 新预警可能改变排序，按当前记录的位置返回所在页。
             act:set { article = false, bulletin = math.ceil(index / 3) }
         end),
         center = ui.vstack { align = "start", spacing = 4,
-            ui.text(item.title, { style = "title", color = item.tint }),
-            ui.text(item.station .. " · " .. item.time:sub(12), { style = "caption", truncate = "head" }) },
+            ui.text(item.title, { style = "title", color = item.tint, truncate = "head" }),
+            ui.text(item.station .. " · " .. item.time:sub(12), { style = "caption", color = "#DFE9F6", truncate = "head" }) },
         trailing = ui.button(ui.text("官网原文"), function() open(article_url(item)) end, {
             key = "source:" .. item.id, frame = { w = 84, h = 32 }, accent = item.tint .. "60" }),
-        bottom = ui.scroll_text(body, { key = "body:" .. item.id }) }
+        bottom = ui.scroll_text(body, { key = "body:" .. item.id, style = "subtitle", color = "#F0F5FF" }) }
 end
 
 -- 横幅只预取首条。点开时复用同一请求，迟到的正文只能刷新对应编号的视图。
@@ -207,7 +226,7 @@ function M.button(s)
     local n = #s.signals
     local text = n == 0 and "预警查询失败" or ("预警 %d"):format(n)
     local tint = n == 0 and "#FFD479" or s.alert_tint or "#D9F2FF"
-    return ui.button(ui.hstack { spacing = 4, padding = { x = 9 },
+    return ui.button(ui.hstack { spacing = 3, padding = { x = 6 },
         s.alert_tint and M.icon(tint, 14) or nil, ui.text(text, { style = "caption", color = tint }) },
         function()
             if n == 0 then open(M.url) else act:set { bulletin = 1, alert_tint = false } end
@@ -215,7 +234,7 @@ function M.button(s)
             accent = tint .. "52", frame = { h = 26 }, shrink = false })
 end
 
-function M.bulletin(s)
+function M.bulletin(s, icon)
     if s.article then
         for i, item in ipairs(s.signals) do
             if item.id == s.article then return reading(item, i) end
@@ -227,7 +246,7 @@ function M.bulletin(s)
     local offset = math.max(0, math.min(s.bulletin - 4, count - 8))
     local pages = { key = "bulletin", initial_page = s.bulletin - offset }
     for page = offset + 1, math.min(offset + 8, count) do
-        pages[#pages + 1] = rows(s.signals, page * 3 - 2)
+        pages[#pages + 1] = rows(s.signals, page * 3 - 2, nil, icon)
     end
     if count > 8 then
         pages.on_change = function(page)
@@ -236,7 +255,7 @@ function M.bulletin(s)
             end
         end
     end
-    return { size = "xl", background = backdrop(tint),
+    return { header_height = 50, background = backdrop(tint),
         leading = back("返回天气", tint, function() act:set { bulletin = false } end),
         center = ui.vstack { align = "start", spacing = 4,
             ui.text("多地预警 · " .. n .. " 条", { style = "title", color = tint }),
