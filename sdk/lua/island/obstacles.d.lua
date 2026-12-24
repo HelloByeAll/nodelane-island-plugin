@@ -5,7 +5,7 @@ local obstacles = {}
 ---@class IslandObstacleWatcher: userdata
 
 ---@class IslandObstacleOptions
----@field browser? boolean # Chrome 和 Edge 标签按钮，默认开启。
+---@field browser? boolean # Chrome、Edge、360 标签按钮或自绘标签栏的可点击区域，默认开启。
 ---@field wps? boolean # WPS 标签页和工具栏，默认开启。
 
 ---@class IslandObstacleRect

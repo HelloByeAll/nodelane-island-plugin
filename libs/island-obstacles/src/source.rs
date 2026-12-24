@@ -3,7 +3,15 @@ use super::{
     intersection,
 };
 use windows::{
-    Win32::{Foundation::*, Graphics::Dwm::*, System::Threading::*, UI::WindowsAndMessaging::*},
+    Win32::{
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::Threading::*,
+        UI::{
+            Controls::{STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN},
+            WindowsAndMessaging::*,
+        },
+    },
     core::{Owned, PWSTR},
 };
 
@@ -153,6 +161,46 @@ impl Source {
 
     pub fn covers(&self, area: RECT) -> bool {
         self.opaque && intersection(self.window, area) == Some(area)
+    }
+
+    // 自绘窗口的 DWM 按钮矩形有时为空，UIA 还原后也可能缺少 TitleBar。后台向窗口查询系统按钮组。
+    pub fn title_bar(self, controls: &mut super::watch::Controls) -> Result<Option<RECT>, ()> {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let mut info = TITLEBARINFOEX {
+            cbSize: size_of::<TITLEBARINFOEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: 目标是其他进程，USER32 对系统消息 WM_GETTITLEBARINFOEX 的缓冲区做跨进程封送。
+        unsafe {
+            let style = WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32);
+            if !style.contains(WS_CAPTION | WS_SYSMENU) {
+                return Ok(None);
+            }
+            if SendMessageTimeoutW(
+                hwnd,
+                WM_GETTITLEBARINFOEX,
+                WPARAM(0),
+                LPARAM((&raw mut info) as isize),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT | SMTO_BLOCK,
+                30,
+                None,
+            )
+            .0 == 0
+            {
+                // 超时不能当成进入全屏，否则会撤销标签订阅和仍有效的避让区域。
+                return Err(());
+            }
+        }
+        let visible =
+            |i: usize| info.rgstate[i] & (STATE_SYSTEM_INVISIBLE.0 | STATE_SYSTEM_OFFSCREEN.0) == 0;
+        let Some(bar) = intersection(info.rcTitleBar, self.window).filter(|_| visible(0)) else {
+            return Ok(None);
+        };
+        // 0 是标题栏，1 是系统菜单，2 至 5 依次为最小化、最大化、帮助和关闭。
+        for i in (2..=5).filter(|&i| visible(i)) {
+            controls.caption = controls.with_caption(intersection(info.rgrect[i], self.window));
+        }
+        Ok(Some(bar))
     }
 
     pub fn needs_scan(self, enabled: Enabled) -> bool {

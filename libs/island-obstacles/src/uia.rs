@@ -1,9 +1,9 @@
 //! 共用 UIA 遍历、预算和订阅；应用控件规则见 adapters。
 use super::{
     Mailbox, Source,
-    adapters::{Adapter, Button, Enabled, Visit},
+    adapters::{Adapter, Button, Enabled, Visit, browser},
     intersection,
-    watch::Controls,
+    watch::{Controls, observe_native_tabs},
 };
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -374,10 +374,15 @@ fn scan_windows(
                         ..Default::default()
                     },
                 };
-                let Ok(root) = uia.ElementFromHandle(HWND(source.hwnd as *mut _)) else {
+                let hwnd = HWND(source.hwnd as *mut _);
+                if let Ok(root) = uia.ElementFromHandle(hwnd) {
+                    scan.children(&root, 12, None);
+                } else if adapter == Adapter::Wps
+                    || slot.is_some_and(|i| !subscribed[i].roots.is_empty())
+                {
+                    // UIA 临时不可用时保留已有控件树；无树的窗口仍可查询系统标题栏。
                     continue;
-                };
-                scan.children(&root, 12, None);
+                }
                 // 可能只扫到标签栏外的「新建标签页」。扫描中断时不能据此撤销旧订阅和快照。
                 if adapter != Adapter::Windows
                     && (scan.controls.regions.is_empty()
@@ -389,9 +394,38 @@ fn scan_windows(
                 if !state().current(generation, source) {
                     continue;
                 }
+                // 有真实标签控件时始终优先使用 UIA；无树时空 roots 表示监听原生窗口事件。
+                let fallback = adapter == Adapter::Browser
+                    && scan.roots.is_empty()
+                    && scan.controls.regions.is_empty();
+                let title = if source.caption.is_none() || fallback {
+                    source.title_bar(&mut scan.controls)
+                } else {
+                    Ok(None)
+                };
+                let native = fallback && title != Ok(None);
+                if native {
+                    let row = title
+                        .ok()
+                        .flatten()
+                        .and_then(|r| browser::native_row(hwnd, source.window, r));
+                    if let Some(regions) = row {
+                        scan.controls.regions = regions;
+                    } else {
+                        // 新标签加载时窗口可能短暂繁忙。静默后最多补查一次，不按定时器轮询。
+                        if controls_only && previous.is_empty() {
+                            retry.push(owner);
+                            continue;
+                        }
+                        if slot.is_some() {
+                            continue;
+                        }
+                    }
+                }
                 let same = slot.is_some_and(|i| {
                     let old = &subscribed[i].roots;
-                    old.len() == scan.roots.len()
+                    old.is_empty() == native
+                        && old.len() == scan.roots.len()
                         && old
                             .iter()
                             .zip(&scan.roots)
@@ -429,7 +463,7 @@ fn scan_windows(
                         );
                         changes.is_ok() || properties.is_ok()
                     });
-                    if !scan.roots.is_empty() {
+                    if native || !scan.roots.is_empty() {
                         subscribed.push(Subscription {
                             owner,
                             adapter,
@@ -443,6 +477,12 @@ fn scan_windows(
                     state().recheck(&notify);
                 }
             }
+            observe_native_tabs(
+                subscribed
+                    .iter()
+                    .filter(|sub| sub.roots.is_empty())
+                    .map(|sub| sub.owner.0),
+            );
             // 容量一的通道可能把标签通知并入窗口请求。换代后统一复核一次，
             // 也覆盖首次扫描到订阅之间的空档；同代换了元素身份也不重复触发。
             pending = !retry.is_empty() || (!subscribed.is_empty() && busy);

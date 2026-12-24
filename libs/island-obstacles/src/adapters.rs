@@ -1,5 +1,5 @@
 //! 窗口类只用于初筛。Electron 和 Office 分别与浏览器、WPS 共用窗口类，需再核对进程名。
-mod browser;
+pub(super) mod browser;
 mod wps;
 
 use crate::intersection;
@@ -76,7 +76,13 @@ impl Adapter {
     pub fn matches(self, exe: &str) -> bool {
         let names: &[&str] = match self {
             Self::Windows => &[],
-            Self::Browser => &["chrome.exe", "msedge.exe"],
+            Self::Browser => &[
+                "chrome.exe",
+                "msedge.exe",
+                "360chromex.exe",
+                "360chrome.exe",
+                "360se.exe",
+            ],
             Self::Wps => &["wps.exe", "et.exe", "wpp.exe", "wpspdf.exe"],
         };
         names.iter().any(|name| exe.eq_ignore_ascii_case(name))

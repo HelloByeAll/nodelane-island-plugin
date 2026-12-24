@@ -3,7 +3,7 @@
 @id          dock-avoidance
 @name        自动避让
 @description 让顶部和右侧的胶囊避开窗口标题栏按钮、浏览器标签按钮和 WPS 标签页与工具栏
-@version     0.1.3
+@version     0.1.4
 @author      NodeLane
 @api         1
 @min_host    0.4.13
@@ -15,7 +15,7 @@
 detached = { type = "toggle", label = "同时避让脱离胶囊", default = true }
 gap = { type = "slider", label = "安全间距", default = 6, min = 0, max = 24, step = 1, unit = "DIP" }
 delay = { type = "slider", label = "归位延迟", default = 1000, min = 0, max = 3000, step = 100, unit = "ms" }
-browser = { type = "toggle", group = "应用避让", label = "浏览器（Chrome / Edge）", default = true, description = "优先向下避开标签页关闭键和新建按钮。" }
+browser = { type = "toggle", group = "应用避让", label = "浏览器（Chrome / Edge / 360）", default = true, description = "优先向下避开标签按钮，360 自绘标签栏按可点击区域避让。" }
 wps = { type = "toggle", group = "应用避让", label = "WPS Office", default = true, description = "优先向右避开标签页和工具栏，右侧空间不足时向下移动。" }
 ==/Settings==
 ]]
