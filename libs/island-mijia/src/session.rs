@@ -48,6 +48,28 @@ fn label(s: &str, fallback: &str) -> String {
     }
 }
 
+// 对照上游 website/feedback/device-icons.json 的型号族；文件名只取本地白名单。
+fn glyph(model: &str) -> &str {
+    match model.split('.').nth(1).unwrap_or_default() {
+        name @ ("camera" | "light" | "switch" | "outlet" | "fan" | "curtain" | "vacuum"
+        | "washer" | "fridge" | "lock" | "sensor" | "router" | "pet") => name,
+        "airp" | "airpurifier" | "derh" | "humidifier" => "air-purifier",
+        "aircondition" | "airc" | "airrtc" | "acpartner" | "heater" => "air-conditioner",
+        "airfresh" => "fan",
+        "plug" | "enstor" => "outlet",
+        "blanket" | "tow_w" | "bed" => "living",
+        "waterpuri" | "waterheater" | "ysj" | "kettle" => "water",
+        "cooker" | "oven" | "fryer" => "kitchen",
+        "wifispeaker" | "speaker" | "tv" => "media",
+        "cateye" => "camera",
+        "safe" => "lock",
+        "wopener" => "curtain",
+        "magnet" | "motion" | "scales" | "airmonitor" => "sensor",
+        s if s.starts_with("sensor_") => "sensor",
+        _ => "device",
+    }
+}
+
 impl Session {
     pub(crate) async fn run(&mut self, request: Request) -> Result<Body> {
         let output = match request {
@@ -119,7 +141,7 @@ impl Session {
                 self.devices.inventory = inventory;
                 Value::Array(self.devices.inventory.iter().map(|d| json!({
                     "id":d.did, "name":label(&d.name,"未命名设备"), "room":label(&d.room_name,"未分配房间"),
-                    "online":d.online, "readonly":d.shared_read_only
+                    "online":d.online, "readonly":d.shared_read_only, "glyph":glyph(&d.model)
                 })).collect())
             }
             Request::Read(ids) => {

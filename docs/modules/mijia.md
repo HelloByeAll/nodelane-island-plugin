@@ -2,7 +2,9 @@
 
 在「米家 → 家庭与设备」用中国大陆区米家 App 扫码，在手机上确认。选择家庭后，按房间或名称搜索并勾选最多 8 台设备。只有一个家庭时自动进入。更换家庭会清空常用设备。
 
-需要 Island 0.4.13 或以上。进入「展开外观」调整宽度（380–640 DIP）与高度（240–360 DIP），默认 460 × 260。展开后滚轮、上下拖动或 PageUp / PageDown 切换常用设备。展开时读数超过 30 秒会重新读取；手动刷新还会重新获取家庭、设备和在线状态。速率和读数是最近一次采样值。超时后请刷新确认设备实际状态。
+需要 Island 0.4.13 或以上。进入「展开外观」调整宽度（380–920 DIP）与高度（240–580 DIP）。默认 560 × 340，按两列两行排列，调宽或调高可同屏显示最多 8 台。放不下时，滚轮、上下拖动或 PageUp / PageDown 按组翻页。
+
+卡片可直接开关单路电源，空间足够时可拖动灯光亮度。点缩略图或设备名进入详情，左上角返回原组。展开时读数超过 30 秒会重新读取；手动刷新还会重新获取家庭、设备和在线状态。速率和读数是最近一次采样值。超时后请刷新确认设备实际状态。
 
 | 设备 | 按型号提供的功能 |
 | --- | --- |
@@ -24,8 +26,8 @@
 | `login` | 无 | 登录二维码图片字节，交给 `island.prefs.image` |
 | `poll` | 无 | 等待本次扫码确认，返回仅供存入本插件凭据槽的会话字节 |
 | `homes` | 首次传会话字节，刷新时省略 | 清空设备绑定，返回家庭选项 `[{value,label}]` |
-| `devices` | 家庭 ID | 切换至目录内的家庭，返回 `[{id,name,room,online,readonly}]` |
-| `read` | 设备 ID 的 JSON 数组 | 按设备 ID 返回能力和已核实的读数 |
+| `devices` | 家庭 ID | 切换至目录内的家庭，返回 `[{id,name,room,online,readonly,glyph}]`，`glyph` 是随包分类图标名 |
+| `read` | 设备 ID 的 JSON 数组 | 按设备 ID 返回能力、已核实的读数和 `artwork` 封面候选地址数组 |
 | `write` | 设备 ID、下列可写字段名、JSON 布尔值或数字字符串 | 执行一次，回读确认后只返回目标设备 |
 
 后四项用 `island.json.decode` 解码。设备卡片含 `supported`，可选 `locked`。属性含 `value`、`writable`，可附 `range = [最小值, 最大值, 步长]`、枚举 `label` 和 `choices = [{value,label}]`。缺值表示未取得有效读数。
@@ -33,6 +35,8 @@
 - 电源：`power`、`leftPower`、`rightPower`。调节：`brightness`、`colorTemperature`、`targetTemperature`、`targetHumidity`、`speed`。分区：`leftTemperature`、`rightTemperature`、`upperTemperature`、`lowerTemperature`、`footTemperature`、`backTemperature`。
 - 只读：`temperature`、`humidity`、`pm25`、`co2`、`battery`、`water`、`position`、`contact`、`occupied`、`state`、`remote`。`contact=true` 表示门窗闭合。
 - `router` 为上游只读报告，含可选的 `network`、`upload` / `download`（`{value,unit}`）、`connectedDeviceCount`、`wifi7`。
+
+缩略图按自定义封面、产品图、设备目录图顺序异步尝试，缺图时使用本地分类图标。仅请求小米图床，不携带登录凭据、不跟随重定向，不保存或记录签名地址。只缓存按 40 DIP 解码的缩略图，切换家庭、退出或卸载时取消请求并清理。
 
 写入只使用最近一次读取时绑定的服务、属性和权限，不能由界面传入物理地址。`unconfirmed` 表示两次回读均未证实目标，不能自动重发。
 

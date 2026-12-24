@@ -3,7 +3,7 @@
 @id          mijia
 @name        米家
 @description 在岛上控制灯光、空调、水暖毯等常用设备，查看路由器、家电和传感器状态
-@version     0.2.0
+@version     0.3.0
 @author      NodeLane
 @api         1
 @min_host    0.4.13
@@ -12,17 +12,17 @@
 
 ==Settings==
 account = { type = "custom", label = "本机账号与常用设备", default = {} }
-width = { type = "slider", label = "展开宽度", default = 460, min = 380, max = 640, step = 10, unit = "DIP" }
-height = { type = "slider", label = "展开高度", default = 260, min = 240, max = 360, step = 10, unit = "DIP" }
+width = { type = "slider", label = "展开宽度", default = 560, min = 380, max = 920, step = 10, unit = "DIP" }
+height = { type = "slider", label = "展开高度", default = 340, min = 240, max = 580, step = 10, unit = "DIP" }
 ==/Settings==
 
 ==Channels==
 home = { kind = "activity", label = "常用设备", resident = "always" }
 ==/Channels==
 ]]
-local mi, json = require "island.mijia", require "island.json"
+local mi, json, http = require "island.mijia", require "island.json", require "island.http"
 local view, p = require "view", island.prefs
-local s = { homes = {}, devices = {}, pins = {}, cards = {} }
+local s = { homes = {}, devices = {}, pins = {}, cards = {}, photos = {} }
 local ctx, act, worker, pending, timer
 local messages = {
     auth = "登录已失效，请退出后重新扫码", expired = "二维码已过期，请重新扫码",
@@ -39,7 +39,57 @@ local function publish()
     if ctx and ctx.session:is_open() then ctx.session:set {} end
 end
 
+local function clear_photos()
+    for _, photo in pairs(s.photos) do
+        if photo.cancel then photo.cancel(); photo.cancel = nil end
+    end
+    s.photos = {}
+end
+
+local function fetch_photo(urls, photo, index)
+    if not urls[index] then return end
+    photo.cancel = http.request_async({ url = urls[index], timeout_ms = 5000, follow_redirects = false }, function(reply)
+        photo.cancel = nil
+        if reply and reply.status == 200 and #reply.body <= 2 * 1024 * 1024 then
+            -- 直接按目标大小解码，宿主为高 DPI 最多保留 100×100 像素，不缓存原图。
+            local ok, image = pcall(island.ui.image, { bytes = reply.body }, { size = 40, fit = "contain", corner = 10 })
+            if ok then
+                photo.image = image
+                if act then act:set { data = s } end
+                return
+            end
+        end
+        fetch_photo(urls, photo, index + 1)
+    end)
+    if not photo.cancel then fetch_photo(urls, photo, index + 1) end
+end
+
+local function load_photos()
+    -- 同型号、同封面的设备共用一次下载和一份缩略图；失败后等下一次读取再试。
+    local previous, current = {}, {}
+    for _, photo in pairs(s.photos) do
+        if photo.image or photo.cancel then previous[photo.key] = photo end
+    end
+    s.photos = {}
+    for id, card in pairs(s.cards) do
+        local urls = card.artwork
+        if urls and urls[1] then
+            local key = table.concat(urls, "\0")
+            local photo = current[key] or previous[key]
+            if not photo then
+                photo = { key = key }
+                fetch_photo(urls, photo, 1)
+            end
+            current[key], previous[key] = photo, nil
+            s.photos[id] = photo
+        end
+    end
+    for _, photo in pairs(previous) do if photo.cancel then photo.cancel() end end
+end
+
 local function stop()
+    clear_photos()
+    s.detail, s.page = nil, nil
     if timer then timer:cancel(); timer = nil end
     if worker then mi.close(worker); worker = nil end
     pending, s.busy, s.scan, s.qr = nil, nil, nil, nil
@@ -51,6 +101,8 @@ local function fail(err)
     s.busy = nil
     s.error = messages[err] or (op == "write" and "控制结果未知，请刷新确认" or "米家请求失败，请重试")
     if err == "auth" or err == "closed" or op == "homes" then
+        clear_photos()
+        s.detail, s.page = nil, nil
         s.homes, s.devices, s.pins, s.home, s.title = {}, {}, {}, nil, nil
     end
     -- 写入是否已生效未知，撤下旧开关，等用户主动刷新。
@@ -104,9 +156,10 @@ end
 local function read()
     local ids = {}
     for _, d in ipairs(s.pins) do ids[#ids + 1] = json.quote(d.id) end
-    if #ids == 0 then return publish() end
+    if #ids == 0 then clear_photos(); return publish() end
     request("read", function(cards)
         s.cards, s.updated = cards, os.time()
+        load_photos()
         publish()
     end, "[" .. table.concat(ids, ",") .. "]")
 end
@@ -119,7 +172,7 @@ local function load_devices()
             break
         end
     end
-    if not s.home then return publish() end
+    if not s.home then clear_photos(); return publish() end
     request("devices", function(devices)
         s.devices = devices
         s.pins = selected()
@@ -173,6 +226,8 @@ local function apply(settings)
         if account.slot then return refresh() end
         publish()
     elseif old.home ~= account.home or table.concat(old.pins, "\0") ~= table.concat(account.pins, "\0") then
+        s.detail, s.page = nil, nil
+        clear_photos()
         if pending then stop(); return refresh() end
         if account.home ~= s.home then return load_devices() end
         s.pins, s.cards, s.error = selected(), {}, nil
@@ -270,10 +325,15 @@ island.on("settings", apply)
 island.preview(function(r)
     if r.kind == "activity" and r.channel == "home" then return view.preview(s) end
 end)
+local function show(id, page)
+    s.detail, s.page = id, page or s.page
+    act:set { data = s }
+end
 apply(island.settings)
 act = island.activity { id = "home", channel = "home", accent = view.accent, state = { data = s },
-    view = function(state) return view.island(state.data, refresh, change) end }
+    view = function(state) return view.island(state.data, refresh, change, show) end }
 island.on("presentation", function(id, mode)
+    if id == "home" and mode ~= "expanded" and s.detail then show(nil) end
     if id == "home" and mode == "expanded" and not pending and #s.pins > 0
         and not s.error and os.time() - (s.updated or 0) >= 30 then read() end
 end)

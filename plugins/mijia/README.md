@@ -10,12 +10,14 @@ if ($LASTEXITCODE) { throw '原生模块构建失败' }
 $entry = '.\target\dev\mijia'
 New-Item -ItemType Directory -Force "$entry\island", "$entry\mijia.store" | Out-Null
 Copy-Item .\plugins\mijia\*.lua $entry
-Copy-Item .\plugins\mijia\assets\NOTICE.txt "$entry\mijia.store"
+Copy-Item .\plugins\mijia\assets\* "$entry\mijia.store" -Recurse -Force
 foreach ($name in 'mijia','json') {
     Copy-Item ".\target\x86_64-pc-windows-msvc\release\island_$name.dll" "$entry\island\$name.dll"
 }
 & ..\island\target\debug\island.exe --dev-plugins .\target\dev
 ```
+
+`assets/icons` 的 20 个 72 × 72 PNG 来自上游 `website/feedback/device-glyphs.json`，按 `device-category-icon.tsx` 的 24 × 24 视口、1.75 圆头描边转换。图标和 Rust 核心共用 [MIT 许可](assets/NOTICE.txt)。实际设备封面只在运行时按需读取。
 
 扩展设备先在 `libs/island-mijia/src/devices.rs` 的 `fields` 中按设备类别、服务角色和字段类型绑定。每个字段必须唯一、可读；写操作还要核对权限、值域和设备联锁。路由器使用上游 `router::load`，水暖毯分区对照 `living-details.ts` 和具体版本的公开规格。`view.lua` 为偏好与桌面共用电源、调节项和读数定义。新增写入项时同步 `control`、模块声明和联测。
 

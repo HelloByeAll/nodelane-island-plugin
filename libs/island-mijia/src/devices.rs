@@ -175,6 +175,44 @@ fn direct(device: &Device) -> bool {
         && device.group_members.is_none()
 }
 
+fn artwork(device: &Device) -> Vec<&str> {
+    // 与米家产品页一致，自定义封面优先。仅向小米图床发请求，签名参数原样保留。
+    let mut urls = Vec::new();
+    for url in [&device.custom_icon, &device.product_icon, &device.icon]
+        .into_iter()
+        .flatten()
+    {
+        let Some((scheme, rest)) = url.split_once("://") else {
+            continue;
+        };
+        let Some((host, _)) = rest.split_once('/') else {
+            continue;
+        };
+        if url.len() > 4096
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            continue;
+        }
+        let host = host.to_ascii_lowercase();
+        let fds = host.ends_with(".fds.api.mi-img.com") || host.ends_with(".fds.api.xiaomi.com");
+        // 老版自定义封面仅允许上游认可的两个 FDS 域使用 HTTP。
+        if (scheme == "https"
+            && (fds
+                || host.ends_with(".mi-img.com")
+                || host.ends_with(".api.xiaomi.net")
+                || host.ends_with(".mifile.cn"))
+            || scheme == "http" && fds)
+            && !urls.contains(&url.as_str())
+        {
+            urls.push(url.as_str());
+        }
+    }
+    urls
+}
+
 fn fields(device: &Device, panel: &DevicePanel) -> Vec<Field> {
     if panel.did != device.did
         || panel.model != device.model
@@ -425,6 +463,12 @@ impl Devices {
                 Err(_) => json!({"supported":true,"router":{}}),
             };
         }
+        // 大家庭目录不携带成批的签名地址，只给本次勾选的设备附图，离线设备也可显示。
+        for device in &self.inventory {
+            if let Some(card) = cards.get_mut(&device.did) {
+                card["artwork"] = json!(artwork(device));
+            }
+        }
         Ok(cards)
     }
 
@@ -613,6 +657,20 @@ mod tests {
         )
         .unwrap();
         (d, panel)
+    }
+
+    #[test]
+    fn covers_are_ordered_deduplicated_and_limited_to_image_hosts() {
+        let (mut d, _) = lamp();
+        let cover = "http://cdn.cnbj1.fds.api.mi-img.com/custom.png?s=abc";
+        let product = "https://cdn.fds.api.xiaomi.com/product.png";
+        d.custom_icon = Some(cover.into());
+        d.product_icon = Some(product.into());
+        d.icon = d.custom_icon.clone();
+        assert_eq!(artwork(&d), [cover, product]);
+        d.custom_icon = Some("https://fake.mi-img.com.invalid/a".into());
+        d.icon = Some("https://localhost@cdn.fds.api.xiaomi.com/a".into());
+        assert_eq!(artwork(&d), [product]);
     }
 
     #[test]

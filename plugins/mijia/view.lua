@@ -151,40 +151,28 @@ local function adjust(id, label, f, unit, color, send, disabled)
         end, opts)
         row[3] = ui.text(f.label and choice(f) or value .. unit, { style = "metric", color = color })
     end
+    if label == "" then table.remove(row, 1) end
     return ui.hstack(row)
 end
 
-local function badge(c)
-    local air = c.speed or c.targetHumidity
-    local heat = c.targetTemperature or c.leftTemperature or c.rightTemperature or c.upperTemperature or c.footTemperature
-    local light = c.brightness or c.colorTemperature
-    local color = (c.router or air) and blue or (light or heat) and warm or accent
-    if air or heat then
-        return ui.canvas(48, 48, function(g)
-            g:rect(0, 0, 48, 48, { corner = 14, color = color .. "20" })
-            local pen = { width = 2.2, color = color }
-            if air then
-                g:line(12, 20, 26, 20, pen)
-                g:arc(26, 16, 4, 90, -240, pen)
-                g:line(12, 25, 33, 25, pen)
-                g:arc(33, 22, 3, 90, -180, pen)
-                g:line(16, 30, 26, 30, pen)
-                g:arc(26, 33, 3, -90, 230, pen)
-            else
-                for x = 16, 32, 8 do g:bezier({ {x, 31}, {x - 6, 24}, {x + 6, 22}, {x, 13} }, pen) end
-                g:line(11, 36, 37, 36, pen)
-            end
-        end), color
+local glyphs = {}
+local function badge(d, photo)
+    local kind = d.glyph or "device"
+    local color = (kind == "light" or kind == "living") and warm
+        or (kind == "router" or kind == "air-conditioner" or kind == "fan") and blue or accent
+    local image = photo and photo.image
+    if not image and not glyphs[kind] then
+        glyphs[kind] = ui.image("mijia.store/icons/" .. kind .. ".png", { size = 29, fit = "contain" })
     end
-    local symbol = light and "Brightness" or c.router and "Wifi"
-        or c.contact and (c.contact.value and "Lock" or "Unlock") or "\u{E80F}"
-    return ui.symbol(symbol, { size = 24, color = color, badge = color .. "20" }), color
+    return ui.zstack { shrink = false, ui.canvas(40, 40, function(g)
+        g:rect(0, 0, 40, 40, { corner = 10, color = image and "#F3F6F7" or color .. "38" })
+    end), image or glyphs[kind] }, color
 end
 
-local function device(d, card, busy, change, height)
+local function device(d, card, busy, change, height, photo)
     local c = card or {}
     local values = metrics(c)
-    local icon, color = badge(c)
+    local icon, color = badge(d, photo)
     local header = { spacing = 12, icon,
         ui.vstack { align = "start", spacing = 4, frame = { w = "fill" },
             ui.text(d.name, { style = "title" }),
@@ -229,16 +217,110 @@ local function device(d, card, busy, change, height)
     return ui.vstack(rows)
 end
 
-function view.island(s, refresh, change)
+local function summary(d, card, values)
+    local state = status(d, card, values)
+    if not card or card.locked or not d.online or d.readonly then return state end
+    local parts = {}
+    if card.contact or card.occupied or card.state then parts[1] = state end
+    controls(card, function(key, label, f, unit)
+        if unit and #parts < 2 then
+            local zone = key:find("Temperature") and key ~= "targetTemperature" and key ~= "colorTemperature"
+            parts[#parts + 1] = (zone and label or "") .. (f.label and choice(f) or f.value .. unit)
+        end
+    end)
+    for i, v in ipairs(values) do
+        if #parts >= 2 then break end
+        local prefix = card.router and (i == 1 and "↓ " or "↑ ") or v[1] .. " "
+        parts[#parts + 1] = prefix .. v[2]
+    end
+    return #parts > 0 and table.concat(parts, "  ·  ") or state
+end
+
+local function tile(s, d, width, height, page, change, show)
+    local c = s.cards[d.id]
+    local values, power = metrics(c), c and c.power
+    local roomy = height >= 100
+    local small = width < 210
+    local image, color = badge(d, s.photos[d.id])
+    local on = d.online and (not power or power.value)
+    if not on then color = muted end
+    local pad = small and 8 or 12
+    local info = { align = "start", spacing = 4, frame = { w = "fill" },
+        ui.text(d.name, { style = small and "label" or "title", scroll = { mode = "bounce", delay_ms = 900 } }),
+        ui.text(roomy and d.room or summary(d, c, values), { style = "caption", color = roomy and muted or color }),
+    }
+    local quick = power and power.writable and not s.busy
+    local content = ui.hstack { spacing = small and 6 or 10, frame = { w = "fill" }, image, ui.vstack(info),
+        not quick and not small and ui.symbol("ChevronRight", { size = 13, color = muted }) or nil }
+    local header = { spacing = 4, frame = { w = "fill" },
+        ui.button(content, function() show(d.id, page) end, { key = "details:" .. d.id,
+            frame = { w = "fill", h = 44 }, accent = "#00000000",
+            accessible_name = d.room .. " " .. d.name .. "，查看详情" }) }
+    if quick then
+        header[2] = ui.toggle(power.value, function(v) change(d.id, "power", v) end,
+            { key = "quick:" .. d.id, color = color })
+    end
+    local rows = { spacing = math.min(16, height * 0.09), frame = { w = "fill" }, padding = { x = pad },
+        ui.hstack(header) }
+    if roomy then
+        if c and power and power.value and c.brightness and c.brightness.writable and not s.busy then
+            rows[2] = adjust("brightness:" .. d.id, "", c.brightness, "%", color,
+                function(v) change(d.id, "brightness", v) end)
+        else
+            rows[2] = ui.text(summary(d, c, values), { style = "caption", color = c and c.locked and warm or color,
+                scroll = { mode = "bounce", delay_ms = 800, end_delay_ms = 800 } })
+        end
+    end
+    return ui.zstack { key = "tile:" .. d.id, frame = { w = "fill", h = height },
+        ui.canvas(width, height, function(g)
+            local tint = g:linear_gradient(0, 0, width, height, { { 0, color .. (on and "24" or "10") }, { 1, "#FFFFFF0D" } })
+            g:rect(0, 0, width, height, { corner = 16, color = tint })
+        end, { frame = { w = "fill", h = height } }), ui.vstack(rows) }
+end
+
+local function grid(s, change, show)
+    -- L 档横向留白 40，纵向留白 36 + 顶栏 40 + 间隔 14。最窄也保留两列，按整组翻页。
+    local n, w, h, gap = #s.pins, s.width - 40, s.height - 90, 10
+    local cols = math.min(n, math.max(2, math.floor((w + gap) / 210)))
+    local rows = math.min(math.ceil(n / cols), math.max(2, math.floor((h + gap) / 106)))
+    local width = (w + gap) / cols - gap
+    local height = math.min(156, (h + gap) / rows - gap)
+    local count = math.ceil(n / (cols * rows))
+    local pages = { key = "grid", initial_page = math.min(s.page or 1, count) }
+    local index = 1
+    for page = 1, count do
+        local group = { key = "group:" .. page, spacing = gap, frame = { w = "fill" } }
+        -- 平分尾组，避免仅剩一台设备占据整屏。
+        local last = index + math.ceil((n - index + 1) / (count - page + 1)) - 1
+        while index <= last do
+            local line = { spacing = gap, frame = { w = "fill" } }
+            for col = 1, cols do
+                if index <= last then
+                    line[col] = tile(s, s.pins[index], width, height, page, change, show)
+                    index = index + 1
+                else
+                    line[col] = ui.spacer()
+                end
+            end
+            group[#group + 1] = ui.hstack(line)
+        end
+        pages[page] = ui.vstack(group)
+    end
+    return ui.pager(pages)
+end
+
+function view.island(s, refresh, change, show)
     local icon = ui.symbol("\u{E80F}", { key = "home", color = accent })
     local n = #s.pins
     local hint = s.error or (s.busy and (s.busy == "write" and "正在核对设备状态…" or "正在同步…"))
         or (not s.account.slot and "打开设置，用米家 App 扫码登录")
         or (not s.home and "在设置中选择家庭") or (n == 0 and "在设置中选择常用设备")
         or ("常用设备 · " .. n)
-    local pages = { key = "devices" }
-    for i, d in ipairs(s.pins) do pages[i] = device(d, s.cards[d.id], s.busy, change, s.height) end
+    local detail
+    for _, d in ipairs(s.pins) do if d.id == s.detail then detail = d; break end end
     local function settings() island.open_settings() end
+    local back = detail and ui.button(ui.symbol("ChevronLeft", { size = 18 }), function() show(nil) end,
+        { key = "back", frame = { w = 36, h = 36 }, accessible_name = "返回设备卡片" })
     local actions = ui.hstack { spacing = 6,
         ui.button(ui.symbol("Settings", { size = 17 }), settings,
             { key = "settings", frame = { w = 32, h = 32 }, accessible_name = "打开米家设置" }),
@@ -255,12 +337,13 @@ function view.island(s, refresh, change)
                 g:rect(0, 0, s.width, s.height, { color = tint })
                 g:rect(20, 65, s.width - 40, 1, { color = "#FFFFFF19" })
             end),
-            leading = icon, trailing = actions,
+            leading = back or icon, trailing = actions,
             center = ui.vstack { align = "start", spacing = 3,
                 ui.text(s.title or "米家", { style = "title" }),
                 ui.text(hint, { style = "caption", color = s.error and warm or muted }),
             },
-            bottom = n > 0 and ui.pager(pages) or ui.button(ui.text(s.account.slot and "管理常用设备" or "前往扫码登录"),
+            bottom = detail and device(detail, s.cards[detail.id], s.busy, change, s.height, s.photos[detail.id])
+                or n > 0 and grid(s, change, show) or ui.button(ui.text(s.account.slot and "管理常用设备" or "前往扫码登录"),
                 settings, { key = "setup", accent = accent, disabled = s.busy ~= nil }),
         },
     }
@@ -270,12 +353,20 @@ function view.preview(s)
     local function noop() end
     local sample = {
         title = "我的家", home = "home", account = { slot = "preview" }, width = s.width, height = s.height,
-        pins = { { id = "lamp", room = "书房", name = "阅读灯", online = true } },
-        cards = { lamp = { power = { value = true, writable = true },
-            brightness = { value = 60, writable = true, range = { 1, 100, 1 } },
-            colorTemperature = { value = 4200, writable = true, range = { 2700, 6500, 100 } } } },
+        photos = {}, pins = {
+            { id = "lamp", glyph = "light", room = "书房", name = "阅读灯", online = true },
+            { id = "wifi", glyph = "router", room = "客厅", name = "路由器", online = true },
+            { id = "bed", glyph = "living", room = "卧室", name = "水暖毯", online = true },
+            { id = "fan", glyph = "fan", room = "客厅", name = "循环扇", online = true },
+        },
+        cards = {
+            lamp = { power = { value = true, writable = true }, brightness = { value = 60, writable = true, range = { 1, 100, 1 } } },
+            wifi = { router = { download = { value = 12, unit = "MB/s" }, upload = { value = 580, unit = "KB/s" } } },
+            bed = { power = { value = true, writable = true }, targetTemperature = { value = 34 } },
+            fan = { power = { value = false, writable = true }, speed = { value = 2 } },
+        },
     }
-    return { view = view.island(sample, noop, noop), accent = accent }
+    return { view = view.island(sample, noop, noop, noop), accent = accent }
 end
 
 return view

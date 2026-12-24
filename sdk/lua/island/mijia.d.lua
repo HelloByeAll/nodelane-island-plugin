@@ -20,6 +20,7 @@ function mi.start() end
 function mi.request(worker, op, arg, key, value) end
 
 ---未完成无返回值。login 返回图片，poll 返回只可用于保存的会话字节，其余返回 JSON。
+---devices 的 glyph 为本地分类图标名，read 的 artwork 为常用设备封面候选地址；可能含签名，不落盘或记录。
 ---@param worker MijiaWorker
 ---@return string? body
 ---@return string? err

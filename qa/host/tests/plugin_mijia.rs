@@ -81,7 +81,24 @@ fn plugin(mock: bool) -> support::Fixture {
     fs::rename(files.dir.join("plugins/island"), dir.join("island")).unwrap();
     fs::write(dir.join("init.lua"), entry).unwrap();
     fs::copy("../../plugins/mijia/view.lua", dir.join("view.lua")).unwrap();
+    let icons = dir.join("mijia.store/icons");
+    fs::create_dir_all(&icons).unwrap();
+    for entry in fs::read_dir("../../plugins/mijia/assets/icons").unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), icons.join(entry.file_name())).unwrap();
+    }
     files
+}
+
+fn home(commands: &[HostCommand]) -> &island_core::activity::ActivitySnapshot {
+    commands
+        .iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            HostCommand::Upsert(a) if &*a.id.id == "home" => Some(a.as_ref()),
+            _ => None,
+        })
+        .unwrap()
 }
 
 #[test]
@@ -121,7 +138,7 @@ fn live_qr_and_cancel_poll() {
 }
 
 #[test]
-fn custom_size_and_mixed_device_pages() {
+fn custom_size_card_grid_thumbnails_and_detail_controls() {
     let files = plugin(true);
     let mut host = files.start();
     let settings = host.plugins()[0]
@@ -143,42 +160,58 @@ fn custom_size_and_mixed_device_pages() {
     step(&host, r#"restore [{"value":"1","label":"家"}]"#);
     step(
         &host,
-        r#"devices:1 [{"id":"bed","name":"水暖毯","room":"卧室","online":true},{"id":"wifi","name":"路由器","room":"客厅","online":true},{"id":"ac","name":"空调","room":"书房","online":true}]"#,
+        r#"devices:1 [{"id":"bed","name":"水暖毯","room":"卧室","online":true,"glyph":"living"},{"id":"wifi","name":"路由器","room":"客厅","online":true,"glyph":"router"},{"id":"ac","name":"空调","room":"书房","online":true,"glyph":"air-conditioner"}]"#,
     );
     let updates = step(
         &host,
         r#"read:["bed","wifi","ac"] {
         "bed":{"leftPower":{"value":true,"writable":true},"rightPower":{"value":true,"writable":true},
             "leftTemperature":{"value":34,"range":[20,46,1],"writable":true},"rightTemperature":{"value":36,"range":[20,46,1],"writable":true}},
-        "wifi":{"router":{"network":"ok","wifi7":true,"connectedDeviceCount":7,"upload":{"value":8,"unit":"Mbps"},"download":{"value":12,"unit":"MB/s"}}},
+        "wifi":{"artwork":["https://cdn.fds.api.xiaomi.com/bad","https://cdn.fds.api.xiaomi.com/model"],"router":{"network":"ok","wifi7":true,"connectedDeviceCount":7,"upload":{"value":8,"unit":"Mbps"},"download":{"value":12,"unit":"MB/s"}}},
         "ac":{"power":{"value":true,"writable":true},"temperature":{"value":26.5},"targetTemperature":{"value":23.5,"range":[16,31,0.5],"writable":true},
             "speed":{"value":2,"writable":true,"choices":[{"value":2,"label":"Low"},{"value":8,"label":"High"}]}}
     }"#,
     );
-    let activity = updates
-        .iter()
-        .rev()
-        .find_map(|cmd| match cmd {
-            HostCommand::Upsert(a) if &*a.id.id == "home" => Some(a),
-            _ => None,
-        })
-        .unwrap();
+    let activity = home(&updates);
     let layout = inbox::expanded(&activity.views);
     assert_eq!((layout.size.width, layout.size.height), (380., 240.));
-    for (index, expected) in [(0, "水暖毯"), (1, "12 MB/s"), (2, "23.5")] {
+    for expected in ["水暖毯", "路由器", "空调"] {
         assert!(
-            layout.primitives.iter().any(|p| p.page == Some(index)
+            layout.primitives.iter().any(|p| p.page == Some(0)
                 && p.rect.height >= 14.
                 && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == expected)),
             "{expected}"
         );
     }
+    let bed = inbox::button(&layout, "details:bed").rect;
+    assert!(bed.right() < inbox::button(&layout, "details:wifi").rect.x);
+    assert!(bed.y + bed.height < inbox::button(&layout, "details:ac").rect.y);
+    assert_eq!(
+        layout
+            .primitives
+            .iter()
+            .filter(|p| matches!(p.paint, Paint::Image(..)))
+            .count(),
+        3
+    );
+    step(&host, "cover https://cdn.fds.api.xiaomi.com/bad");
+    let photos = step(&host, "cover https://cdn.fds.api.xiaomi.com/model");
+    let grid = inbox::expanded(&home(&photos).views);
+    assert!(
+        grid.primitives
+            .iter()
+            .any(|p| matches!(&p.paint,Paint::Image(src,_) if src.natural==(1,1)))
+    );
     let prefs = page(&s);
     let text = format!("{prefs:?}");
     for expected in ["Wi-Fi 7", "7 台", "1.0 MB/s", "12 MB/s", "26.5 °C"] {
         assert!(text.contains(expected), "{expected}");
     }
-    let plus = layout
+    let owner = Owner::Activity(activity.id.clone());
+    inbox::press(&host, owner.clone(), &grid, "details:bed");
+    let opened = step(&host, "idle");
+    let detail = inbox::expanded(&home(&opened).views);
+    let plus = detail
         .buttons()
         .find(|b| {
             b.id == NodeId::Stable(Identity::Child("rightTemperature:bed".into(), [2].into()))
@@ -202,12 +235,81 @@ fn custom_size_and_mixed_device_pages() {
         panic!()
     };
     assert!(input(children, "目标温度").is_none());
+    inbox::press(&host, owner, &detail, "back");
+    let returned = step(&host, "idle");
+    let grid = inbox::expanded(&home(&returned).views);
+    assert!(inbox::button(&grid, "details:wifi").rect.width > 0.);
     let PrefsNode::Card { children, .. } = rows(&locked)[5].content() else {
         panic!()
     };
     change(&s, children, "风速", V::Integer(8));
     step(&host, "write:ac:speed:8 timeout");
     drop(s);
+    assert_eq!(host.unload("mijia"), UnloadResult::Exited);
+}
+
+#[test]
+fn eight_cards_share_one_cover_and_reflow_on_resize() {
+    let files = plugin(true);
+    let mut host = files.start();
+    let resize = |host: &mut island_script::PluginHost, width: i64, height: i64| {
+        let settings = host.plugins()[0]
+            .validate_settings(&toml::toml! {
+                width = width
+                height = height
+                [account]
+                slot = "test"
+                home = "1"
+                pins = ["1","2","3","4","5","6","7","8"]
+            })
+            .unwrap();
+        // SAFETY: 只回推宿主按插件声明校验过的设置。
+        unsafe { host.update_settings("mijia", settings, None) }.unwrap();
+    };
+    resize(&mut host, 560, 340);
+    step(&host, r#"restore [{"value":"1","label":"家"}]"#);
+    let devices = (1..=8)
+        .map(|i| {
+            format!(
+                r#"{{"id":"{i}","name":"台灯{i}","room":"书房","online":true,"glyph":"light"}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    step(&host, &format!("devices:1 [{devices}]"));
+    let lamps = (1..=8)
+        .map(|i| format!(r#""{i}":{{"power":{{"value":true,"writable":true}},"artwork":["https://cdn.fds.api.xiaomi.com/light"]}}"#))
+        .collect::<Vec<_>>().join(",");
+    step(
+        &host,
+        &format!(r#"read:["1","2","3","4","5","6","7","8"] {{{lamps}}}"#),
+    );
+    let loaded = step(&host, "cover https://cdn.fds.api.xiaomi.com/light");
+    let grid = inbox::expanded(&home(&loaded).views);
+    for page in [0, 1] {
+        assert_eq!(
+            grid.primitives
+                .iter()
+                .filter(|p| p.page == Some(page)
+                    && matches!(&p.paint, Paint::Image(src,_) if src.natural == (1,1)))
+                .count(),
+            4
+        );
+    }
+    resize(&mut host, 920, 580);
+    let resized = step(&host, "idle");
+    let grid = inbox::expanded(&home(&resized).views);
+    assert_eq!((grid.size.width, grid.size.height), (920., 580.));
+    assert_eq!(
+        grid.primitives
+            .iter()
+            .filter(|p| p.page == Some(0) && matches!(p.paint, Paint::Toggle(_)))
+            .count(),
+        8
+    );
+    let first = inbox::button(&grid, "details:1").rect;
+    assert_eq!(first.y, inbox::button(&grid, "details:4").rect.y);
+    assert!(first.bottom() < inbox::button(&grid, "details:5").rect.y);
     assert_eq!(host.unload("mijia"), UnloadResult::Exited);
 }
 
@@ -270,14 +372,7 @@ fn scan_pin_control_readback_and_logout() {
         &host,
         r#"read:["lamp","env"] {"lamp":{"power":{"value":true,"writable":true},"brightness":{"value":60,"range":[5,100,5],"writable":true}},"env":{"temperature":{"value":21.5,"writable":false}}}"#,
     );
-    let activity = updates
-        .iter()
-        .rev()
-        .find_map(|cmd| match cmd {
-            HostCommand::Upsert(a) if &*a.id.id == "home" => Some(a),
-            _ => None,
-        })
-        .unwrap();
+    let activity = home(&updates);
     let layout = inbox::expanded(&activity.views);
     let slider = layout
         .primitives
