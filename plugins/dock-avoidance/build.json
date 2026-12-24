@@ -1,1 +1,1 @@
-{ "release": false, "modules": ["obstacles"] }
+{ "release": true, "modules": ["obstacles"] }

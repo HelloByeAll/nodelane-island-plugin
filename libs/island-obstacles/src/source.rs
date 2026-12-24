@@ -1,5 +1,11 @@
-use super::intersection;
-use windows::Win32::{Foundation::*, Graphics::Dwm::*, UI::WindowsAndMessaging::*};
+use super::{
+    adapters::{Adapter, Enabled},
+    intersection,
+};
+use windows::{
+    Win32::{Foundation::*, Graphics::Dwm::*, System::Threading::*, UI::WindowsAndMessaging::*},
+    core::{Owned, PWSTR},
+};
 
 fn shell_class(class: &[u16]) -> bool {
     [
@@ -13,69 +19,26 @@ fn shell_class(class: &[u16]) -> bool {
     .any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
-fn visible_top_level(style: WINDOW_STYLE) -> bool {
-    style.contains(WS_VISIBLE) && (style & (WS_MINIMIZE | WS_CHILD)).0 == 0
-}
-
-pub(super) fn external_window(hwnd: HWND) -> Option<(u32, WINDOWINFO)> {
-    visible_window(hwnd).filter(|(pid, _)| *pid != std::process::id())
-}
-
-fn visible_window(hwnd: HWND) -> Option<(u32, WINDOWINFO)> {
-    let mut info = WINDOWINFO {
-        cbSize: size_of::<WINDOWINFO>() as u32,
-        ..Default::default()
-    };
-    let mut pid = 0;
-    let mut class = [0; 256];
-    let mut cloaked = 0u32;
-    // SAFETY: USER32、DWM 只写入指定长度的栈缓冲区；激活后已销毁的窗口直接忽略。
+fn executable(pid: u32) -> Option<String> {
+    let mut path = [0; 32768];
+    let mut len = path.len() as u32;
+    // SAFETY: 只读映像路径，Owned 在返回时关闭进程句柄。
     unsafe {
-        if hwnd.is_invalid()
-            || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
-            || pid == 0
-            || GetWindowInfo(hwnd, &mut info).is_err()
-            || !visible_top_level(info.dwStyle)
-            || GetAncestor(hwnd, GA_ROOT) != hwnd
-            || hwnd == GetDesktopWindow()
-            || hwnd == GetShellWindow()
-        {
-            return None;
-        }
-        let len = GetClassNameW(hwnd, &mut class) as usize;
-        if len == 0
-            || shell_class(&class[..len])
-            || DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                (&raw mut cloaked).cast(),
-                size_of::<u32>() as u32,
-            )
-            .is_err()
-            || cloaked != 0
-        {
-            return None;
-        }
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        QueryFullProcessImageNameW(
+            *process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )
+        .ok()?;
     }
-    Some((pid, info))
+    let exe = path[..len as usize].rsplit(|&c| c == b'\\' as u16).next()?;
+    String::from_utf16(exe).ok()
 }
 
-// DWM 给出整组标题栏按钮相对于窗口（含不可见边框）的边界，不能按按钮数等分。
 fn caption(window: RECT, local: RECT) -> Option<RECT> {
-    // 部分自绘标题栏只报告右侧锚点和高度。仅对紧贴右上角的零宽矩形，
-    // 用标题栏高度估算一个关闭按钮的范围；保留原生按钮组的精确边界。
-    let mut local = local;
-    if local.left == local.right {
-        let height = local.bottom.checked_sub(local.top)?;
-        let width = window.right.checked_sub(window.left)?;
-        let inset = width.checked_sub(local.right)?;
-        if height <= 0 || !(0..=height).contains(&inset) || !(0..=height).contains(&local.top) {
-            return None;
-        }
-        local.left = local.right.checked_sub(height.checked_mul(2)?)?;
-        local.right = width;
-        local.bottom = local.bottom.checked_add(height / 2)?;
-    }
+    // DWM 给出相对于含边框窗口的整组按钮。零宽锚点也可能来自无关闭键窗体，交给 UIA 核实。
     let r = RECT {
         left: window.left.checked_add(local.left)?,
         top: window.top.checked_add(local.top)?,
@@ -84,38 +47,121 @@ fn caption(window: RECT, local: RECT) -> Option<RECT> {
     };
     (intersection(window, r) == Some(r)).then_some(r)
 }
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Source {
     pub hwnd: usize,
     pub pid: u32,
     pub window: RECT,
+    pub caption: Option<RECT>,
+    candidate: Adapter,
 }
 
 impl Source {
-    pub fn lookup(handle: usize) -> Option<Self> {
-        let (pid, info) = external_window(HWND(handle as *mut _))?;
-        if info.dwExStyle.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT) {
-            return None;
+    #[cfg(test)]
+    pub fn fixture(hwnd: usize) -> Self {
+        Self {
+            hwnd,
+            pid: 1,
+            window: RECT {
+                right: 800,
+                bottom: 600,
+                ..Default::default()
+            },
+            caption: None,
+            candidate: Adapter::Windows,
         }
-        Some(Self {
-            hwnd: handle,
-            pid,
-            window: info.rcWindow,
-        })
     }
 
-    pub fn caption(self) -> Option<RECT> {
+    pub fn lookup(handle: usize) -> Option<Self> {
+        let hwnd = HWND(handle as *mut _);
+        let mut info = WINDOWINFO {
+            cbSize: size_of::<WINDOWINFO>() as u32,
+            ..Default::default()
+        };
+        let mut pid = 0;
+        let mut class = [0; 256];
+        let mut cloaked = 0u32;
         let mut local = RECT::default();
-        // SAFETY: DWM 只写入调用方的 RECT；窗口已销毁时丢弃结果。
-        unsafe {
+        let len;
+        // SAFETY: USER32、DWM 只写入指定大小的栈缓冲区。无系统标题栏时仍保留窗口供后台识别。
+        let caption = unsafe {
+            if hwnd.is_invalid()
+                || GetWindowThreadProcessId(hwnd, Some(&mut pid)) == 0
+                || pid == 0
+                || pid == std::process::id()
+                || GetWindowInfo(hwnd, &mut info).is_err()
+                || !info.dwStyle.contains(WS_VISIBLE)
+                || (info.dwStyle & (WS_MINIMIZE | WS_CHILD)).0 != 0
+                || info.dwExStyle.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+                || GetAncestor(hwnd, GA_ROOT) != hwnd
+                || hwnd == GetDesktopWindow()
+                || hwnd == GetShellWindow()
+            {
+                return None;
+            }
+            len = GetClassNameW(hwnd, &mut class) as usize;
+            if len == 0 || shell_class(&class[..len]) {
+                return None;
+            }
             DwmGetWindowAttribute(
-                HWND(self.hwnd as *mut _),
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .ok()?;
+            if cloaked != 0 {
+                return None;
+            }
+            DwmGetWindowAttribute(
+                hwnd,
                 DWMWA_CAPTION_BUTTON_BOUNDS,
                 (&raw mut local).cast(),
                 size_of::<RECT>() as u32,
             )
-            .ok()?;
         }
-        caption(self.window, local)
+        .ok()
+        .and_then(|_| caption(info.rcWindow, local));
+        Some(Self {
+            hwnd: handle,
+            pid,
+            window: info.rcWindow,
+            caption,
+            candidate: Adapter::candidate(&class[..len]),
+        })
     }
+
+    pub fn needs_scan(self, enabled: Enabled) -> bool {
+        self.caption.is_none() || self.candidate.scan_extras(enabled)
+    }
+
+    pub fn adapter(self, enabled: Enabled) -> Adapter {
+        if self.candidate.scan_extras(enabled)
+            && executable(self.pid).is_some_and(|exe| self.candidate.matches(&exe))
+        {
+            self.candidate
+        } else {
+            Adapter::Windows
+        }
+    }
+}
+
+#[test]
+fn maximized_window_keeps_the_entire_dwm_group_and_taller_browser_buttons() {
+    let rect = |left, top, right, bottom| RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let window = rect(-11, -11, 3851, 2171);
+    let group = caption(window, rect(3630, 0, 3850, 44));
+    assert_eq!(group, Some(rect(3619, -11, 3839, 33)));
+    let buttons = super::watch::Controls {
+        caption: Some(rect(3635, 0, 3840, 60)),
+        ..Default::default()
+    };
+    assert_eq!(buttons.with_caption(group), Some(rect(3619, -11, 3840, 60)));
+    assert_eq!(caption(window, rect(3850, 0, 3850, 44)), None);
 }

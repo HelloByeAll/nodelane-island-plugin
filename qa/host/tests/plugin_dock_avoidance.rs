@@ -11,13 +11,16 @@ use island_core::{
 use island_script::{PluginEvent, PluginRouter, RuntimePaths, Supervisor};
 use std::{
     fs,
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 
 const ID: &str = "dock-avoidance";
 
 fn run(mock: bool) {
+    // Safe Mode 过滤器由进程独占，两个用例不能同时启动宿主。
+    static HOST: Mutex<()> = Mutex::new(());
+    let _guard = HOST.lock().unwrap_or_else(|e| e.into_inner());
     let root = files::Files::with_plugins("Island positioning");
     let dir = root.dir.join("plugins").join(ID);
     fs::create_dir_all(dir.join("island")).unwrap();
@@ -31,25 +34,57 @@ fn run(mock: bool) {
             r#"
         local clear, blocked = false, false
         island.on("block", function() blocked = true end)
+        local tabs = {
+            {adapter="wps",left=80,top=0,right=250,bottom=40},
+            {adapter="wps",left=250,top=0,right=420,bottom=40}
+        }
+        island.on("ribbon", function()
+            tabs[3] = {adapter="wps",left=0,top=40,right=1600,bottom=150}
+        end)
         package.preload["island.obstacles"] = function()
             return {
-                start=function() return true end,
+                start=function(options)
+                    assert(type(options.browser) == "boolean" and type(options.wps) == "boolean")
+                    return options
+                end,
                 stop=function() end,
-                snapshot=function(_, ...)
+                snapshot=function(options, ...)
                     local count = select('#', ...)
                     assert(count == 0 or count == 4 or count == 8)
-                    if clear and not blocked then return {} end
+                    if options.browser and clear and not blocked then return {} end
                     clear = true
-                    return {
-                        {left=110,top=4,right=136,bottom=36},
-                        {left=-1450,top=0,right=-1420,bottom=60}
+                    local regions = {
+                        {adapter="windows",left=-1450,top=0,right=-1420,bottom=60}
                     }
+                    if options.browser then
+                        regions[#regions+1] = {adapter="browser",left=110,top=4,right=136,bottom=36}
+                    end
+                    if options.wps then
+                        for _, tab in ipairs(tabs) do regions[#regions+1] = tab end
+                    end
+                    return regions
                 end
             }
         end
         "#,
         );
     } else {
+        let start = entry.find("]]").unwrap() + 2;
+        entry.insert_str(
+            start,
+            r#"
+        local module = require("island.obstacles")
+        assert(not module.start { wps = 1 })
+        local snapshot = module.snapshot
+        module.snapshot = function(...)
+            local regions = assert(snapshot(...))
+            for _, r in ipairs(regions) do
+                assert(r.adapter == "browser" or r.adapter == "wps" or r.adapter == "windows")
+            end
+            return regions
+        end
+        "#,
+        );
         fs::copy(
             cdylib::build(&["obstacles"], false).join("island_obstacles.dll"),
             dir.join("island/obstacles.dll"),
@@ -121,7 +156,12 @@ fn run(mock: bool) {
     };
     if mock {
         assert_eq!(points.len(), 2);
-        assert!(points.iter().any(|(k, p)| *k == 0 && p.y == 42.));
+        // 原位先命中前景浏览器，向下避让时还要越过后方 WPS 露出的标签。
+        assert!(
+            points
+                .iter()
+                .any(|(k, p)| *k == 0 && p.x == 100. && p.y == 46.)
+        );
         assert!(points.iter().any(|(k, p)| *k == 44 && p.y == 46.));
         send(2, [dock, second].into());
         until(&|i| matches!(i,Input::TemporaryPositions{revision:2,points,..} if points.len()==2));
@@ -171,6 +211,63 @@ fn run(mock: bool) {
         until(
             &|i| matches!(i,Input::TemporaryPositions{revision:5,points,..} if points.len()==1 && points[0].0==0 && points[0].1.y==110.),
         );
+        // 设置切换由宿主换代，只有新观察器能处理后续定位。WPS 先绕过两个完整标签。
+        for (revision, browser, wps) in [(6, false, true), (7, false, false), (8, true, false)] {
+            fs::write(
+                root.dir.join("config.toml"),
+                format!("[plugins.dock-avoidance.settings]\nbrowser = {browser}\nwps = {wps}\n"),
+            )
+            .unwrap();
+            let Input::PositionProvider(Some((plugin, generation))) =
+                until(&|i| matches!(i, Input::PositionProvider(Some(_))))
+            else {
+                panic!()
+            };
+            assert!(routes.route(StageEvent::PositionContext {
+                plugin,
+                generation,
+                revision,
+                context: if wps {
+                    [dock].into()
+                } else {
+                    [dock, second].into()
+                }
+            }));
+            if !wps {
+                // 关掉两个适配器仍避开副屏标题栏；单独恢复浏览器后，主屏只避开浏览器按钮。
+                let Input::TemporaryPositions { points, .. } = until(
+                    &|i| matches!(i, Input::TemporaryPositions { revision: r, .. } if *r == revision),
+                ) else {
+                    panic!()
+                };
+                assert_eq!(points.len(), 1 + usize::from(browser));
+                assert!(points.iter().any(|(k, p)| *k == 44 && p.y == 46.));
+                if browser {
+                    assert!(
+                        points
+                            .iter()
+                            .any(|(k, p)| *k == 0 && p.x == 100. && p.y == 42.)
+                    );
+                }
+                continue;
+            }
+            until(
+                &|i| matches!(i,Input::TemporaryPositions{revision:6,points,..} if points.len()==1 && points[0].1.x==426. && points[0].1.y==8.),
+            );
+            // 功能区占满整行后不能落在标签间隙或工具栏内，落在工具栏下沿加间距处。
+            for name in ["ribbon", "island.obstacles.changed"] {
+                assert!(routes.send(
+                    ID,
+                    PluginEvent::Custom {
+                        name: name.into(),
+                        payload: None
+                    }
+                ));
+            }
+            until(
+                &|i| matches!(i,Input::TemporaryPositions{revision:6,points,..} if points.len()==1 && points[0].1.x==100. && points[0].1.y==156.),
+            );
+        }
     }
     fs::remove_file(dir.join("init.lua")).unwrap();
     until(&|i| matches!(i, Input::PositionProvider(None)));

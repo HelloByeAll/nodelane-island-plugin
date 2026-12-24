@@ -2,17 +2,21 @@
 ==IslandPlugin==
 @id          dock-avoidance
 @name        自动避让
-@description 让顶部和右侧的胶囊避开窗口控制按钮、标签页关闭按钮和新建标签页按钮
-@version     0.1.0
+@description 让顶部和右侧的胶囊避开窗口标题栏按钮、浏览器标签按钮和 WPS 标签页与工具栏
+@version     0.1.2
 @author      NodeLane
 @api         1
 @min_host    0.4.13
+@icon        dock-avoidance.store/icon.png
+@tags        系统 效率 窗口 浏览器 WPS
 ==/IslandPlugin==
 
 ==Settings==
 detached = { type = "toggle", label = "同时避让脱离胶囊", default = true }
 gap = { type = "slider", label = "安全间距", default = 6, min = 0, max = 24, step = 1, unit = "DIP" }
 delay = { type = "slider", label = "归位延迟", default = 1000, min = 0, max = 3000, step = 100, unit = "ms" }
+browser = { type = "toggle", group = "应用避让", label = "浏览器（Chrome / Edge）", default = true, description = "优先向下避开标签页关闭键和新建按钮。" }
+wps = { type = "toggle", group = "应用避让", label = "WPS Office", default = true, description = "优先向右避开标签页和工具栏，右侧空间不足时向下移动。" }
 ==/Settings==
 ]]
 
@@ -103,7 +107,9 @@ assert(positioning.on_context(function(next_context)
         end
     end
     -- 屏幕变化只更新观察范围；空范围退订，保留工作线程，不同步等待扫描退出。
-    if not watcher and #screens > 0 then watcher = assert(detector.start()) end
+    if not watcher and #screens > 0 then
+        watcher = assert(detector.start { browser = island.settings.browser, wps = island.settings.wps })
+    end
     local live = {}
     for _, t in ipairs(context.targets) do
         if supports(t) then

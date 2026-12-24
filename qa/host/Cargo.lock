@@ -388,7 +388,9 @@ name = "island-http"
 version = "0.4.13"
 dependencies = [
  "curl",
+ "ring",
  "thiserror",
+ "url",
  "windows",
 ]
 

@@ -8,7 +8,7 @@ local function blockers(t, windows, occupied, gap)
         local right = math.min(m.width, r.right / s - m.x)
         local bottom = math.min(m.height, r.bottom / s - m.y)
         if right > l and bottom > top then
-            result[#result + 1] = {l - gap, top - gap, right + gap, bottom + gap}
+            result[#result + 1] = {l - gap, top - gap, right + gap, bottom + gap, r.adapter}
         end
     end
     -- 先为同屏未移动的胶囊保留原位；已决策的胶囊改用新位置。
@@ -33,7 +33,8 @@ function policy.resolve(t, windows, occupied, gap, last)
     end
     local right = work.x + work.width - home.width - 8
     local bottom = work.y + work.height - home.height - 8
-    if not blocker(home.x, home.y) then
+    local hit = blocker(home.x, home.y)
+    if not hit then
         -- 原位恢复后，只有当前落点仍安全，才能继续等待。
         if last and last.x <= right and last.y <= bottom and not blocker(last.x, last.y) then
             return last, true
@@ -54,6 +55,11 @@ function policy.resolve(t, windows, occupied, gap, last)
             end
             x = next_x
         end
+    end
+    -- 按原位命中的控件决定方向。WPS 先沿同一行向右跳过连续标签，整行放不下再向下找。
+    if hit[5] == "wps" then
+        local across = search(home.y, home.y)
+        if across then return across end
     end
     local split = home.y + 5 * home.height
     return search(home.y, math.min(split, bottom)) or search(split, bottom)

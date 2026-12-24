@@ -4,9 +4,10 @@ mod adapters;
 #[path = "../../lua.rs"]
 mod lua;
 mod source;
-mod tabs;
+mod uia;
 mod watch;
 
+use adapters::Enabled;
 use lua::{Function, Lua};
 use source::Source;
 use std::ffi::{c_char, c_int, c_void};
@@ -25,11 +26,29 @@ unsafe extern "C-unwind" {
     fn lua_setmetatable(l: Lua, index: c_int) -> c_int;
     fn lua_pushcclosure(l: Lua, f: Function, upvalues: c_int);
     fn lua_tonumber(l: Lua, index: c_int) -> f64;
+    fn lua_toboolean(l: Lua, index: c_int) -> c_int;
     fn lua_gettop(l: Lua) -> c_int;
     fn lua_rawseti(l: Lua, index: c_int, key: c_int);
 }
 
 extern "C-unwind" fn start(lua: Lua) -> c_int {
+    let toggle = |lua: Lua, index| {
+        if lua.kind(index) != 1 {
+            return Err(c"expected a boolean");
+        }
+        // SAFETY: 已确认参数为当前栈帧中的布尔值。
+        Ok(unsafe { lua_toboolean(lua, index) } != 0)
+    };
+    let (Ok(browser), Ok(wps)) = (
+        lua.field(1, c"browser", toggle),
+        lua.field(1, c"wps", toggle),
+    ) else {
+        return lua.failure("expected boolean browser and wps options");
+    };
+    let enabled = Enabled {
+        browser: browser.unwrap_or(true),
+        wps: wps.unwrap_or(true),
+    };
     let Some((post, handle)) = lua.host().and_then(|(api, h)| Some((api.post?, h))) else {
         return lua.failure("missing Island native API");
     };
@@ -44,7 +63,7 @@ extern "C-unwind" fn start(lua: Lua) -> c_int {
         lua_setmetatable(lua, -2);
         slot
     };
-    let Some(watcher) = Watcher::start(post, handle) else {
+    let Some(watcher) = Watcher::start(post, handle, enabled) else {
         return lua.failure("cannot start window observer");
     };
     // SAFETY: 栈顶 userdata 仍存活且无人借用。
@@ -95,8 +114,10 @@ extern "C-unwind" fn snapshot(lua: Lua) -> c_int {
     };
     let rects = w.snapshot(screens);
     lua.table(0);
-    for (i, r) in rects.into_iter().enumerate() {
-        lua.table(4);
+    for (i, (r, adapter)) in rects.into_iter().enumerate() {
+        lua.table(5);
+        lua.push_bytes(adapter.id());
+        lua.set(c"adapter");
         for (key, value) in [
             (c"left", r.left),
             (c"top", r.top),

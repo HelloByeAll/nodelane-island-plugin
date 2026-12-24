@@ -1,4 +1,9 @@
-use super::{Source, lua::Post, tabs};
+use super::{
+    Source,
+    adapters::{Adapter, Enabled},
+    lua::Post,
+    uia,
+};
 use std::{
     sync::{
         Arc, Mutex,
@@ -26,48 +31,136 @@ pub(super) fn intersection(a: RECT, b: RECT) -> Option<RECT> {
 }
 
 #[derive(Default)]
+pub(super) struct Controls {
+    pub adapter: Adapter,
+    pub caption: Option<RECT>,
+    pub regions: Vec<RECT>,
+}
+
+impl Controls {
+    // 浏览器自绘的按钮可能比 DWM 报告的范围更高，保留两者覆盖的整组区域。
+    pub fn with_caption(&self, other: Option<RECT>) -> Option<RECT> {
+        self.caption.into_iter().chain(other).reduce(|a, b| RECT {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        })
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Mailbox {
     pub generation: u64,
     pub sources: Vec<Source>,
-    ready: Vec<(Source, Vec<RECT>)>,
+    pub requested: bool,
+    pub settle: bool,
+    recheck: bool,
+    ready: Vec<(Source, Controls)>,
     posted: bool,
 }
 
 impl Mailbox {
-    fn request(&mut self, sources: Vec<Source>) {
-        self.generation = self.generation.wrapping_add(1);
-        // 暂停期间可能不再接收旧通知，重新启用时必须能投递第一份结果。
-        if sources.is_empty() {
-            self.posted = false;
+    fn request(&mut self, sources: Vec<Source>, settle: bool) -> bool {
+        if sources.is_empty() && !settle {
+            // 暂停或卸载时取消尚未发出的延迟复核。
+            self.settle = false;
         }
-        self.sources = sources;
-        self.ready.clear();
+        // 只在窗口更替时退役整批结果。拖动时按完整 Source 丢弃旧坐标，保留其他窗口的扫描。
+        if self.sources != sources {
+            let identity = |s: &Source| (s.hwnd, s.pid);
+            if !self
+                .sources
+                .iter()
+                .map(identity)
+                .eq(sources.iter().map(identity))
+            {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            self.ready.retain(|(s, _)| sources.contains(s));
+            self.sources = sources;
+        } else if !settle {
+            return false;
+        }
+        self.requested = true;
+        self.settle |= settle;
+        true
+    }
+
+    pub fn current(&self, generation: u64, source: Source) -> bool {
+        self.generation == generation && self.sources.contains(&source)
+    }
+
+    // 显示、还原和焦点事件可能早于 DWM 就绪。合并窗口事件后再核对一次，结果不再触发复核。
+    pub fn recheck(&mut self, post: impl FnOnce() -> bool) {
+        self.recheck = true;
+        self.posted = self.posted || post();
     }
 
     pub fn publish(
         &mut self,
         generation: u64,
         source: Source,
-        tabs: Vec<RECT>,
+        controls: Controls,
         post: impl FnOnce() -> bool,
     ) {
-        if self.generation == generation && self.sources.contains(&source) {
+        if self.current(generation, source) {
             self.ready.retain(|(s, _)| *s != source);
-            self.ready.push((source, tabs));
+            self.ready.push((source, controls));
             self.posted = self.posted || post();
         }
     }
 
-    fn take(&mut self) -> Vec<(Source, Vec<RECT>)> {
+    fn take(&mut self) -> (bool, Vec<(Source, Controls)>) {
         self.posted = false;
-        std::mem::take(&mut self.ready)
+        (
+            std::mem::take(&mut self.recheck),
+            std::mem::take(&mut self.ready),
+        )
     }
 }
 
 struct Owner {
     source: Source,
-    caption: Option<RECT>,
-    tabs: Vec<RECT>,
+    controls: Controls,
+}
+
+impl Owner {
+    fn update(&mut self, now: Source) {
+        let old = std::mem::replace(&mut self.source, now);
+        if old.pid != now.pid {
+            self.controls = Controls::default();
+            return;
+        }
+        if old.caption.is_some() != now.caption.is_some() {
+            self.controls.caption = None;
+        }
+        if old.window == now.window {
+            return;
+        }
+        // 异步重测期间，标题栏按钮跟随右边缘，标签跟随左边缘。
+        let dy = now.window.top.saturating_sub(old.window.top);
+        let shift = |r: &mut RECT, dx: i32| {
+            r.left = r.left.saturating_add(dx);
+            r.right = r.right.saturating_add(dx);
+            r.top = r.top.saturating_add(dy);
+            r.bottom = r.bottom.saturating_add(dy);
+            intersection(*r, now.window).is_some()
+        };
+        if let Some(r) = &mut self.controls.caption
+            && !shift(r, now.window.right.saturating_sub(old.window.right))
+        {
+            self.controls.caption = None;
+        }
+        let dx = now.window.left.saturating_sub(old.window.left);
+        self.controls.regions.retain_mut(|r| shift(r, dx));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Moved(usize),
+    Desktop,
 }
 
 // 每代独占影子 DLL。WinEvent 在安装它的插件线程回调，只合并通知，不重入 Lua。
@@ -75,7 +168,7 @@ struct Events {
     post: Post,
     handle: u64,
     owners: Vec<usize>,
-    dirty: bool,
+    pending: Option<Change>,
     active: bool,
 }
 static EVENTS: Mutex<Option<Events>> = Mutex::new(None);
@@ -98,24 +191,53 @@ unsafe extern "system" fn changed(
     _: u32,
     _: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND
-        && (object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid())
-    {
-        return;
-    }
-    // SAFETY: 只读前台句柄，不向窗口发消息。
-    let focus = event == EVENT_SYSTEM_FOREGROUND || hwnd == unsafe { GetForegroundWindow() };
     let mut guard = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = guard.as_mut()
-        && s.active
-        && !s.dirty
-        && (focus || s.owners.contains(&(hwnd.0 as usize)))
-    {
-        s.dirty = notify(s.post, s.handle);
+    if let Some(s) = guard.as_mut().filter(|s| s.active) {
+        s.record(event, hwnd, object, child);
+    }
+}
+
+impl Events {
+    fn record(&mut self, event: u32, hwnd: HWND, object: i32, child: i32) {
+        if self.pending == Some(Change::Desktop) {
+            return;
+        }
+        // 异步回调执行时前台可能已经换人，不能用当前焦点过滤新出现的窗口。
+        let handle = hwnd.0 as usize;
+        let known = self.owners.contains(&handle);
+        // SAFETY: 只读 USER32 窗口关系；已销毁的句柄只能通过已有记录判断。
+        let change = match event {
+            EVENT_SYSTEM_FOREGROUND => Change::Desktop,
+            EVENT_OBJECT_REORDER if hwnd == unsafe { GetDesktopWindow() } => Change::Desktop,
+            EVENT_OBJECT_REORDER => return,
+            _ if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() => return,
+            EVENT_OBJECT_DESTROY
+            | EVENT_OBJECT_HIDE
+            | EVENT_OBJECT_CLOAKED
+            | EVENT_SYSTEM_MINIMIZESTART => {
+                if !known {
+                    return;
+                }
+                Change::Desktop
+            }
+            EVENT_OBJECT_LOCATIONCHANGE if known => Change::Moved(handle),
+            _ if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd => return,
+            EVENT_OBJECT_LOCATIONCHANGE if !unsafe { IsWindowVisible(hwnd) }.as_bool() => return,
+            _ => Change::Desktop,
+        };
+        // 只合并通知，不能让先到的移动事件吞掉同批次的窗口增删或重排。
+        if let Some(pending) = self.pending {
+            if pending != change {
+                self.pending = Some(Change::Desktop);
+            }
+        } else if notify(self.post, self.handle) {
+            self.pending = Some(change);
+        }
     }
 }
 
 pub(super) struct Watcher {
+    enabled: Enabled,
     mailbox: Arc<Mutex<Mailbox>>,
     signal: Option<Arc<SyncSender<()>>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -125,7 +247,7 @@ pub(super) struct Watcher {
 }
 
 impl Watcher {
-    pub fn start(post: Post, handle: u64) -> Option<Self> {
+    pub fn start(post: Post, handle: u64, enabled: Enabled) -> Option<Self> {
         let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
         if events.is_some() {
             return None;
@@ -133,6 +255,7 @@ impl Watcher {
         let mut hooks = Vec::new();
         for event in [
             EVENT_SYSTEM_FOREGROUND,
+            EVENT_OBJECT_REORDER,
             EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_SYSTEM_MOVESIZEEND,
             EVENT_SYSTEM_MINIMIZESTART,
@@ -171,7 +294,7 @@ impl Watcher {
                 // SAFETY: 所有 UIA 接口只在当前 MTA 使用，释放完订阅才退出 COM。
                 unsafe {
                     if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                        let _ = tabs::watch(shared, wake, rx, || notify(post, handle));
+                        let _ = uia::watch(shared, wake, rx, enabled, || notify(post, handle));
                         CoUninitialize();
                     }
                 }
@@ -181,10 +304,11 @@ impl Watcher {
             post,
             handle,
             owners: Vec::new(),
-            dirty: false,
+            pending: None,
             active: false,
         });
         Some(Self {
+            enabled,
             mailbox,
             signal: Some(tx),
             worker: Some(worker),
@@ -194,148 +318,119 @@ impl Watcher {
         })
     }
 
-    pub fn snapshot(&mut self, screens: Vec<RECT>) -> Vec<RECT> {
+    pub fn snapshot(&mut self, screens: Vec<RECT>) -> Vec<(RECT, Adapter)> {
         let topology = self.screens != screens;
         self.screens = screens;
-        let dirty = EVENTS
+        let change = EVENTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .is_some_and(|s| std::mem::take(&mut s.dirty));
-        self.receive();
-        if dirty || topology {
-            if topology && !self.screens.is_empty() {
-                self.discover();
-            }
-            self.refresh();
+            .and_then(|s| s.pending.take());
+        let settle = topology || change == Some(Change::Desktop);
+        let change = if self.receive() || topology {
+            Some(Change::Desktop)
+        } else {
+            change
+        };
+        if let Some(change) = change {
+            self.reconcile(change);
+            self.refresh(settle);
             if let Some(s) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 s.active = !self.screens.is_empty();
                 s.owners.clear();
-                s.owners.extend(self.handles());
+                s.owners.extend(self.owners.iter().map(|o| o.source.hwnd));
             }
         }
         self.buttons().collect()
     }
 
-    // 首次启用或加入新屏时按 Z 序补齐非前台窗口。已有窗口保留标签缓存，
-    // 下面的 reconcile 再检查进程、几何和屏幕交集。
-    fn discover(&mut self) {
+    // EnumWindows 按真实 Z 序包含未激活窗口；单纯拖动则复用现有顺序。
+    fn discover() -> Option<Vec<usize>> {
         unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
             // SAFETY: EnumWindows 在本次调用返回前同步访问此私有数组。
-            unsafe { &mut *(data.0 as *mut Vec<usize>) }.push(hwnd.0 as usize);
+            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                unsafe { &mut *(data.0 as *mut Vec<usize>) }.push(hwnd.0 as usize);
+            }
             true.into()
         }
         let mut handles = Vec::<usize>::new();
         // SAFETY: 枚举不保留数组地址，不从回调进入 Lua。
-        if unsafe { EnumWindows(Some(collect), LPARAM((&raw mut handles) as isize)) }.is_err() {
+        unsafe { EnumWindows(Some(collect), LPARAM((&raw mut handles) as isize)) }.ok()?;
+        Some(handles)
+    }
+
+    fn reconcile(&mut self, change: Change) {
+        if self.screens.is_empty() {
+            self.owners.clear();
             return;
         }
-        let mut previous = std::mem::take(&mut self.owners);
-        for handle in handles {
-            if let Some(i) = previous.iter().position(|o| o.source.hwnd == handle) {
-                self.owners.push(previous.swap_remove(i));
-            } else if let Some(source) = Source::lookup(handle) {
-                self.owners.push(Owner {
-                    source,
-                    caption: None,
-                    tabs: Vec::new(),
-                });
-            }
-        }
-    }
-
-    // 焦点变化只增加候选，不表示原窗口已消失。按 HWND 和 PID 分别复核。
-    fn reconcile(
-        &mut self,
-        focus: Option<Source>,
-        lookup: impl Fn(usize) -> Option<Source>,
-        caption: impl Fn(Source) -> Option<RECT>,
-    ) {
+        // 右侧停靠的胶囊也可能遇到屏幕中段的标题栏，扫描带只限制窗口内部的遍历。
         let relevant = |s: &Source| {
-            self.screens.iter().any(|screen| {
-                intersection(*screen, s.window).is_some()
-                    && s.window.top < screen.top.saturating_add(256)
-            })
+            self.screens
+                .iter()
+                .any(|&screen| intersection(screen, s.window).is_some())
         };
-        let focus = focus.filter(relevant);
-        self.owners.retain_mut(|owner| {
-            let old = owner.source;
-            let Some(now) = focus
-                .filter(|s| s.hwnd == old.hwnd)
-                .or_else(|| lookup(old.hwnd))
-                .filter(relevant)
-            else {
-                return false;
-            };
-            if old.pid != now.pid {
-                return false;
-            }
-            if old.window != now.window {
-                // 平移已有按钮，在异步重测期间避免先发空快照。裁掉移出窗口的旧坐标。
-                let dx = now.window.left.saturating_sub(old.window.left);
-                let dy = now.window.top.saturating_sub(old.window.top);
-                owner.tabs.retain_mut(|r| {
-                    r.left = r.left.saturating_add(dx);
-                    r.right = r.right.saturating_add(dx);
-                    r.top = r.top.saturating_add(dy);
-                    r.bottom = r.bottom.saturating_add(dy);
-                    intersection(*r, now.window).is_some()
+        if let Change::Moved(handle) = change {
+            self.owners.retain_mut(|o| {
+                if o.source.hwnd != handle {
+                    return true;
+                }
+                let Some(now) = Source::lookup(handle).filter(relevant) else {
+                    return false;
+                };
+                o.update(now);
+                true
+            });
+            return;
+        }
+        let Some(handles) = Self::discover() else {
+            return;
+        };
+        let mut previous = std::mem::take(&mut self.owners);
+        for now in handles
+            .into_iter()
+            .filter_map(Source::lookup)
+            .filter(relevant)
+        {
+            if let Some(i) = previous.iter().position(|o| o.source.hwnd == now.hwnd) {
+                let mut owner = previous.swap_remove(i);
+                owner.update(now);
+                self.owners.push(owner);
+            } else {
+                self.owners.push(Owner {
+                    source: now,
+                    controls: Controls::default(),
                 });
             }
-            owner.source = now;
-            owner.caption = caption(now);
-            true
-        });
-        if let Some(s) = focus {
-            let entry = if let Some(i) = self.owners.iter().position(|o| o.source == s) {
-                self.owners.remove(i)
-            } else {
-                Owner {
-                    source: s,
-                    caption: caption(s),
-                    tabs: Vec::new(),
-                }
-            };
-            self.owners.insert(0, entry);
         }
     }
 
-    pub fn handles(&self) -> impl Iterator<Item = usize> + '_ {
-        self.owners.iter().map(|o| o.source.hwnd)
-    }
-
-    fn accept(&mut self, source: Source, tabs: Vec<RECT>) {
-        if let Some(owner) = self.owners.iter_mut().find(|o| o.source == source) {
-            owner.tabs = tabs;
-        }
-    }
-
-    fn buttons(&self) -> impl Iterator<Item = RECT> + Clone + '_ {
+    fn buttons(&self) -> impl Iterator<Item = (RECT, Adapter)> + '_ {
         self.owners.iter().enumerate().flat_map(move |(i, o)| {
-            o.caption
+            // 标题栏始终按通用策略处理。额外区域携带适配器标识，由 Lua 决定移动方向。
+            o.controls
+                .with_caption(o.source.caption)
                 .into_iter()
-                .chain(o.tabs.iter().copied())
-                .filter(move |b| {
+                .map(|r| (r, Adapter::Windows))
+                .chain(o.controls.regions.iter().map(|&r| (r, o.controls.adapter)))
+                .filter(move |(b, _)| {
                     !self.owners[..i]
                         .iter()
                         .any(|top| intersection(top.source.window, *b) == Some(*b))
                 })
         })
     }
-    fn refresh(&mut self) {
-        // SAFETY: 前台句柄可能已失效，lookup 复核可见性及所有者。
-        let focus = unsafe { GetForegroundWindow() };
-        self.reconcile(
-            Source::lookup(focus.0 as usize),
-            Source::lookup,
-            Source::caption,
-        );
+
+    fn refresh(&mut self, settle: bool) {
         // 全部被上层窗口盖住的标签行暂不遍历；保留缓存，露出时重新核验。
         let sources = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, o)| {
+                if !o.source.needs_scan(self.enabled) {
+                    return false;
+                }
                 if *i == 0 {
                     return true;
                 }
@@ -347,30 +442,30 @@ impl Watcher {
             })
             .map(|(_, o)| o.source)
             .collect();
-        self.request(sources);
-    }
-
-    fn request(&self, sources: Vec<Source>) {
-        self.mailbox
+        let requested = self
+            .mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .request(sources);
-        if let Some(signal) = &self.signal {
+            .request(sources, settle && !self.screens.is_empty());
+        if requested && let Some(signal) = &self.signal {
             let _ = signal.try_send(());
         }
     }
 
-    pub fn receive(&mut self) {
-        let ready = self
+    fn receive(&mut self) -> bool {
+        let (mut recheck, ready) = self
             .mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        for (source, tabs) in ready {
-            if Source::lookup(source.hwnd) == Some(source) {
-                self.accept(source, tabs);
+        for (source, controls) in ready {
+            if Source::lookup(source.hwnd) != Some(source) {
+                recheck = true;
+            } else if let Some(owner) = self.owners.iter_mut().find(|o| o.source == source) {
+                owner.controls = controls;
             }
         }
+        recheck
     }
 }
 
@@ -382,10 +477,85 @@ impl Drop for Watcher {
         self.mailbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .request(Vec::new());
+            .request(Vec::new(), false);
         self.signal.take();
         if let Some(thread) = self.worker.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::core::w;
+
+    #[test]
+    fn nonactivating_show_upgrades_a_queued_move_to_desktop_discovery() {
+        static POSTS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn post(_: u64, _: *const i8, _: *const i8, _: usize) -> i32 {
+            POSTS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        // SAFETY: 隐藏的顶层测试窗不会抢占桌面焦点，仅用其真实窗口关系模拟延迟送达的事件。
+        unsafe {
+            let old = GetDesktopWindow();
+            let new = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut events = Events {
+                post,
+                handle: 1,
+                owners: vec![old.0 as usize],
+                pending: None,
+                active: true,
+            };
+            events.record(EVENT_OBJECT_SHOW, new, OBJID_CLIENT.0, 0);
+            assert_eq!(events.pending, None);
+            events.record(EVENT_OBJECT_LOCATIONCHANGE, old, OBJID_WINDOW.0, 0);
+            assert_eq!(events.pending, Some(Change::Moved(old.0 as usize)));
+            events.record(EVENT_OBJECT_SHOW, new, OBJID_WINDOW.0, 0);
+            assert_eq!(events.pending.take(), Some(Change::Desktop));
+            assert_eq!(POSTS.load(Ordering::Relaxed), 1);
+            events.record(EVENT_SYSTEM_MINIMIZEEND, new, OBJID_WINDOW.0, 0);
+            assert_eq!(events.pending.take(), Some(Change::Desktop));
+            DestroyWindow(new).unwrap();
+        }
+    }
+
+    #[test]
+    fn moving_one_window_preserves_other_results_but_rejects_stale_bounds() {
+        let a = Source::fixture(1);
+        let b = Source::fixture(2);
+        let mut moved = b;
+        moved.window.left = 20;
+        let mut m = Mailbox::default();
+        assert!(m.request(vec![a, b], true));
+        let generation = m.generation;
+        assert!(!m.request(vec![a, b], false));
+        assert!(m.request(vec![a, moved], false));
+        m.publish(generation, b, Controls::default(), || {
+            panic!("旧坐标不能投递")
+        });
+        m.publish(generation, a, Controls::default(), || true);
+        let (_, ready) = m.take();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0.hwnd, a.hwnd);
+        m.request(vec![], false);
+        m.request(vec![a, b], true);
+        assert!(!m.current(generation, a));
     }
 }

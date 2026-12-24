@@ -7,6 +7,7 @@ mod temp;
 use island_core::{
     activity::ChannelPolicy,
     prefs::{PluginHealth, PreviewRequest},
+    stage::{Input, StageEvent},
 };
 use island_script::{PluginRouter, RuntimePaths, Supervisor, discover, managed, package};
 use std::{
@@ -14,6 +15,7 @@ use std::{
     fs, io,
     os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use windows::Win32::{
@@ -203,10 +205,30 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     fs::create_dir_all(&paths.config_dir)?;
     fs::write(paths.config_dir.join("config.toml"), config)?;
     let routes = PluginRouter::default();
+    let (tx, rx) = mpsc::channel();
+    let positions = move |input| match input {
+        Input::PositionProvider(_) | Input::TemporaryPositions { .. } => tx.send(input).is_ok(),
+        _ => true,
+    };
     // SAFETY: 临时目录只包含本仓库受信任的发行包，未配置开发目录。
-    let host = unsafe { Supervisor::start(paths, routes.clone(), |_| true) }?;
+    let host = unsafe { Supervisor::start(paths, routes.clone(), positions) }?;
     let changes = routes.subscribe_diagnostics()?;
     let end = Instant::now() + Duration::from_secs(15);
+    // 纯定位插件只有宿主补齐的隐含渠道，用真实的定位回执检查签名包是否就绪。
+    let next_position = || rx.recv_timeout(end.saturating_duration_since(Instant::now()));
+    let Input::PositionProvider(Some((provider, generation))) = next_position()? else {
+        panic!("未注册定位提供者")
+    };
+    assert!(routes.route(StageEvent::PositionContext {
+        plugin: provider.clone(),
+        generation,
+        revision: 1,
+        context: [].into(),
+    }));
+    assert!(matches!(next_position()?,
+        Input::TemporaryPositions { generation: g, revision: 1, points }
+        if g == generation && points.is_empty()
+    ));
     let next_scan = || loop {
         let left = end.saturating_duration_since(Instant::now()).as_millis() as u32;
         assert!(left > 0, "插件未在时限内完成加载或卸载");
@@ -229,7 +251,7 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         for id in &ids {
             let plugin = view.plugin(id).unwrap();
             assert_eq!(plugin.health, PluginHealth::Running, "{id}");
-            ready &= plugin.capabilities.preview;
+            ready &= id == provider.as_ref() || plugin.capabilities.preview;
             // 离线或缺少硬件计数器时也应有常驻单元，不能只验证预览。
             if matches!(id.as_str(), "network" | "resources") {
                 ready &= !plugin.activities.is_empty();
@@ -252,6 +274,14 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             "无法解码图标：{}",
             spec.id
         );
+        if spec.id == provider.as_ref() && !plugin.capabilities.preview {
+            assert_eq!(plugin.generation, Some(generation));
+            assert_eq!(spec.policy.channels.len(), ChannelPolicy::IMPLICIT.len());
+            for (name, policy) in ChannelPolicy::IMPLICIT {
+                assert_eq!(spec.policy.channels[name], policy);
+            }
+            continue;
+        }
         for (name, policy) in &spec.policy.channels {
             let channel = name.to_string();
             let request = match policy {

@@ -1,6 +1,10 @@
-//! 单步读取窗口顶部的容器和标签栏；不进入网页文档，不按窗口标题或进程匹配。
-use super::adapters::*;
-use super::{Mailbox, Source, intersection};
+//! 共用 UIA 遍历、预算和订阅；应用控件规则见 adapters。
+use super::{
+    Mailbox, Source,
+    adapters::{Adapter, Button, Enabled, Visit},
+    intersection,
+    watch::Controls,
+};
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -78,29 +82,54 @@ impl BorrowedPropertyHandler_Impl for Changed_Impl {
 struct Scan<'a> {
     walker: &'a IUIAutomationTreeWalker,
     cache: &'a IUIAutomationCacheRequest,
+    window: RECT,
     band: RECT,
     remaining: usize,
     deadline: Instant,
-    strip: Option<IUIAutomationElement>,
-    buttons: Vec<RECT>,
+    roots: Vec<IUIAutomationElement>,
+    controls: Controls,
 }
 
 impl Scan<'_> {
-    fn children(
+    fn button(
         &mut self,
-        parent: &IUIAutomationElement,
-        depth: u8,
+        node: &IUIAutomationElement,
+        bounds: RECT,
         tab: Option<RECT>,
-    ) -> Option<RECT> {
+        class: &str,
+    ) {
+        let Some(kind) = self.controls.adapter.button(self.band, bounds, tab) else {
+            return;
+        };
+        // SAFETY: 只在当前 MTA 查询候选按钮。Chrome 的标签关闭键常有类名但没有 ID。
+        let matched = kind.identify(class).or_else(|| {
+            [
+                IUIAutomationElement::CurrentAutomationId,
+                IUIAutomationElement::CurrentName,
+            ]
+            .into_iter()
+            .find_map(|get| kind.identify(&unsafe { get(node) }.ok()?.to_string()))
+        });
+        match matched {
+            Some(Button::Caption) => {
+                self.controls.caption = self.controls.with_caption(Some(bounds))
+            }
+            Some(Button::TabClose | Button::NewTab) => self.controls.regions.push(bounds),
+            None => {}
+        }
+    }
+
+    fn children(&mut self, parent: &IUIAutomationElement, depth: u8, tab: Option<RECT>) {
         if depth == 0 {
-            return None;
+            return;
         }
         let mut previous: Option<IUIAutomationElement> = None;
-        let mut row = DocumentRow::default();
-        let mut direct = None;
-        // SAFETY: 逐个读取当前 MTA 的元素；只读标签内或窗口首行按钮的标识和名称。
+        // SAFETY: 逐个读取当前 MTA 的元素，不跨线程保存 UIA 对象。
         unsafe {
             while self.remaining > 0 && Instant::now() < self.deadline {
+                if self.controls.adapter == Adapter::Windows && self.controls.caption.is_some() {
+                    break;
+                }
                 self.remaining -= 1;
                 let next = if let Some(prev) = &previous {
                     self.walker
@@ -123,38 +152,39 @@ impl Scan<'_> {
                 {
                     continue;
                 }
-                if kind == UIA_TabItemControlTypeId && intersection(self.band, bounds).is_some() {
-                    self.children(node, depth - 1, Some(bounds));
-                } else if kind == UIA_ButtonControlTypeId {
-                    direct = Some(bounds);
-                    // 新建标签页按钮可能在标签栏外，不能要求它有 TabItem 祖先或出现在标签栏之后。
-                    let height = bounds.bottom.saturating_sub(bounds.top);
-                    if intersection(self.band, bounds) == Some(bounds)
-                        && (tab.is_some() || bounds.top.saturating_sub(self.band.top) <= height)
-                        && (node
-                            .CurrentAutomationId()
-                            .is_ok_and(|id| tab_button(tab, bounds, &id.to_string()))
-                            || node
-                                .CurrentName()
-                                .is_ok_and(|name| tab_button(tab, bounds, &name.to_string())))
-                    {
-                        self.buttons.push(bounds);
+                let class = node.CachedClassName().unwrap_or_default().to_string();
+                match self
+                    .controls
+                    .adapter
+                    .visit(kind, &class, bounds, self.controls.caption)
+                {
+                    Visit::Skip => {}
+                    Visit::Children => self.children(node, depth - 1, tab),
+                    Visit::TabItem if bounds != RECT::default() => {
+                        self.children(node, depth - 1, Some(bounds));
                     }
-                } else if container(kind) {
-                    if kind == UIA_TabControlTypeId {
-                        self.strip.get_or_insert_with(|| node.clone());
+                    Visit::TabItem => {}
+                    Visit::Button => self.button(node, bounds, tab, &class),
+                    Visit::Watch => {
+                        // Edge 在外层标签栏下还有嵌套 Tab，只订阅最外层。
+                        if self.roots.is_empty() {
+                            self.roots.push(node.clone());
+                        }
+                        self.children(node, depth - 1, tab);
                     }
-                    let child = self.children(node, depth - 1, tab);
-                    if tab.is_none() && kind == UIA_GroupControlTypeId {
-                        row.group(self.band, bounds, child);
+                    Visit::Caption => self.controls.caption = intersection(self.window, bounds),
+                    action @ (Visit::Region | Visit::Toolbar) => {
+                        // 顶部范围只用于剪枝。高 DPI 下功能区可能超出扫描带，保留整个可见矩形。
+                        if let Some(r) = intersection(self.window, bounds) {
+                            self.controls.regions.push(r);
+                            if matches!(action, Visit::Toolbar) {
+                                self.roots.push(node.clone());
+                            }
+                        }
                     }
                 }
             }
         }
-        if row.collect(&mut self.buttons) {
-            self.strip.get_or_insert_with(|| parent.clone());
-        }
-        direct
     }
 }
 
@@ -225,16 +255,18 @@ pub(super) fn watch(
     mailbox: Arc<Mutex<Mailbox>>,
     wake: Weak<SyncSender<()>>,
     rx: Receiver<()>,
+    enabled: Enabled,
     notify: impl Fn() -> bool,
 ) -> Result<()> {
     with_handler(wake, |structure| {
-        scan_windows(mailbox, rx, notify, structure)
+        scan_windows(mailbox, rx, enabled, notify, structure)
     })
 }
 
 fn scan_windows(
     mailbox: Arc<Mutex<Mailbox>>,
     rx: Receiver<()>,
+    enabled: Enabled,
     notify: impl Fn() -> bool,
     structure: IUIAutomationStructureChangedEventHandler,
 ) -> Result<()> {
@@ -249,21 +281,29 @@ fn scan_windows(
             UIA_ControlTypePropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_ClassNamePropertyId,
         ] {
             cache.AddProperty(id)?;
         }
         let property: IUIAutomationPropertyChangedEventHandler = structure.cast()?;
-        let remove = |strip: &IUIAutomationElement| {
-            let _ = uia.RemoveStructureChangedEventHandler(strip, &structure);
-            let _ = uia.RemovePropertyChangedEventHandler(strip, &property);
+        let remove = |roots: &[IUIAutomationElement]| {
+            for root in roots {
+                let _ = uia.RemoveStructureChangedEventHandler(root, &structure);
+                let _ = uia.RemovePropertyChangedEventHandler(root, &property);
+            }
         };
-        let mut subscribed: Vec<((usize, u32), IUIAutomationElement)> = Vec::new();
+        struct Subscription {
+            owner: (usize, u32),
+            adapter: Adapter,
+            roots: Vec<IUIAutomationElement>,
+        }
+        let mut subscribed: Vec<Subscription> = Vec::new();
         let state = || mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scanned = None;
         let mut pending = false;
+        let mut retry = Vec::new();
         while pending || rx.recv().is_ok() {
-            // 只有窗口请求才换代。同代只复核已订阅的标签栏，切窗或停用时打断等待。
-            let current = || scanned == Some(state().generation);
+            // 合并窗口和控件事件。窗口集合没变时不打断已在进行的扫描。
+            let current = || !state().requested;
             let busy = current() && settle_tabs(&rx, Duration::from_millis(230), current);
             if !current() {
                 // 窗口移动期间合并一小批事件，停用时通道断开可立即退出。
@@ -274,103 +314,141 @@ fn scan_windows(
                     }
                 }
             }
-            let (generation, sources) = {
-                let state = state();
-                (state.generation, state.sources.clone())
+            let (generation, sources, controls_only) = {
+                let mut state = state();
+                if std::mem::take(&mut state.settle) {
+                    state.recheck(&notify);
+                }
+                (
+                    state.generation,
+                    state.sources.clone(),
+                    !std::mem::take(&mut state.requested),
+                )
             };
-            let tabs_only = scanned.replace(generation) == Some(generation);
-            subscribed.retain(|(owner, strip)| {
-                if sources.iter().any(|s| (s.hwnd, s.pid) == *owner) {
+            let previous = std::mem::take(&mut retry);
+            subscribed.retain(|sub| {
+                if sources.iter().any(|s| (s.hwnd, s.pid) == sub.owner) {
                     return true;
                 }
-                remove(strip);
+                remove(&sub.roots);
                 false
             });
             for source in sources {
                 let owner = (source.hwnd, source.pid);
-                let slot = subscribed.iter().position(|(s, _)| *s == owner);
-                if tabs_only && slot.is_none() {
+                let slot = subscribed.iter().position(|s| s.owner == owner);
+                if controls_only && slot.is_none() && !previous.contains(&owner) {
                     continue;
                 }
-                if state().generation != generation {
-                    break;
+                if !state().current(generation, source) {
+                    continue;
                 }
                 if Source::lookup(source.hwnd) != Some(source) {
+                    state().recheck(&notify);
                     continue;
                 }
-                let hwnd = HWND(source.hwnd as *mut _);
+                // 同一窗口复查时复用已核实的进程身份。
+                let adapter =
+                    slot.map_or_else(|| source.adapter(enabled), |i| subscribed[i].adapter);
+                if adapter == Adapter::Windows && source.caption.is_some() {
+                    continue;
+                }
+                // 新窗口的 UIA 树可能尚未建好，首次拿不到订阅根也要在静默后补查一次。
+                if !controls_only && adapter != Adapter::Windows {
+                    retry.push(owner);
+                }
                 let mut band = source.window;
                 band.bottom = band.bottom.min(band.top.saturating_add(256));
+                if adapter == Adapter::Windows {
+                    band.left = band.left.max(band.right.saturating_sub(256));
+                }
                 let mut scan = Scan {
                     walker: &walker,
                     cache: &cache,
                     band,
+                    window: source.window,
                     remaining: 384,
                     deadline: Instant::now() + Duration::from_millis(500),
-                    strip: None,
-                    buttons: Vec::new(),
+                    roots: Vec::new(),
+                    controls: Controls {
+                        adapter,
+                        ..Default::default()
+                    },
                 };
-                let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                let Ok(root) = uia.ElementFromHandle(HWND(source.hwnd as *mut _)) else {
                     continue;
                 };
                 scan.children(&root, 12, None);
                 // 可能只扫到标签栏外的「新建标签页」。扫描中断时不能据此撤销旧订阅和快照。
-                if (scan.buttons.is_empty() || (slot.is_some() && scan.strip.is_none()))
+                if adapter != Adapter::Windows
+                    && (scan.controls.regions.is_empty()
+                        || (slot.is_some() && scan.roots.is_empty()))
                     && (scan.remaining == 0 || Instant::now() >= scan.deadline)
                 {
                     continue;
                 }
-                if state().generation != generation {
+                if !state().current(generation, source) {
                     continue;
                 }
-                let same = slot
-                    .map(|i| &subscribed[i].1)
-                    .zip(scan.strip.as_ref())
-                    .is_some_and(|(a, b)| uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()));
+                let same = slot.is_some_and(|i| {
+                    let old = &subscribed[i].roots;
+                    old.len() == scan.roots.len()
+                        && old
+                            .iter()
+                            .zip(&scan.roots)
+                            .all(|(a, b)| uia.CompareElements(a, b).is_ok_and(|v| v.as_bool()))
+                });
                 if !same {
                     if let Some(i) = slot {
-                        remove(&subscribed.swap_remove(i).1);
+                        remove(&subscribed.swap_remove(i).roots);
                     }
-                    if let Some(strip) = scan.strip {
+                    // WPS 标签和功能区不在同一子树，分别监听，避免订阅整个文档。
+                    scan.roots.retain(|strip| {
                         let changes = uia.AddStructureChangedEventHandler(
-                            &strip,
+                            strip,
                             TreeScope_Subtree,
                             None,
                             &structure,
                         );
                         // 部分标签栏增删时不报结构变化，后台新增甚至只报启用变化。
-                        // 文档分组的父节点可能覆盖整个窗口，额外两项只订阅真实标签栏。
                         let fields = [
                             UIA_BoundingRectanglePropertyId,
                             UIA_IsOffscreenPropertyId,
                             UIA_SelectionItemIsSelectedPropertyId,
                             UIA_IsEnabledPropertyId,
                         ];
-                        let tab = strip
-                            .CachedControlType()
-                            .is_ok_and(|k| k == UIA_TabControlTypeId);
                         let properties = uia.AddPropertyChangedEventHandlerNativeArray(
-                            &strip,
+                            strip,
                             TreeScope_Subtree,
                             None,
                             &property,
-                            if tab { &fields } else { &fields[..2] },
+                            if adapter == Adapter::Browser {
+                                &fields
+                            } else {
+                                &fields[..2]
+                            },
                         );
-                        if changes.is_ok() || properties.is_ok() {
-                            subscribed.push((owner, strip));
-                        }
+                        changes.is_ok() || properties.is_ok()
+                    });
+                    if !scan.roots.is_empty() {
+                        subscribed.push(Subscription {
+                            owner,
+                            adapter,
+                            roots: scan.roots,
+                        });
                     }
                 }
                 if Source::lookup(source.hwnd) == Some(source) {
-                    state().publish(generation, source, scan.buttons, &notify);
+                    state().publish(generation, source, scan.controls, &notify);
+                } else {
+                    state().recheck(&notify);
                 }
             }
             // 容量一的通道可能把标签通知并入窗口请求。换代后统一复核一次，
             // 也覆盖首次扫描到订阅之间的空档；同代换了元素身份也不重复触发。
-            pending = !subscribed.is_empty() && (!tabs_only || busy);
+            pending = !retry.is_empty() || (!subscribed.is_empty() && busy);
         }
-        for (_, strip) in subscribed {
-            remove(&strip);
+        for sub in subscribed {
+            remove(&sub.roots);
         }
     }
     Ok(())

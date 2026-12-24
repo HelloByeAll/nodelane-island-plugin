@@ -12,7 +12,7 @@
 | [文本、复制与进程](tools.md) | `island.utf8`、`island.clipboard`、`island.process` |
 | [文本选区](selection.md) | `island.selection` |
 | [输入法与大小写](ime.md) | `island.ime` |
-| [窗口与标签栏控件边界](obstacles.md) | `island.obstacles` |
+| [窗口、标签页与工具栏边界](obstacles.md) | `island.obstacles` |
 | [应用图标、焦点与唤醒](apps.md) | `island.apps` |
 | [本机快捷方式与 Shell 图标](shortcuts.md) | `island.shortcuts` |
 | [微信 4.x 会话未读与直达](wechat.md) | `island.wechat` |
