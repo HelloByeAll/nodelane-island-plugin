@@ -1,0 +1,5 @@
+crests/ 中的俱乐部队徽用于标识赛程中的球队，相关商标和图像权利归各自权利人所有。
+来源：ESPN Soccer Scoreboard，按球队 ID 对应
+https://a.espncdn.com/i/teamlogos/soccer/500-dark/<id>.png
+或 https://a.espncdn.com/i/teamlogos/soccer/500/<id>.png
+已裁去透明留白并等比缩小至最长边 64 像素。

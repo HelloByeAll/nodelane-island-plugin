@@ -26,7 +26,8 @@ end
 local function annotate(s, m, teams)
     local r, cfg = s.records[m.id] or {}, s.settings
     local followed = teams[m.home] or teams[m.away] or false
-    m.booked = cfg.auto == "all" or (cfg.auto == "teams" and followed)
+    -- 临时浏览其他联赛不能扩大「整个联赛」的预约范围。
+    m.booked = (cfg.auto == "all" and m.code == cfg.league) or (cfg.auto == "teams" and followed)
     if r.book ~= nil then m.booked = r.book end
     m.hidden = cfg.hide or s.unreadable
     if r.hide ~= nil then m.hidden = r.hide end
@@ -85,31 +86,41 @@ function M.update(s, now, notify)
         annotate(s, m, teams)
         if notify then reminders(s, m, alerts, groups) end
         if m.mine and (m.live or m.bookable or m.ended) then filtered = true end
-        if not s.mine or m.mine then s.rows[#s.rows + 1] = m end
     end
-    local current, best, selected = nil, math.huge, nil
-    for i, m in ipairs(s.rows) do
+    local current, best = nil, math.huge
+    for _, m in ipairs(s.games) do
         local order = rank(m, now)
         local recent, soon = order == 2, order == 3 and m.at <= now + 900
-        if (m.live and not filtered) or (m.mine and (m.live or recent or soon)) then s.active = true end
+        local primary = m.code == s.settings.league
+        if (primary and m.live and not filtered) or (m.mine and (m.live or recent or soon)) then s.active = true end
+        -- 收起后优先跟队；展开手选联赛时，即便其他联赛有直播也不抢走焦点。
+        local visible = s.filter == m.code or (s.filter == "mine" and m.mine)
+            or (not s.filter and (primary or m.mine or m.id == s.pick))
         -- 同时开球按稳定顺序展示，其他场次的进球不会抢走手选场次。
         local priority = order
         if not m.mine and filtered then priority = order + 5 end
         if m.id == s.pick then priority = 0 end
-        if priority < best or (priority == best and order == 5) then
-            current, best, selected = m, priority, i
+        if visible and (priority < best or (priority == best and order == 5)) then
+            current, best = m, priority
         end
     end
-    s.current, s.index = current, selected
+    s.current, s.index = current, nil
+    s.code = current and current.code or (s.filter ~= "mine" and s.filter) or s.settings.league
+    for _, m in ipairs(s.games) do
+        if (s.filter == "mine" and m.mine) or (s.filter ~= "mine" and m.code == s.code) then
+            s.rows[#s.rows + 1] = m
+            if m == current then s.index = #s.rows end
+        end
+    end
     return alerts
 end
 
 -- 用比赛 ID 合并跨月改期。刷新成功后，原日期已消失的比赛不能继续用旧时间提醒。
-function M.merge(s, batches)
+function M.merge(s, code, batches)
     local games, old = {}, {}
     for _, m in ipairs(s.games) do
         old[m.id] = m
-        if not batches[os.date("!%Y%m", m.at)] and not batches[os.date("!%Y%m%d", m.at)]
+        if (m.code ~= code or (not batches[os.date("!%Y%m", m.at)] and not batches[os.date("!%Y%m%d", m.at)]))
             and m.at >= s.now - 40 * 86400 then games[m.id] = m end
     end
     for _, batch in pairs(batches) do

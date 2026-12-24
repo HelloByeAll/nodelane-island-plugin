@@ -47,6 +47,55 @@ local function team(side)
     return id
 end
 
+-- 战绩和技术统计是可选字段，缺失或异常时仍保留赛程和比分。
+local function record(side)
+    local records = side.records
+    if type(records) ~= "table" then return end
+    for _, r in ipairs(records) do
+        if type(r) == "table" and r.type == "total" and type(r.summary) == "string" then
+            local w, d, l = r.summary:match("^(%d%d?)%-(%d%d?)%-(%d%d?)$")
+            if w then
+                local form = type(side.form) == "string" and side.form:match("^[WDL][WDL][WDL][WDL][WDL]$")
+                return { wins = w, draws = d, losses = l, points = tostring(w * 3 + d), form = form }
+            end
+        end
+    end
+end
+
+local function stats(side)
+    local result = {}
+    if type(side.statistics) ~= "table" then return result end
+    for _, item in ipairs(side.statistics) do
+        if type(item) == "table" and type(item.name) == "string" then
+            local n = tonumber(item.displayValue)
+            if n and n >= 0 and n <= 100 then
+                if item.name == "possessionPct" then result[item.name] = ("%.1f%%"):format(n)
+                elseif n % 1 == 0 then result[item.name] = tostring(n) end
+            end
+        end
+    end
+    return result
+end
+
+local function scorers(m, details)
+    if type(details) ~= "table" then return end
+    local goals = { [m.home] = {}, [m.away] = {} }
+    for _, play in ipairs(details) do
+        if type(play) == "table" and play.scoringPlay == true and type(play.team) == "table" then
+            -- 乌龙球记在受益方，不能用进球队员的所属球队归类。
+            local side = goals[play.team.id]
+            local at = type(play.clock) == "table" and minute(play.clock.displayValue)
+            local player = type(play.athletesInvolved) == "table" and play.athletesInvolved[1]
+            local name = type(player) == "table" and player.shortName
+            if side and at and type(name) == "string" and #name <= 80 and not name:find("%c") then
+                local note = play.ownGoal and " (乌龙)" or play.penaltyKick and " (点)" or ""
+                side[#side + 1] = name .. " " .. at .. note
+            end
+        end
+    end
+    m.homeGoals, m.awayGoals = table.concat(goals[m.home], " · "), table.concat(goals[m.away], " · ")
+end
+
 local function event(league, e, now)
     local c = e.competitions[1]
     local home, away = c.competitors[1], c.competitors[2]
@@ -54,20 +103,26 @@ local function event(league, e, now)
     assert(home.homeAway == "home" and away.homeAway == "away")
     assert(type(e.id) == "string" and e.id:match("^%d+$") and #e.id <= 16)
     local m = {
-        id = league.code .. ":" .. e.id, at = assert(utc(e.date)), synced = now,
+        id = league.code .. ":" .. e.id, code = league.code, at = assert(utc(e.date)), synced = now,
         home = team(home), away = team(away), phase = phase(e.status, c.timeValid),
         minute = minute(e.status.displayClock), period = e.status.period,
     }
     assert(m.home ~= m.away)
+    local venue = type(c.venue) == "table" and c.venue.fullName
+    if type(venue) == "string" and #venue <= 120 and not venue:find("%c") then m.venue = venue end
     if m.phase == "live" or m.phase == "half" or m.phase == "over" or m.phase == "suspended" then
         local a, b = tostring(home.score), tostring(away.score)
         if a:match("^%d%d?$") and b:match("^%d%d?$") then m.score = a .. " – " .. b end
+        m.homeStats, m.awayStats = stats(home), stats(away)
+        scorers(m, c.details)
+    else
+        m.homeRecord, m.awayRecord = record(home), record(away)
     end
     -- 升班马在更新译名表前也能正常显示、关注。
     for _, side in ipairs({ home, away }) do
         local id, abbr = side.team.id, side.team.abbreviation
         if not league.teams[id] and type(abbr) == "string" and abbr:match("^%w%w?%w?%w?$") then
-            league.teams[id] = { abbr, abbr, "#A5B9DD", "#FFFFFF" }
+            league.teams[id] = { abbr, abbr }
         end
         assert(league.teams[id])
     end

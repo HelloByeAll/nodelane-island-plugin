@@ -7,7 +7,8 @@ island.after = function(ms, cb)
     return { cancel = function() tick = nil end }
 end
 package.loaded["island.http"] = { request_async = function(opts, done)
-    local key = assert(opts.url:match("^https://site%.api%.espn%.com/apis/site/v2/sports/soccer/esp%.1/scoreboard%?dates=(%d+)&limit=100$"))
+    local code, date = opts.url:match("^https://site%.api%.espn%.com/apis/site/v2/sports/soccer/(%a+%.1)/scoreboard%?dates=(%d+)&limit=100$")
+    local key = code == "esp.1" and date or code .. ":" .. date
     assert(not pending[key] and not opts.headers and opts.timeout_ms <= 10000)
     pending[key] = done
     return function() pending[key] = nil end
@@ -18,9 +19,13 @@ local function game(id, home, away, clock, phase, timed)
     local kickoff = type(clock) == "number" and os.date("!%Y-%m-%dT%H:%MZ", clock) or "2026-12-20T" .. clock .. "Z"
     -- 故意把客队放在前面；未开赛也带比分字段，不能提前展示。
     return ([=[{"id":"%d","date":"%s",
-        "competitions":[{"timeValid":%s,"competitors":[
-            {"team":{"id":"%s"},"homeAway":"away","score":"1"},
-            {"team":{"id":"%s"},"homeAway":"home","score":"3"}]}],
+        "competitions":[{"timeValid":%s,"venue":{"fullName":"Test Stadium"},
+            "details":[{"scoringPlay":true,"team":{"id":"359"},"clock":{"displayValue":"45'+2'"},
+              "athletesInvolved":[{"shortName":"B. Saka"}]}],"competitors":[
+            {"team":{"id":"%s"},"homeAway":"away","form":"DDLLW","score":"1","records":[{"type":"total","summary":"2-4-5"}],
+             "statistics":[{"name":"totalShots","displayValue":"8"},{"name":"possessionPct","displayValue":"39.8"}]},
+            {"team":{"id":"%s"},"homeAway":"home","form":"WWLDD","score":"3","records":[{"type":"total","summary":"9-1-1"}],
+             "statistics":[{"name":"possessionPct","displayValue":"60.2"},{"name":"totalShots","displayValue":"17"}]}]}],
         "status":{"period":2,"displayClock":"90'+3'","type":{"name":"STATUS_%s","state":"%s","completed":%s}}}]=])
         :format(id, kickoff, tostring(timed), away, home, phase, state, tostring(state == "post"))
 end
@@ -29,7 +34,8 @@ local function reply(key, events)
     local done = assert(pending[key], key)
     pending[key] = nil
     if events == "fail" then return done(nil, "timeout") end
-    done({ status = 200, body = '{"leagues":[{"slug":"esp.1"}],"events":[' .. events .. ']}' })
+    local code = key:match("^([^:]+):") or "esp.1"
+    done({ status = 200, body = '{"leagues":[{"slug":"' .. code .. '"}],"events":[' .. events .. ']}' })
 end
 
 island.on("step", function(input)
@@ -50,10 +56,16 @@ island.on("step", function(input)
         }
         if arg == "many" then
             -- 三组赛程，第二组同时显示前后两个箭头。
-            for i = 4, 49 do events[i] = game(i, 90, 87, "22:00", "SCHEDULED", true) end
+            for i = 4, 81 do events[i] = game(i, 90, 87, "22:00", "SCHEDULED", true) end
         end
         if pending["202701"] then reply("202701", "") end
         reply(pending["202612"] and "202612" or "20261220", table.concat(events, ","))
+    elseif cmd == "eng" then
+        -- 刻意复用西甲比赛编号，校验联赛隔离及跨联赛预约恢复。
+        local phase = arg == "live" and "SECOND_HALF" or "SCHEDULED"
+        if pending["eng.1:202701"] then reply("eng.1:202701", "") end
+        reply(pending["eng.1:202612"] and "eng.1:202612" or "eng.1:20261220",
+            game(1, 359, 367, "20:00", phase, true) .. "," .. game(2, 360, 382, "21:00", "SCHEDULED", true))
     elseif cmd == "fail" or cmd == "malformed" then
         for key in pairs(pending) do reply(key, cmd == "fail" and "fail" or '{"date":"bad"}') end
     elseif cmd == "evening" then
@@ -68,7 +80,7 @@ island.on("step", function(input)
         end
         local s = { settings = island.settings, records = {}, games = {} }
         for i = 1, 2 do
-            s.games[i] = { id = tostring(i), at = at + (i - 1) * 3600, phase = "pre", synced = now }
+            s.games[i] = { id = tostring(i), code = "esp.1", at = at + (i - 1) * 3600, phase = "pre", synced = now }
         end
         local due = real { year = 2026, month = 12, day = 31, hour = 21 }
         if arg == "custom" then due = due + 97 * 60 end -- 22:37，已过默认提醒时间。
