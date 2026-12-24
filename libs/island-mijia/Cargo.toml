@@ -1,0 +1,15 @@
+[package]
+name = "island-mijia"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+mijia-desktop = { git = "https://github.com/ALittlePandaMan/mijia-desktop", rev = "c59eb74a5cb076f865882f7ecaab7f67b69218be", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
+zeroize = "1"
