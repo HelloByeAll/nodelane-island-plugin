@@ -48,12 +48,25 @@ fn caption(window: RECT, local: RECT) -> Option<RECT> {
     (intersection(window, r) == Some(r)).then_some(r)
 }
 
+// 分层窗口可能只画了几个像素。逐像素透明或色键镂空时，外框不能证明整块区域都被挡住。
+fn uniform_alpha(hwnd: HWND, style: WINDOW_EX_STYLE) -> Option<u8> {
+    if !style.contains(WS_EX_LAYERED) {
+        return Some(255);
+    }
+    let mut alpha = 0;
+    let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+    // SAFETY: 只读窗口属性，输出缓冲区在调用期间有效。逐像素合成的窗口可能没有全局属性。
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.ok()?;
+    (flags.contains(LWA_ALPHA) && (alpha == 0 || !flags.contains(LWA_COLORKEY))).then_some(alpha)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Source {
     pub hwnd: usize,
     pub pid: u32,
     pub window: RECT,
     pub caption: Option<RECT>,
+    opaque: bool,
     candidate: Adapter,
 }
 
@@ -69,6 +82,7 @@ impl Source {
                 ..Default::default()
             },
             caption: None,
+            opaque: true,
             candidate: Adapter::Windows,
         }
     }
@@ -83,7 +97,7 @@ impl Source {
         let mut class = [0; 256];
         let mut cloaked = 0u32;
         let mut local = RECT::default();
-        let len;
+        let (len, alpha);
         // SAFETY: USER32、DWM 只写入指定大小的栈缓冲区。无系统标题栏时仍保留窗口供后台识别。
         let caption = unsafe {
             if hwnd.is_invalid()
@@ -102,6 +116,10 @@ impl Source {
             }
             len = GetClassNameW(hwnd, &mut class) as usize;
             if len == 0 || shell_class(&class[..len]) {
+                return None;
+            }
+            alpha = uniform_alpha(hwnd, info.dwExStyle);
+            if alpha == Some(0) {
                 return None;
             }
             DwmGetWindowAttribute(
@@ -128,8 +146,13 @@ impl Source {
             pid,
             window: info.rcWindow,
             caption,
+            opaque: alpha == Some(255),
             candidate: Adapter::candidate(&class[..len]),
         })
+    }
+
+    pub fn covers(&self, area: RECT) -> bool {
+        self.opaque && intersection(self.window, area) == Some(area)
     }
 
     pub fn needs_scan(self, enabled: Enabled) -> bool {
@@ -144,6 +167,50 @@ impl Source {
         } else {
             Adapter::Windows
         }
+    }
+}
+
+#[test]
+fn only_solid_windows_can_hide_the_entire_tab_row() {
+    use windows::core::w;
+    let mut top = Source::fixture(1);
+    let button = RECT {
+        left: 317,
+        top: 9,
+        right: 360,
+        bottom: 51,
+    };
+    assert!(top.covers(button));
+    // SAFETY: 隐藏窗口只用于验证 Windows 的分层属性；未设置全局透明度时不能推断为不透明。
+    unsafe {
+        let style = WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            style,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        top.opaque = uniform_alpha(hwnd, style) == Some(255);
+        assert!(!top.covers(button));
+        for (flags, alpha, expected) in [
+            (LWA_ALPHA, 255, Some(255)),
+            (LWA_ALPHA, 128, Some(128)),
+            (LWA_ALPHA | LWA_COLORKEY, 255, None),
+            (LWA_ALPHA | LWA_COLORKEY, 0, Some(0)),
+        ] {
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, flags).unwrap();
+            assert_eq!(uniform_alpha(hwnd, style), expected);
+        }
+        DestroyWindow(hwnd).unwrap();
     }
 }
 

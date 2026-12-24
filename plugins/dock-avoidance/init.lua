@@ -3,7 +3,7 @@
 @id          dock-avoidance
 @name        自动避让
 @description 让顶部和右侧的胶囊避开窗口标题栏按钮、浏览器标签按钮和 WPS 标签页与工具栏
-@version     0.1.2
+@version     0.1.3
 @author      NodeLane
 @api         1
 @min_host    0.4.13

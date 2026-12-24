@@ -21,7 +21,7 @@ local obstacles = {}
 ---@return string? err
 function obstacles.start(options) end
 
----读取桌面物理像素矩形。空范围暂停观察，切屏复用后台线程。
+---读取缓存的桌面物理像素矩形。首次或换屏先返回空表，收到变化通知后重读。空范围暂停观察。
 ---@param watcher IslandObstacleWatcher
 ---@param ... integer # 每屏按 left, top, right, bottom 传入。
 ---@return IslandObstacleRect[]?

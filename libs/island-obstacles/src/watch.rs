@@ -5,6 +5,7 @@ use super::{
     uia,
 };
 use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex,
         mpsc::{self, SyncSender},
@@ -14,7 +15,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::Com::*,
+        System::{
+            Com::*,
+            Threading::{CreateEventW, INFINITE, SetEvent},
+        },
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
     core::{BOOL, Owned},
@@ -163,10 +167,9 @@ enum Change {
     Desktop,
 }
 
-// 每代独占影子 DLL。WinEvent 在安装它的插件线程回调，只合并通知，不重入 Lua。
+// 每代独占影子 DLL。WinEvent 只在安装钩子的桌面线程回调，同批事件只核对一次。
+#[derive(Default)]
 struct Events {
-    post: Post,
-    handle: u64,
     owners: Vec<usize>,
     pending: Option<Change>,
     active: bool,
@@ -230,13 +233,158 @@ impl Events {
             if pending != change {
                 self.pending = Some(Change::Desktop);
             }
-        } else if notify(self.post, self.handle) {
+        } else {
             self.pending = Some(change);
         }
     }
 }
 
+#[derive(Default)]
+struct Snapshot {
+    screens: Vec<RECT>,
+    buttons: Vec<(RECT, Adapter)>,
+    posted: bool,
+    closed: bool,
+}
+
+struct Shared {
+    wake: OwnedHandle,
+    snapshot: Mutex<Snapshot>,
+}
+
+impl Shared {
+    fn signal(&self) -> bool {
+        // SAFETY: 调用方持有共享事件，自动复位事件合并屏幕变化和 UIA 回执。
+        unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())).is_ok() }
+    }
+
+    fn wait(&self) -> bool {
+        let handles = [HANDLE(self.wake.as_raw_handle())];
+        // SAFETY: 只泵送本线程的消息。限制每批数量，持续有消息时也要检查退出请求。
+        unsafe {
+            if MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            ) == WAIT_FAILED
+            {
+                return false;
+            }
+            let mut msg = MSG::default();
+            for _ in 0..32 {
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    break;
+                }
+                if msg.message == WM_QUIT {
+                    return false;
+                }
+                DispatchMessageW(&msg);
+            }
+        }
+        true
+    }
+
+    fn run(self: Arc<Self>, enabled: Enabled, ready: SyncSender<()>, post: Post, handle: u64) {
+        let Some(mut desktop) = Desktop::start(self.clone(), enabled) else {
+            return;
+        };
+        if ready.send(()).is_err() {
+            return;
+        }
+        let state = || self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        while self.wait() {
+            let screens = {
+                let s = state();
+                if s.closed {
+                    break;
+                }
+                s.screens.clone()
+            };
+            // 枚举、跨进程窗口查询和通知都不能持有 Lua 读取快照所需的锁。
+            let buttons = desktop.snapshot(screens);
+            {
+                let mut s = state();
+                if s.closed {
+                    break;
+                }
+                if s.screens != desktop.screens || s.buttons == buttons {
+                    continue;
+                }
+                s.buttons = buttons;
+                if s.posted {
+                    continue;
+                }
+                s.posted = true;
+            }
+            if !notify(post, handle) {
+                state().posted = false;
+            }
+        }
+    }
+}
+
 pub(super) struct Watcher {
+    shared: Arc<Shared>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Watcher {
+    pub fn start(post: Post, handle: u64, enabled: Enabled) -> Option<Self> {
+        // SAFETY: 未命名事件仅由 OwnedHandle 关闭，两个工作线程退出后再释放。
+        let wake =
+            unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None).ok()?.0) };
+        let shared = Arc::new(Shared {
+            wake,
+            snapshot: Mutex::default(),
+        });
+        let worker = shared.clone();
+        let (ready, started) = mpsc::sync_channel(1);
+        let thread = thread::Builder::new()
+            .name("Island desktop".into())
+            .spawn(move || worker.run(enabled, ready, post, handle))
+            .ok()?;
+        if started.recv().is_err() {
+            let _ = thread.join();
+            return None;
+        }
+        Some(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn snapshot(&self, screens: Vec<RECT>) -> Vec<(RECT, Adapter)> {
+        let mut s = self
+            .shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        s.posted = false;
+        if s.screens != screens {
+            s.screens = screens;
+            s.buttons.clear();
+            self.shared.signal();
+        }
+        s.buttons.clone()
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.shared
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed = true;
+        self.shared.signal();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Desktop {
     enabled: Enabled,
     mailbox: Arc<Mutex<Mailbox>>,
     signal: Option<Arc<SyncSender<()>>>,
@@ -246,8 +394,8 @@ pub(super) struct Watcher {
     screens: Vec<RECT>,
 }
 
-impl Watcher {
-    pub fn start(post: Post, handle: u64, enabled: Enabled) -> Option<Self> {
+impl Desktop {
+    fn start(output: Arc<Shared>, enabled: Enabled) -> Option<Self> {
         let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
         if events.is_some() {
             return None;
@@ -266,7 +414,7 @@ impl Watcher {
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_DESTROY,
         ] {
-            // SAFETY: 进程外事件只回到本线程，在插件线程解除全部钩子后才卸载模块。
+            // SAFETY: 进程外事件只回到本线程，退出前在同一线程解除全部钩子。
             unsafe {
                 let h = SetWinEventHook(
                     event,
@@ -294,19 +442,13 @@ impl Watcher {
                 // SAFETY: 所有 UIA 接口只在当前 MTA 使用，释放完订阅才退出 COM。
                 unsafe {
                     if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
-                        let _ = uia::watch(shared, wake, rx, enabled, || notify(post, handle));
+                        let _ = uia::watch(shared, wake, rx, enabled, || output.signal());
                         CoUninitialize();
                     }
                 }
             })
             .ok()?;
-        *events = Some(Events {
-            post,
-            handle,
-            owners: Vec::new(),
-            pending: None,
-            active: false,
-        });
+        *events = Some(Events::default());
         Some(Self {
             enabled,
             mailbox,
@@ -318,7 +460,7 @@ impl Watcher {
         })
     }
 
-    pub fn snapshot(&mut self, screens: Vec<RECT>) -> Vec<(RECT, Adapter)> {
+    fn snapshot(&mut self, screens: Vec<RECT>) -> Vec<(RECT, Adapter)> {
         let topology = self.screens != screens;
         self.screens = screens;
         let change = EVENTS
@@ -413,11 +555,7 @@ impl Watcher {
                 .into_iter()
                 .map(|r| (r, Adapter::Windows))
                 .chain(o.controls.regions.iter().map(|&r| (r, o.controls.adapter)))
-                .filter(move |(b, _)| {
-                    !self.owners[..i]
-                        .iter()
-                        .any(|top| intersection(top.source.window, *b) == Some(*b))
-                })
+                .filter(move |(b, _)| !self.owners[..i].iter().any(|top| top.source.covers(*b)))
         })
     }
 
@@ -438,7 +576,7 @@ impl Watcher {
                 band.bottom = band.bottom.min(band.top.saturating_add(256));
                 !self.owners[..*i]
                     .iter()
-                    .any(|upper| intersection(upper.source.window, band) == Some(band))
+                    .any(|upper| upper.source.covers(band))
             })
             .map(|(_, o)| o.source)
             .collect();
@@ -469,7 +607,7 @@ impl Watcher {
     }
 }
 
-impl Drop for Watcher {
+impl Drop for Desktop {
     fn drop(&mut self) {
         self.hooks.clear();
         EVENTS.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -488,16 +626,40 @@ impl Drop for Watcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use windows::core::w;
 
     #[test]
-    fn nonactivating_show_upgrades_a_queued_move_to_desktop_discovery() {
-        static POSTS: AtomicUsize = AtomicUsize::new(0);
+    fn snapshot_and_pause_do_not_wait_for_desktop_events() {
         extern "C" fn post(_: u64, _: *const i8, _: *const i8, _: usize) -> i32 {
-            POSTS.fetch_add(1, Ordering::Relaxed);
             0
         }
+        let watcher = Watcher::start(
+            post,
+            1,
+            Enabled {
+                browser: true,
+                wps: true,
+            },
+        )
+        .unwrap();
+        let screen = Source::fixture(1).window;
+        let (tx, rx) = mpsc::sync_channel(1);
+        // 模拟桌面线程无法及时处理事件，插件仍须能读取快照、暂停观察；释放锁后再回收线程。
+        thread::scope(|scope| {
+            let blocked = EVENTS.lock().unwrap();
+            scope.spawn(|| {
+                assert!(watcher.snapshot(vec![screen]).is_empty());
+                assert!(watcher.snapshot(vec![]).is_empty());
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_millis(500));
+            drop(blocked);
+            result.unwrap();
+        });
+    }
+
+    #[test]
+    fn nonactivating_show_upgrades_a_queued_move_to_desktop_discovery() {
         // SAFETY: 隐藏的顶层测试窗不会抢占桌面焦点，仅用其真实窗口关系模拟延迟送达的事件。
         unsafe {
             let old = GetDesktopWindow();
@@ -517,8 +679,6 @@ mod tests {
             )
             .unwrap();
             let mut events = Events {
-                post,
-                handle: 1,
                 owners: vec![old.0 as usize],
                 pending: None,
                 active: true,
@@ -529,7 +689,6 @@ mod tests {
             assert_eq!(events.pending, Some(Change::Moved(old.0 as usize)));
             events.record(EVENT_OBJECT_SHOW, new, OBJID_WINDOW.0, 0);
             assert_eq!(events.pending.take(), Some(Change::Desktop));
-            assert_eq!(POSTS.load(Ordering::Relaxed), 1);
             events.record(EVENT_SYSTEM_MINIMIZEEND, new, OBJID_WINDOW.0, 0);
             assert_eq!(events.pending.take(), Some(Change::Desktop));
             DestroyWindow(new).unwrap();

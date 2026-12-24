@@ -75,9 +75,13 @@ fn run(mock: bool) {
             r#"
         local module = require("island.obstacles")
         assert(not module.start { wps = 1 })
-        local snapshot = module.snapshot
-        module.snapshot = function(...)
-            local regions = assert(snapshot(...))
+        local snapshot, previous = module.snapshot, nil
+        module.snapshot = function(watcher, ...)
+            local regions = assert(snapshot(watcher, ...))
+            -- 首次观察、暂停和恢复都不能向新屏幕返回旧快照。
+            local count = select('#', ...)
+            if count == 0 or count ~= previous then assert(#regions == 0) end
+            previous = count
             for _, r in ipairs(regions) do
                 assert(r.adapter == "browser" or r.adapter == "wps" or r.adapter == "windows")
             end
