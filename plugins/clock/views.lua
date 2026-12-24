@@ -3,6 +3,7 @@
 -- 亦可在设置中切换为「整月全景双历」；次页为节假日与自定义纪念日精确倒计时看板。
 local cal = require "calendar"
 local fmt = require "format"
+local skins = require "skins"
 local p = require "island.presentation"
 
 local ui = island.ui
@@ -33,14 +34,40 @@ local function disc(g, x, y, r, tint)
   g:rect(x - r, y - r, r * 2, r * 2, { corner = r, color = tint })
 end
 
+-- 皮肤调色板：未命中节日皮肤时返回 nil，各绘制函数保持原配色。
+local function skin_palette(skin)
+  if not skin then return nil end
+  local c = skin.colors or {}
+  local dial = c.dial or skin.accent
+  return {
+    rim = with_alpha(dial, 0.75),
+    tick = "#FFFFFFD9",
+    tick_minor = with_alpha(dial, 0.5),
+    hand = color.primary,
+    minute = "#EBEBF5E6",
+    second = dial,
+    hub = dial,
+    emblem_head = c.emblem_head or "#E0483E",
+    emblem_body = c.emblem_body or "#171A21",
+    note = dial,
+  }
+end
+
 -- 极简现代腕表表盘
-function M.analog_dial(hour, min, sec, show_sec, side, accent, key)
+function M.analog_dial(hour, min, sec, show_sec, side, accent, key, palette)
   local cx, cy = side / 2, side / 2
   local r = side / 2 - 1.2
   local h_ang = (((hour % 12) + min / 60.0) / 12.0) * math.pi * 2 - math.pi / 2
   local m_ang = ((min + (show_sec and (sec / 60.0) or 0)) / 60.0) * math.pi * 2 - math.pi / 2
   local s_ang = (sec / 60.0) * math.pi * 2 - math.pi / 2
   local large = side >= 40
+  local rim_color = (palette and palette.rim) or (large and "#FFFFFF2B" or with_alpha(accent, 0.70))
+  local tick_color = (palette and palette.tick) or "#FFFFFFCC"
+  local tick_minor = (palette and palette.tick_minor) or "#FFFFFF38"
+  local hand_color = (palette and palette.hand) or color.primary
+  local minute_color = (palette and palette.minute) or "#EBEBF5E6"
+  local second_color = (palette and palette.second) or accent
+  local hub_color = (palette and palette.hub) or (show_sec and accent or color.primary)
 
   return ui.canvas(side, side, function(g)
     if large then
@@ -48,7 +75,7 @@ function M.analog_dial(hour, min, sec, show_sec, side, accent, key)
     end
     g:arc(cx, cy, r, 0, 360, {
       width = large and 1.35 or 1.15,
-      color = large and "#FFFFFF2B" or with_alpha(accent, 0.70),
+      color = rim_color,
     })
 
     local ticks = large and 12 or 4
@@ -63,7 +90,7 @@ function M.analog_dial(hour, min, sec, show_sec, side, accent, key)
         cx + outer * math.cos(a), cy + outer * math.sin(a),
         {
           width = cardinal and (large and 1.5 or 1.1) or 0.95,
-          color = cardinal and "#FFFFFFCC" or "#FFFFFF38",
+          color = cardinal and tick_color or tick_minor,
         }
       )
     end
@@ -71,9 +98,9 @@ function M.analog_dial(hour, min, sec, show_sec, side, accent, key)
     local h_len = r * 0.46
     local m_len = r * 0.70
     g:line(cx, cy, cx + h_len * math.cos(h_ang), cy + h_len * math.sin(h_ang),
-      { width = large and 2.2 or 1.55, color = color.primary })
+      { width = large and 2.2 or 1.55, color = hand_color })
     g:line(cx, cy, cx + m_len * math.cos(m_ang), cy + m_len * math.sin(m_ang),
-      { width = large and 1.6 or 1.25, color = "#EBEBF5E6" })
+      { width = large and 1.6 or 1.25, color = minute_color })
 
     if show_sec then
       local s_len = r * 0.78
@@ -81,26 +108,28 @@ function M.analog_dial(hour, min, sec, show_sec, side, accent, key)
       g:line(
         cx - tail * math.cos(s_ang), cy - tail * math.sin(s_ang),
         cx + s_len * math.cos(s_ang), cy + s_len * math.sin(s_ang),
-        { width = large and 1.15 or 0.9, color = accent }
+        { width = large and 1.15 or 0.9, color = second_color }
       )
     end
-    disc(g, cx, cy, large and 2.0 or 1.35, show_sec and accent or color.primary)
+    disc(g, cx, cy, large and 2.0 or 1.35, hub_color)
   end, { key = key or "dial", transition = "none" })
 end
 
 -- 精致日历页卡片图标（利用 clip 精确分割顶栏与页身，消除透明叠色接缝）
-function M.calendar_emblem(month, day, side, key)
+function M.calendar_emblem(month, day, side, key, palette)
   local large = side >= 40
   local corner = large and 13 or 5.5
   local head_h = large and 17 or 6
+  local head_color = (palette and palette.emblem_head) or "#E0483E"
+  local body_color = (palette and palette.emblem_body) or "#171A21"
 
   local bg = ui.canvas(side, side, function(g)
     g:rect(0, 0, side, side, { corner = corner, color = "#FFFFFF22" })
     g:clip(0.8, 0.8, side - 1.6, head_h - 0.8, function(gc)
-      gc:rect(0.8, 0.8, side - 1.6, side - 1.6, { corner = corner - 0.8, color = "#E0483E" })
+      gc:rect(0.8, 0.8, side - 1.6, side - 1.6, { corner = corner - 0.8, color = head_color })
     end)
     g:clip(0.8, head_h, side - 1.6, side - head_h - 0.8, function(gc)
-      gc:rect(0.8, 0.8, side - 1.6, side - 1.6, { corner = corner - 0.8, color = "#171A21" })
+      gc:rect(0.8, 0.8, side - 1.6, side - 1.6, { corner = corner - 0.8, color = body_color })
     end)
   end, { transition = "none" })
 
@@ -138,7 +167,7 @@ function M.calendar_emblem(month, day, side, key)
 end
 
 -- 日夜时段图标
-function M.period_icon(is_daytime, side, accent, key)
+function M.period_icon(is_daytime, side, accent, key, palette)
   return ui.canvas(32, 32, function(g)
     if is_daytime then
       for i = 1, 8 do
@@ -162,17 +191,19 @@ function M.period_icon(is_daytime, side, accent, key)
       arc(15, 17, 9.8, ang + half, ang + math.pi * 2 - half)
       arc(20.6, 11.4, 9.8, ang + math.pi + half, ang + math.pi - half)
       g:fill(pts, { color = ICE })
-      disc(g, 24, 8, 1.6, accent)
+      disc(g, 24, 8, 1.6, (palette and palette.note) or accent)
     end
   end, { key = key or "dial", frame = { w = side, h = side } })
 end
 
--- 克制的左上角微光氛围背景
+-- 克制的左上角微光氛围背景；启用节日卡片背景时叠加静态装饰。
 local cached_bg_sig, cached_bg_view
-local function build_backdrop(snap, accent)
+local function build_backdrop(snap, accent, skin)
   local festive = snap.primary_festival and snap.primary_festival.category == "statutory" or false
-  local glow_tint = festive and CORAL or accent
-  if cached_bg_sig == glow_tint and cached_bg_view then return cached_bg_view end
+  local glow_tint = (skin and (skin.colors and skin.colors.glow or skin.accent))
+    or (festive and CORAL or accent)
+  local sig = glow_tint .. "|" .. (skin and skin.id or "")
+  if cached_bg_sig == sig and cached_bg_view then return cached_bg_view end
 
   cached_bg_view = ui.canvas(480, 260, function(g)
     g:rect(0, 0, 480, 260, {
@@ -182,23 +213,39 @@ local function build_backdrop(snap, accent)
         { 1, "#00000000" },
       }),
     })
-  end, { key = "clock_bg" })
-  cached_bg_sig = glow_tint
+    if skin then skins.paint(g, 480, 260, skin) end
+  end, { key = skin and ("clock_bg:" .. skin.id) or "clock_bg" })
+  cached_bg_sig = sig
   return cached_bg_view
 end
 
-local function build_leading_glyph(snap, cfg, accent, side, force_sec)
+-- 收起胶囊（主岛）节日背景：横排与竖排窄胶囊各用适配画幅。
+local cached_capsule = {}
+local function build_capsule(skin, vertical)
+  if not skin then return nil end
+  local sig = (vertical and "v:" or "h:") .. skin.id
+  if cached_capsule[sig] then return cached_capsule[sig] end
+  local w, h = vertical and 34 or 640, vertical and 120 or 34
+  local view = ui.canvas(w, h, function(g)
+    skins.paint_capsule(g, w, h, skin, vertical)
+  end, { key = "clock_capsule:" .. sig })
+  cached_capsule[sig] = view
+  return view
+end
+
+local function build_leading_glyph(snap, cfg, accent, side, force_sec, skin)
   local style = cfg.leading_style or "calendar"
   if style == "none" then return nil end
+  local palette = skin_palette(skin)
   if style == "calendar" then
-    return M.calendar_emblem(snap.month, snap.day, side, "dial")
+    return M.calendar_emblem(snap.month, snap.day, side, "dial", palette)
   elseif style == "icon" then
-    return ui.symbol("Clock", { key = "dial", size = math.min(20, side), color = accent })
+    return ui.symbol("Clock", { key = "dial", size = math.min(20, side), color = (palette and palette.note) or accent })
   elseif style == "period" then
-    return M.period_icon(snap.is_daytime, side, accent, "dial")
+    return M.period_icon(snap.is_daytime, side, accent, "dial", palette)
   end
   local show_sec = force_sec or (cfg.analog_seconds == true)
-  return M.analog_dial(snap.hour, snap.min, snap.sec, show_sec, side, accent, "dial")
+  return M.analog_dial(snap.hour, snap.min, snap.sec, show_sec, side, accent, "dial", palette)
 end
 
 -- 生成选中日期的直观状态说明（当日显示节气与最近节日倒计时，点选其他日显示该日公农历、节日休假与距今天数）
@@ -704,7 +751,14 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   end
   local snap = state.snap
   local focused = state.focused
-  local accent = cfg.accent or "#5AC8FA"
+  local skin = skins.resolve(snap, cfg)
+  local features = skins.features(cfg)
+  local accent_on = skin ~= nil and features.accent
+  local accent = accent_on and skin.accent or cfg.accent or "#5AC8FA"
+  local accent_skin = accent_on and skin or nil
+  local palette = accent_on and skin_palette(skin) or nil
+  local card_skin = (skin and features.card) and skin or nil
+  local capsule_skin = (skin and features.capsule) and skin or nil
 
   local raw_time = fmt.format_primary_time(snap, focused, cfg)
   local blink_dim = cfg.blink_colon and (snap.sec % 2 == 1)
@@ -713,7 +767,7 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local time_trans = (type(time_content) == "table" or use_none) and "none" or "numeric"
 
   local extra_text, extra_page = fmt.format_compact_extra(snap, focused, cfg)
-  local lead_glyph = build_leading_glyph(snap, cfg, accent, 18, false)
+  local lead_glyph = build_leading_glyph(snap, cfg, accent, 18, false, accent_skin)
   local layout_mode = cfg.compact_layout or "split"
 
   local compact = {}
@@ -762,7 +816,7 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   end
 
   local v_col = { spacing = 2, align = "center" }
-  local v_glyph = build_leading_glyph(snap, cfg, accent, 18, false)
+  local v_glyph = build_leading_glyph(snap, cfg, accent, 18, false, accent_skin)
   if v_glyph then v_col[#v_col + 1] = v_glyph end
   v_col[#v_col + 1] = ui.text(string.format("%02d", snap.hour), {
     style = "caption", color = color.primary, transition = "numeric",
@@ -782,9 +836,9 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   compact.vertical = ui.vstack(v_col)
 
   local minimal = (cfg.leading_style == "icon")
-    and ui.symbol("Clock", { key = "dial", size = 18, color = accent })
-    or (cfg.leading_style == "calendar" and M.calendar_emblem(snap.month, snap.day, 20, "dial"))
-    or M.analog_dial(snap.hour, snap.min, snap.sec, false, 22, accent, "dial")
+    and ui.symbol("Clock", { key = "dial", size = 18, color = (palette and palette.note) or accent })
+    or (cfg.leading_style == "calendar" and M.calendar_emblem(snap.month, snap.day, 20, "dial", palette))
+    or M.analog_dial(snap.hour, snap.min, snap.sec, false, 22, accent, "dial", palette)
 
   -- 展开首行：左侧动态日历页（或腕表表盘），中栏大号时间 + 星期农历干支
   local exp_time = cfg.expanded_seconds ~= false
@@ -808,8 +862,8 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local sel_cell = state.cal_selected_jdn and state.cal_selected_jdn ~= snap.jdn
     and cal.inspect_day(state.cal_selected_jdn, snap.jdn) or nil
   local exp_leading = (cfg.leading_style or "calendar") == "calendar"
-    and M.calendar_emblem(sel_cell and sel_cell.month or snap.month, sel_cell and sel_cell.day or snap.day, 52, "dial")
-    or M.analog_dial(snap.hour, snap.min, snap.sec, true, 54, accent, "dial")
+    and M.calendar_emblem(sel_cell and sel_cell.month or snap.month, sel_cell and sel_cell.day or snap.day, 52, "dial", palette)
+    or M.analog_dial(snap.hour, snap.min, snap.sec, true, 54, accent, "dial", palette)
 
   local open_map = extra_page and { extra = extra_page } or nil
   local show_bottom = force_expanded_bottom or state.expanded
@@ -825,11 +879,13 @@ function M.activity_view(state, cfg, handlers, force_expanded_bottom)
   local can_act = handlers ~= nil
   return {
     active = snap.primary_festival ~= nil,
+    background = capsule_skin and build_capsule(capsule_skin, false) or nil,
+    background_vertical = capsule_skin and build_capsule(capsule_skin, true) or nil,
     compact = compact,
     minimal = minimal,
     expanded = {
       size = "xl",
-      background = cfg.show_backdrop ~= false and build_backdrop(snap, accent) or nil,
+      background = cfg.show_backdrop ~= false and build_backdrop(snap, accent, card_skin) or nil,
       leading = exp_leading,
       center = ui.vstack {
         spacing = 3,

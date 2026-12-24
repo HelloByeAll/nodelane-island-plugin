@@ -2,12 +2,13 @@
 ==IslandPlugin==
 @id          clock
 @name        系统时间
-@description 常驻显示系统时间，支持多种预设与自定义占位符模板；展开首页即见精雅阴阳月历与节气调休，翻页查看任意节日精确倒计时
-@version     0.1.5
+@description 常驻显示系统时间，支持多种预设与自定义占位符模板；展开首页即见精雅阴阳月历与节气调休，翻页查看任意节日精确倒计时，节日当天自动切换主题皮肤
+@version     0.2.0
 @author      NodeLane
 @api         1
-@min_host    0.4.7
+@min_host    0.4.13
 @icon        clock.store/icon.png
+@tags        系统 生活 时间 日历 节日
 ==/IslandPlugin==
 
 ==Settings==
@@ -182,6 +183,52 @@ label = "主题强调色"
 default = "#5AC8FA"
 presets = ["#5AC8FA", "#0A84FF", "#65EFC9", "#30D158", "#FF9F0A", "#FF6B6B", "#BF5AF2"]
 
+[skin_mode]
+type = "select"
+label = "节日皮肤"
+description = "节日当天自动切换强调色、表盘、展开卡片装饰与收起胶囊主岛背景；关闭后保持原样。"
+default = "auto"
+style = "dropdown"
+options = [
+  { value = "auto", label = "自动（节日当天生效）" },
+  { value = "off", label = "关闭" },
+  { value = "fixed", label = "固定皮肤（平时预览）" },
+]
+
+[skin_holiday]
+type = "select"
+label = "固定使用的节日皮肤"
+default = "spring"
+style = "dropdown"
+options = [
+  { value = "new_year", label = "元旦" },
+  { value = "spring", label = "春节" },
+  { value = "lantern", label = "元宵" },
+  { value = "dragon_boat", label = "端午" },
+  { value = "qixi", label = "七夕" },
+  { value = "mid_autumn", label = "中秋" },
+  { value = "national", label = "国庆" },
+  { value = "christmas", label = "圣诞" },
+]
+
+[skin_accent]
+type = "toggle"
+label = "节日配色"
+description = "节日当天把强调色、表盘、日历徽标与强调文字切换为节日配色。"
+default = true
+
+[skin_card]
+type = "toggle"
+label = "展开卡片节日背景与装饰"
+description = "节日当天在展开卡片上显示节日氛围光晕与静态装饰图案。"
+default = true
+
+[skin_capsule]
+type = "toggle"
+label = "收起胶囊（主岛）节日背景"
+description = "节日当天为收起状态的主岛胶囊铺上节日主题深色背景；关闭后保持宿主默认黑色。"
+default = true
+
 [show_backdrop]
 type = "toggle"
 label = "展开卡片显示昼夜与佳节氛围背景"
@@ -249,6 +296,7 @@ local ffi = require "ffi"
 local cal = require "calendar"
 local holidays = require "holidays"
 local fmt = require "format"
+local skins = require "skins"
 local views = require "views"
 local prefs_ui = require "prefs"
 local p = require "island.presentation"
@@ -291,7 +339,7 @@ local st_buf = ffi.new("island_clock_systemtime_t")
 local cfg = island.settings
 local last_focus_setting = cfg.focus_festival
 local last_sync_enabled = (cfg.sync_holidays ~= false)
-local act, last_accent, timer_sub, prefs_session
+local act, last_accent, last_skin, timer_sub, prefs_session
 local alerts = {}
 local is_expanded = false
 local current_page = 1
@@ -533,7 +581,7 @@ local function maybe_fire_chime(snap, is_tick)
   if cfg.chime_quiet_night ~= false and (snap.hour >= 23 or snap.hour < 7) then
     return
   end
-  local accent = cfg.accent or "#5AC8FA"
+  local accent = skins.accent(snap, cfg)
   show_alert("chime", "chime", views.chime_alert_view(snap, accent), accent)
 end
 
@@ -541,9 +589,17 @@ local schedule_next
 refresh_all = function(is_tick)
   local now_ts, dt, ms = read_clock()
   local next_state = build_state(now_ts, dt)
-  local accent = cfg.accent or "#5AC8FA"
+  local skin = skins.resolve(next_state.snap, cfg)
+  local accent = skins.accent(next_state.snap, cfg)
+  local skin_sig = table.concat({
+    cfg.skin_mode or "auto", cfg.skin_holiday or "",
+    cfg.skin_accent ~= false and "1" or "0",
+    cfg.skin_card ~= false and "1" or "0",
+    cfg.skin_capsule ~= false and "1" or "0",
+    skin and skin.id or "",
+  }, "|")
 
-  if not act or last_accent ~= accent then
+  if not act or last_accent ~= accent or last_skin ~= skin_sig then
     act = island.activity {
       id = "clock",
       channel = "clock",
@@ -553,6 +609,7 @@ refresh_all = function(is_tick)
       view = function(s) return views.activity_view(s, cfg, handlers, false) end,
     }
     last_accent = accent
+    last_skin = skin_sig
   else
     act:set(next_state)
   end
@@ -606,7 +663,7 @@ island.preview(function(request)
   local sample_dt = { year = 2026, month = 12, day = 19, hour = 15, min = 39, sec = 36 }
   local sample_snap = cal.snapshot(sample_dt)
   local events, focused, is_pinned = cal.upcoming_events(sample_snap, cfg, nil)
-  local accent = cfg.accent or "#5AC8FA"
+  local accent = skins.accent(sample_snap, cfg)
 
   if request.kind == "activity" and request.channel == "clock" then
     local sample_state = {
@@ -667,6 +724,7 @@ island.on("settings", function(next_cfg)
   last_focus_setting = cfg.focus_festival
   -- 重新发布以立即应用最新强调色、格式模板与定时器粒度
   last_accent = nil
+  last_skin = nil
   refresh_all(false)
   if not next_sync_enabled then
     holidays.cancel_all()
