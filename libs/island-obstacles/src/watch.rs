@@ -7,7 +7,7 @@ use super::{
 use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         mpsc::{self, SyncSender},
     },
     thread,
@@ -171,10 +171,20 @@ enum Change {
 #[derive(Default)]
 struct Events {
     owners: Vec<usize>,
+    native_tabs: Vec<usize>,
+    wake: Weak<SyncSender<()>>,
     pending: Option<Change>,
     active: bool,
 }
 static EVENTS: Mutex<Option<Events>> = Mutex::new(None);
+
+// 仅无 UIA 标签树的可见浏览器改用窗口事件；页面内部的其他窗口不参与。
+pub(super) fn observe_native_tabs(handles: impl Iterator<Item = usize>) {
+    if let Some(s) = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        s.native_tabs.clear();
+        s.native_tabs.extend(handles);
+    }
+}
 
 fn notify(post: Post, handle: u64) -> bool {
     post(
@@ -202,6 +212,16 @@ unsafe extern "system" fn changed(
 
 impl Events {
     fn record(&mut self, event: u32, hwnd: HWND, object: i32, child: i32) {
+        // 关闭后台标签不一定改变窗口标题，360 会在主窗的 OBJID_CLIENT 子项上报名称变化。
+        if event == EVENT_OBJECT_NAMECHANGE {
+            if (object == OBJID_CLIENT.0 || object == OBJID_WINDOW.0)
+                && self.native_tabs.contains(&(hwnd.0 as usize))
+                && let Some(tx) = self.wake.upgrade()
+            {
+                let _ = tx.try_send(());
+            }
+            return;
+        }
         if self.pending == Some(Change::Desktop) {
             return;
         }
@@ -258,18 +278,18 @@ impl Shared {
         unsafe { SetEvent(HANDLE(self.wake.as_raw_handle())).is_ok() }
     }
 
-    fn wait(&self) -> bool {
+    fn wait(&self) -> Option<bool> {
         let handles = [HANDLE(self.wake.as_raw_handle())];
         // SAFETY: 只泵送本线程的消息。限制每批数量，持续有消息时也要检查退出请求。
         unsafe {
-            if MsgWaitForMultipleObjectsEx(
+            let result = MsgWaitForMultipleObjectsEx(
                 Some(&handles),
                 INFINITE,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
-            ) == WAIT_FAILED
-            {
-                return false;
+            );
+            if result == WAIT_FAILED {
+                return None;
             }
             let mut msg = MSG::default();
             for _ in 0..32 {
@@ -277,12 +297,12 @@ impl Shared {
                     break;
                 }
                 if msg.message == WM_QUIT {
-                    return false;
+                    return None;
                 }
                 DispatchMessageW(&msg);
             }
+            Some(result == WAIT_OBJECT_0)
         }
-        true
     }
 
     fn run(self: Arc<Self>, enabled: Enabled, ready: SyncSender<()>, post: Post, handle: u64) {
@@ -293,7 +313,16 @@ impl Shared {
             return;
         }
         let state = || self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        while self.wait() {
+        while let Some(signaled) = self.wait() {
+            let change = EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+                .and_then(|s| s.pending.take());
+            // 名称变化等高频事件只需唤醒控件线程，不重复生成整张桌面快照。
+            if !signaled && change.is_none() {
+                continue;
+            }
             let screens = {
                 let s = state();
                 if s.closed {
@@ -302,7 +331,7 @@ impl Shared {
                 s.screens.clone()
             };
             // 枚举、跨进程窗口查询和通知都不能持有 Lua 读取快照所需的锁。
-            let buttons = desktop.snapshot(screens);
+            let buttons = desktop.snapshot(screens, change);
             {
                 let mut s = state();
                 if s.closed {
@@ -403,6 +432,7 @@ impl Desktop {
         let mut hooks = Vec::new();
         for event in [
             EVENT_SYSTEM_FOREGROUND,
+            EVENT_OBJECT_NAMECHANGE,
             EVENT_OBJECT_REORDER,
             EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_SYSTEM_MOVESIZEEND,
@@ -414,6 +444,9 @@ impl Desktop {
             EVENT_OBJECT_SHOW,
             EVENT_OBJECT_DESTROY,
         ] {
+            if event == EVENT_OBJECT_NAMECHANGE && !enabled.browser {
+                continue;
+            }
             // SAFETY: 进程外事件只回到本线程，退出前在同一线程解除全部钩子。
             unsafe {
                 let h = SetWinEventHook(
@@ -448,7 +481,10 @@ impl Desktop {
                 }
             })
             .ok()?;
-        *events = Some(Events::default());
+        *events = Some(Events {
+            wake: Arc::downgrade(&tx),
+            ..Default::default()
+        });
         Some(Self {
             enabled,
             mailbox,
@@ -460,14 +496,9 @@ impl Desktop {
         })
     }
 
-    fn snapshot(&mut self, screens: Vec<RECT>) -> Vec<(RECT, Adapter)> {
+    fn snapshot(&mut self, screens: Vec<RECT>, change: Option<Change>) -> Vec<(RECT, Adapter)> {
         let topology = self.screens != screens;
         self.screens = screens;
-        let change = EVENTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .and_then(|s| s.pending.take());
         let settle = topology || change == Some(Change::Desktop);
         let change = if self.receive() || topology {
             Some(Change::Desktop)
@@ -629,6 +660,32 @@ mod tests {
     use windows::core::w;
 
     #[test]
+    fn custom_tab_events_only_wake_the_control_worker() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let tx = Arc::new(tx);
+        let mut events = Events {
+            native_tabs: vec![1],
+            wake: Arc::downgrade(&tx),
+            ..Default::default()
+        };
+        let change = |s: &mut Events, id: usize| {
+            s.record(
+                EVENT_OBJECT_NAMECHANGE,
+                HWND(id as *mut _),
+                OBJID_CLIENT.0,
+                -28,
+            );
+        };
+        change(&mut events, 2);
+        assert!(rx.try_recv().is_err());
+        change(&mut events, 1);
+        change(&mut events, 1);
+        rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(events.pending, None);
+    }
+
+    #[test]
     fn snapshot_and_pause_do_not_wait_for_desktop_events() {
         extern "C" fn post(_: u64, _: *const i8, _: *const i8, _: usize) -> i32 {
             0
@@ -680,8 +737,8 @@ mod tests {
             .unwrap();
             let mut events = Events {
                 owners: vec![old.0 as usize],
-                pending: None,
                 active: true,
+                ..Default::default()
             };
             events.record(EVENT_OBJECT_SHOW, new, OBJID_CLIENT.0, 0);
             assert_eq!(events.pending, None);
