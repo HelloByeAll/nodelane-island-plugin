@@ -2,16 +2,18 @@
 ==IslandPlugin==
 @id          mijia
 @name        米家
-@description 用米家 App 扫码，选择常用设备，在岛上控制灯光、插座并查看温湿度
-@version     0.1.0
+@description 在岛上控制灯光、空调、水暖毯等常用设备，查看路由器、家电和传感器状态
+@version     0.2.0
 @author      NodeLane
 @api         1
-@min_host    0.4.7
+@min_host    0.4.13
 @tags        实用工具 米家 智能家居
 ==/IslandPlugin==
 
 ==Settings==
 account = { type = "custom", label = "本机账号与常用设备", default = {} }
+width = { type = "slider", label = "展开宽度", default = 460, min = 380, max = 640, step = 10, unit = "DIP" }
+height = { type = "slider", label = "展开高度", default = 260, min = 240, max = 360, step = 10, unit = "DIP" }
 ==/Settings==
 
 ==Channels==
@@ -151,6 +153,8 @@ end
 
 local function apply(settings)
     local old, raw = s.account, settings.account
+    local resized = s.width ~= settings.width or s.height ~= settings.height
+    s.width, s.height = settings.width, settings.height
     local account = { pins = {} }
     if type(raw) == "table" and type(raw.slot) == "string" and raw.slot ~= "" then
         account.slot = raw.slot
@@ -173,6 +177,8 @@ local function apply(settings)
         if account.home ~= s.home then return load_devices() end
         s.pins, s.cards, s.error = selected(), {}, nil
         read()
+    elseif resized then
+        publish()
     end
 end
 
@@ -244,7 +250,12 @@ local function preferences()
     elseif s.home and not s.busy and not s.error then
         rows[#rows + 1] = p.callout { title = "这个家庭还没有设备" }
     end
-    return p.page { tabs = {{ id = "devices", title = "家庭与设备", children = rows }} }
+    return p.page { tabs = {
+        { id = "devices", title = "家庭与设备", children = rows },
+        { id = "layout", title = "展开外观", children = {
+            p.setting { key = "width" }, p.setting { key = "height" },
+        } },
+    } }
 end
 
 island.preferences { mount = function(context)
@@ -257,7 +268,7 @@ island.preferences { mount = function(context)
 end }
 island.on("settings", apply)
 island.preview(function(r)
-    if r.kind == "activity" and r.channel == "home" then return view.preview() end
+    if r.kind == "activity" and r.channel == "home" then return view.preview(s) end
 end)
 apply(island.settings)
 act = island.activity { id = "home", channel = "home", accent = view.accent, state = { data = s },

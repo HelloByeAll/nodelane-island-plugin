@@ -20,7 +20,7 @@ use inbox::step;
 use island_core::{
     activity::HostCommand,
     arbiter::Owner,
-    layout::Paint,
+    layout::{Identity, NodeId, Paint},
     prefs::{PrefsInput, PrefsNode, SettingValue as V},
     stage::StageEvent,
 };
@@ -116,6 +116,97 @@ fn live_qr_and_cancel_poll() {
         }
     }
     assert!(drafts.try_recv().is_err());
+    drop(s);
+    assert_eq!(host.unload("mijia"), UnloadResult::Exited);
+}
+
+#[test]
+fn custom_size_and_mixed_device_pages() {
+    let files = plugin(true);
+    let mut host = files.start();
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! {
+            width = 380
+            height = 240
+            [account]
+            slot = "test"
+            home = "1"
+            pins = ["bed","wifi","ac"]
+        })
+        .unwrap();
+    // SAFETY: 只回推本夹具已经过插件声明校验的托管设置。
+    unsafe { host.update_settings("mijia", settings, None) }.unwrap();
+    let s = host.router().open_preferences("mijia").unwrap().unwrap();
+    assert!(
+        matches!(page(&s).tabs[1].children[0].content(),PrefsNode::ManagedSetting{key} if key=="width")
+    );
+    step(&host, r#"restore [{"value":"1","label":"家"}]"#);
+    step(
+        &host,
+        r#"devices:1 [{"id":"bed","name":"水暖毯","room":"卧室","online":true},{"id":"wifi","name":"路由器","room":"客厅","online":true},{"id":"ac","name":"空调","room":"书房","online":true}]"#,
+    );
+    let updates = step(
+        &host,
+        r#"read:["bed","wifi","ac"] {
+        "bed":{"leftPower":{"value":true,"writable":true},"rightPower":{"value":true,"writable":true},
+            "leftTemperature":{"value":34,"range":[20,46,1],"writable":true},"rightTemperature":{"value":36,"range":[20,46,1],"writable":true}},
+        "wifi":{"router":{"network":"ok","wifi7":true,"connectedDeviceCount":7,"upload":{"value":8,"unit":"Mbps"},"download":{"value":12,"unit":"MB/s"}}},
+        "ac":{"power":{"value":true,"writable":true},"temperature":{"value":26.5},"targetTemperature":{"value":23.5,"range":[16,31,0.5],"writable":true},
+            "speed":{"value":2,"writable":true,"choices":[{"value":2,"label":"Low"},{"value":8,"label":"High"}]}}
+    }"#,
+    );
+    let activity = updates
+        .iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            HostCommand::Upsert(a) if &*a.id.id == "home" => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    let layout = inbox::expanded(&activity.views);
+    assert_eq!((layout.size.width, layout.size.height), (380., 240.));
+    for (index, expected) in [(0, "水暖毯"), (1, "12 MB/s"), (2, "23.5")] {
+        assert!(
+            layout.primitives.iter().any(|p| p.page == Some(index)
+                && p.rect.height >= 14.
+                && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == expected)),
+            "{expected}"
+        );
+    }
+    let prefs = page(&s);
+    let text = format!("{prefs:?}");
+    for expected in ["Wi-Fi 7", "7 台", "1.0 MB/s", "12 MB/s", "26.5 °C"] {
+        assert!(text.contains(expected), "{expected}");
+    }
+    let plus = layout
+        .buttons()
+        .find(|b| {
+            b.id == NodeId::Stable(Identity::Child("rightTemperature:bed".into(), [2].into()))
+        })
+        .unwrap();
+    assert!(plus.rect.width >= 24. && plus.rect.height >= 24.);
+    assert!(host.route(StageEvent::Click {
+        serial: 1,
+        owner: Owner::Activity(activity.id.clone()),
+        node: plus.id.clone(),
+        path: plus.path.clone(),
+        toggle: None
+    }));
+    step(
+        &host,
+        r#"write:bed:rightTemperature:37 {"bed":{"locked":true,"power":{"value":true,"writable":true},"targetTemperature":{"value":37,"range":[20,46,1],"writable":false}}}"#,
+    );
+    let locked = page(&s);
+    assert!(format!("{locked:?}").contains("远程控制已锁定"));
+    let PrefsNode::Card { children, .. } = rows(&locked)[3].content() else {
+        panic!()
+    };
+    assert!(input(children, "目标温度").is_none());
+    let PrefsNode::Card { children, .. } = rows(&locked)[5].content() else {
+        panic!()
+    };
+    change(&s, children, "风速", V::Integer(8));
+    step(&host, "write:ac:speed:8 timeout");
     drop(s);
     assert_eq!(host.unload("mijia"), UnloadResult::Exited);
 }

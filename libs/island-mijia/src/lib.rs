@@ -159,10 +159,8 @@ fn parse(l: Lua) -> Option<Request> {
             let id = l.text(3).ok()?;
             let key = l.text(4).ok()?;
             let value: serde_json::Value = serde_json::from_slice(&l.bytes(5).ok()?).ok()?;
-            (valid_id(&id)
-                && matches!(key.as_str(), "power" | "brightness")
-                && (value.is_boolean() || value.is_number()))
-            .then_some(Request::Write(id, key, value))
+            (valid_id(&id) && devices::control(&key) && (value.is_boolean() || value.is_number()))
+                .then_some(Request::Write(id, key, value))
         }
         _ => None,
     }

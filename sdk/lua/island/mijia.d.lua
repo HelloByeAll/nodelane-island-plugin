@@ -13,7 +13,7 @@ function mi.start() end
 ---@param worker MijiaWorker
 ---@param op "login"|"poll"|"homes"|"devices"|"read"|"write"
 ---@param arg? string # homes: 首次传会话，刷新时省略；devices: 家庭 ID；read: 最多 8 个设备 ID 的 JSON 数组；write: 设备 ID
----@param key? "power"|"brightness"
+---@param key? "power"|"leftPower"|"rightPower"|"brightness"|"colorTemperature"|"targetTemperature"|"targetHumidity"|"speed"|"leftTemperature"|"rightTemperature"|"upperTemperature"|"lowerTemperature"|"footTemperature"|"backTemperature"
 ---@param value? string # 写入目标，JSON 布尔值或数字
 ---@return integer? started
 ---@return string? err

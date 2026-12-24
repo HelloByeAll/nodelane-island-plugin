@@ -1,6 +1,6 @@
 # 米家开发版
 
-宿主 0.4.7 起。使用方式与模块契约见 [米家](../../docs/modules/mijia.md)。Rust 依赖固定到 [Mijia Desktop c59eb74](https://github.com/ALittlePandaMan/mijia-desktop/tree/c59eb74a5cb076f865882f7ecaab7f67b69218be)，关闭 `desktop` 特性。无需安装桌面客户端。
+宿主 0.4.13 起。使用方式、支持的设备和模块契约见 [米家](../../docs/modules/mijia.md)。Rust 依赖固定到 [Mijia Desktop c59eb74](https://github.com/ALittlePandaMan/mijia-desktop/tree/c59eb74a5cb076f865882f7ecaab7f67b69218be)，关闭 `desktop` 特性。无需安装桌面客户端。
 
 先按[开发指南](../../docs/guide/index.md)准备 Debug 宿主，从托盘退出当前实例。在插件仓库根目录装配：
 
@@ -17,7 +17,7 @@ foreach ($name in 'mijia','json') {
 & ..\island\target\debug\island.exe --dev-plugins .\target\dev
 ```
 
-扩展设备先在 `libs/island-mijia/src/devices.rs` 的 `fields` 中按设备类别、服务角色和字段类型绑定。每个字段必须唯一、可读；写操作还要核对权限、值域和设备联锁。通用电源、亮度和温湿度可复用 `view.lua` 中的偏好与桌面控件。新增字段时同步模块声明和联测。
+扩展设备先在 `libs/island-mijia/src/devices.rs` 的 `fields` 中按设备类别、服务角色和字段类型绑定。每个字段必须唯一、可读；写操作还要核对权限、值域和设备联锁。路由器使用上游 `router::load`，水暖毯分区对照 `living-details.ts` 和具体版本的公开规格。`view.lua` 为偏好与桌面共用电源、调节项和读数定义。新增写入项时同步 `control`、模块声明和联测。
 
 根目录 `cargo test --locked -p island-mijia` 验证能力绑定和回读。在 `qa/host` 运行 `cargo test --locked --test plugin_mijia`，使用模拟云端、真实 DLL 和宿主，不发出设备指令。
 
