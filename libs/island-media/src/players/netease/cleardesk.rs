@@ -17,7 +17,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::{COINIT_APARTMENTTHREADED, IDispatch},
@@ -34,7 +34,10 @@ use windows::{
             Input::KeyboardAndMouse::IsWindowEnabled,
             WindowsAndMessaging::{
                 CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumChildWindows, FindWindowExW,
-                GetClientRect, IsChild, IsHungAppWindow,
+                GWL_EXSTYLE, GetClassNameW, GetClientRect, GetWindowLongPtrW, IsChild,
+                IsHungAppWindow, IsIconic, LWA_ALPHA, PostMessageW, SW_SHOWMINNOACTIVE,
+                SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow,
+                WM_MOUSEMOVE, WS_EX_LAYERED,
             },
         },
     },
@@ -148,6 +151,7 @@ impl Search {
         }
         let mut groups = Vec::new();
         let mut buttons = Vec::new();
+        let mut counts = Vec::new();
         for child in children(node) {
             if self.expired() {
                 return None;
@@ -166,6 +170,13 @@ impl Search {
                                 role,
                             },
                         ));
+                    } else if liked(&label).is_some() || numbered(&label, "comment_number") {
+                        // 歌曲详情页把喜欢/评论计数直接挂在播控组下，喜欢不再有 like 名称。
+                        counts.push(Button {
+                            node: child,
+                            label,
+                            role,
+                        });
                     }
                 }
                 ROLE_SYSTEM_STATICTEXT => {}
@@ -176,11 +187,14 @@ impl Search {
         if playback_group(&buttons) {
             return Some(Controls {
                 buttons,
+                counts,
                 group: node.clone(),
                 song_info: groups
                     .into_iter()
                     .find_map(|(role, child)| (role == ROLE_SYSTEM_GROUPING).then_some(child)),
                 search: *self,
+                restore: false,
+                layered: None,
             });
         }
         groups
@@ -401,11 +415,73 @@ fn warm_accessibility(host: HWND) {
     }
 }
 
+/// 播放页的底部播控条是悬停显隐：指针不在窗口上时，整条 bar 连可访问树都不在，
+/// 只有 pre/next/play 起来也没得点。向 CEF 视图投递一次客户区中心的 WM_MOUSEMOVE，
+/// 让页面自己把 bar 显示出来；不移动真实光标、不按键，也不依赖前台窗口。
+fn reveal_controls(host: HWND, pid: u32) {
+    unsafe extern "system" fn post(window: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: EnumChildWindows 在本线程同步回调，data 指向下方仍存活的独占变量。
+        let pid = unsafe { *(data.0 as *const u32) };
+        if !owns(window, pid) {
+            return true.into();
+        }
+        let mut class = [0u16; 64];
+        // SAFETY: 64 个 UTF-16 单元足够容纳 "Chrome_RenderWidgetHostHWND"（27 个单元）。
+        let len = unsafe { GetClassNameW(window, &mut class) }.clamp(0, 64) as usize;
+        let expected = w!("Chrome_RenderWidgetHostHWND");
+        // SAFETY: w! 字面量以 NUL 结尾，as_wide 读到该 NUL 为止。
+        if unsafe { expected.as_wide() } != &class[..len] {
+            return true.into();
+        }
+        let mut rect = RECT::default();
+        // SAFETY: 只读该控件的客户区尺寸，取中心作为页面里的悬停点。
+        if unsafe { GetClientRect(window, &mut rect) }.is_err()
+            || rect.right <= 0
+            || rect.bottom <= 0
+        {
+            return true.into();
+        }
+        let x = (rect.right / 2).min(0x7fff) as usize;
+        let y = (rect.bottom / 2).min(0x7fff) as usize;
+        // SAFETY: 只投递 WM_MOUSEMOVE，不含按下/抬起；CEF 在下一帧按悬停状态显示播控条。
+        let _ = unsafe {
+            PostMessageW(
+                Some(window),
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                LPARAM(((y << 16) | x) as isize),
+            )
+        };
+        true.into()
+    }
+    // SAFETY: 回调期间 pid 地址固定，调用结束后不保留指针。
+    unsafe {
+        let _ = EnumChildWindows(Some(host), Some(post), LPARAM(&raw const pid as isize));
+    }
+}
+
 pub(super) struct Controls {
     search: Search,
     group: IAccessible,
     song_info: Option<IAccessible>,
     buttons: Vec<(Command, Button)>,
+    counts: Vec<Button>,
+    restore: bool,
+    layered: Option<isize>,
+}
+
+impl Drop for Controls {
+    fn drop(&mut self) {
+        // 临时还原窗口只为让 CEF 重新建立可访问树；控件释放后恢复最小化，不激活窗口。
+        if self.restore {
+            // SAFETY: host 在查找时校验过归属，这里只改变显示状态。
+            let _ = unsafe { ShowWindow(self.search.host, SW_SHOWMINNOACTIVE) };
+            if let Some(style) = self.layered {
+                // SAFETY: 复原查找前保存的扩展样式，移除临时加的 WS_EX_LAYERED。
+                let _ = unsafe { SetWindowLongPtrW(self.search.host, GWL_EXSTYLE, style) };
+            }
+        }
+    }
 }
 
 impl Controls {
@@ -419,12 +495,59 @@ impl Controls {
         if !search.valid(pid) {
             return None;
         }
-        let result = search.find_playback(pid).filter(|c| c.search.valid(pid));
-        if result.is_none() {
-            // worker 以 MTA 运行；先让 STA 客户端访问一次，促使 Chromium 异步建立可访问树。
-            warm_accessibility(host);
+        if let Some(result) = search.find_playback(pid).filter(|c| c.search.valid(pid)) {
+            return Some(result);
         }
-        result
+        // 最小化后 CEF 不再刷新可访问树，悬停消息也显示不出播控条。先无激活地还原窗口，
+        // 拿到控件后由 Controls 的 Drop 恢复最小化。还原前把窗口设为全透明（WS_EX_LAYERED +
+        // alpha 0），窗口短暂还原的过程在屏幕上不可见；还原后树会保留播控条，后续探测不必再还。
+        let restore = unsafe { IsIconic(host).as_bool() };
+        let mut layered = None;
+        if restore {
+            // SAFETY: 只改扩展样式和显示状态，不激活也不移动窗口；原样式留给 Drop/失败分支复原。
+            unsafe {
+                let style = GetWindowLongPtrW(host, GWL_EXSTYLE);
+                if (style & WS_EX_LAYERED.0 as isize) == 0 {
+                    SetWindowLongPtrW(host, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+                    if SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA).is_ok() {
+                        layered = Some(style);
+                    } else {
+                        SetWindowLongPtrW(host, GWL_EXSTYLE, style);
+                    }
+                }
+                let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+            }
+        }
+        // worker 以 MTA 运行；先让 STA 客户端访问一次，促使 Chromium 异步建立可访问树。
+        warm_accessibility(host);
+        // 播放页在没有指针悬停时把底部播控条从树里撤下；投递移动让页面重新显示，再轮询重找。
+        reveal_controls(host, pid);
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut search = Search {
+                host,
+                view: host,
+                started: Instant::now(),
+                visited: 0,
+            };
+            if !search.valid(pid) {
+                break;
+            }
+            if let Some(mut result) = search.find_playback(pid).filter(|c| c.search.valid(pid)) {
+                result.restore = restore;
+                result.layered = layered;
+                return Some(result);
+            }
+        }
+        if restore {
+            // SAFETY: 没有找到控件，立即把窗口恢复为最小化并复原扩展样式，不留在还原/透明状态。
+            let _ = unsafe { ShowWindow(host, SW_SHOWMINNOACTIVE) };
+            if let Some(style) = layered {
+                let _ = unsafe { SetWindowLongPtrW(host, GWL_EXSTYLE, style) };
+            }
+        }
+        None
     }
 
     fn button(&self, command: Command) -> Option<Button> {
@@ -456,6 +579,10 @@ impl Controls {
             if search.expired() {
                 return None;
             }
+        }
+        if command == Command::Like {
+            // 歌曲详情页的喜欢计数与 pre/pause/next 同组，没有 song_info 这一层。
+            likes.extend(song_likes(self.counts.iter().cloned(), |b| &b.label));
         }
         // 新旧布局的喜欢一起判重，不能在多个候选中择一投递。
         let button = unique(self.buttons.iter().chain(&likes), command)?;
@@ -503,7 +630,7 @@ impl Controls {
         }
         // NetEaseMusic.Find：在播控组及其上三级祖先中分别向下查找三层。
         // SAFETY: 仅查询本次查找持有的无障碍对象；控件失效即放弃。
-        let bar = std::iter::successors(Some(self.group), |node| unsafe {
+        let bar = std::iter::successors(Some(self.group.clone()), |node| unsafe {
             node.accParent().ok()?.cast().ok()
         })
         .take(4)
@@ -717,6 +844,62 @@ mod tests {
             |s| s,
         );
         assert!(unique(&duplicate, Command::Like).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_controls_minimized() {
+        let _apt = Apartment::init(windows::Win32::System::Com::COINIT_MULTITHREADED).unwrap();
+        let host = window().expect("netease window");
+        let pid = owner(host);
+        println!("iconic before: {}", unsafe { IsIconic(host).as_bool() });
+        unsafe {
+            let _ = ShowWindow(host, SW_SHOWMINNOACTIVE);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        println!("iconic after min: {}", unsafe { IsIconic(host).as_bool() });
+        let t = Instant::now();
+        let first = Controls::find(host, pid);
+        println!(
+            "find took {:?}, found {}, iconic now {}",
+            t.elapsed(),
+            first.is_some(),
+            unsafe { IsIconic(host).as_bool() }
+        );
+        if let Some(c) = &first {
+            for cmd in [
+                Command::Previous,
+                Command::Toggle,
+                Command::Next,
+                Command::Like,
+            ] {
+                println!("  {:?} can={}", cmd, c.can(cmd));
+            }
+            println!("  like={:?}", c.like_state());
+        }
+        drop(first);
+        println!("after drop iconic: {}", unsafe { IsIconic(host).as_bool() });
+        let t = Instant::now();
+        let second = Controls::find(host, pid);
+        println!(
+            "second find took {:?}, found {}, iconic {}",
+            t.elapsed(),
+            second.is_some(),
+            unsafe { IsIconic(host).as_bool() }
+        );
+        if let Some(c) = &second {
+            for cmd in [
+                Command::Previous,
+                Command::Toggle,
+                Command::Next,
+                Command::Like,
+            ] {
+                println!("  {:?} can={}", cmd, c.can(cmd));
+            }
+            println!("  like={:?}", c.like_state());
+        }
+        drop(second);
+        let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
     }
 
     #[test]
