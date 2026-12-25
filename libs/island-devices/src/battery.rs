@@ -340,6 +340,7 @@ impl Reader {
             let mut usb_cache = usb::Cache::default();
             let mut airpods_monitor = bt_ext::airpods::Monitor::new();
             let mut gatt_cache = bt_ext::bas_gatt::Cache::new();
+            let mut huawei_cache = bt_ext::huawei::Cache::default();
             let mut bluetooth = Arc::new(Batteries::default());
             let mut base: Arc<Vec<Device>> = Arc::default();
             while let Ok(snapshot) = next.recv() {
@@ -355,18 +356,23 @@ impl Reader {
                 }
                 usb_cache.scan(&batch);
                 // 先完成 USB/HID 采集，再为没有 watch 快照的请求补查 WinRT；失败沿用上次设备列表。
-                if let Some(snapshot) = snapshot {
+                let current = if let Some(snapshot) = snapshot {
                     base = snapshot;
+                    true
                 } else if initialized.is_ok()
                     && batch.remaining().is_some()
                     && let Ok(rows) = discovery::find_all(&exit, batch.deadline)
                 {
                     base = Arc::new(rows);
-                }
+                    true
+                } else {
+                    false
+                };
                 let bt_overrides = Arc::new(bt_ext::collect_overrides(
                     &base,
                     &mut airpods_monitor,
                     &mut gatt_cache,
+                    current.then_some(&mut huawei_cache),
                     &batch,
                 ));
                 let usb_snapshot = Arc::new(usb_cache.snapshot());

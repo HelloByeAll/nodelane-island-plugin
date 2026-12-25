@@ -25,6 +25,9 @@ island.on("unload", function() watch:cancel() end)
 
 连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器与 338+ 款已核实 2.4G USB 接收器：
 - **蓝牙与分体耳机**：优先合并 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` 与 AEP 属性；支持 BLE GATT 电池服务（BAS 1.1 `0x180F`：`0x2A19` 电量与 `0x2BED` 充电状态）以及已配对 AirPods 的 Apple `0x004C` 连续互通被动广播（左耳、右耳、充电盒独立电量与充电标记）。
+- **华为真无线耳机**：对已连接且名称匹配的经典蓝牙耳机（如 HUAWEI FreeClip 2、FreeClip、FreeArc、FreeBuds Pro 2 等）通过标准串口服务短暂查询电量。按设备报告的顺序展示左耳、右耳、充电盒和各自的充电状态，不推断实际佩戴方向。总电量优先用耳机报告值，缺失时采用有读数的耳机中较低的电量。盒电量不参与耳机低电量提醒。仅返回总电量或通道被其他程序占用时可回退到系统读数。FreeBuds 5i 不启用此查询。
+  - 随设备刷新复用后台线程，同一连接每分钟最多查询一次，单次最多等待 3 秒并受整轮预算限制。失败后至少间隔 2 分钟重试，连续失败 3 次后暂停到重新连接。采集时不再复用 3 分钟前的分体数据，观察到断开时清除。若控制通道打开后 10 秒内检测到断开，本次插件加载期间不再探测该耳机。手动刷新也遵循以上限制。
+  - 协议参考 [BrimDeck 的华为耳机解析](https://github.com/MoFeng2223/BrimDeck/blob/5b2deaef870b5387518df7e44d2f7468b61e68f5/src/BrimDeck.Core/Buds/HuaweiBuds.cs) 和 [EZBuds 的 FreeClip 2 协议记录](https://github.com/CenSher/EZBuds/blob/main/PROTOCOL.md)。在已连接 FreeClip 2 的 Windows 电脑上可运行 `cargo test -p island-devices live_freeclip_2 -- --ignored --nocapture` 核对实机读数。
 - **AirPods Pro**：支持一代、二代（Lightning、USB-C）和三代，广播电量按 10% 一档显示。优先按配对身份匹配。Windows 只配对经典蓝牙且没有电量读数时，若仅连接一副经系统确认型号的 AirPods Pro，尝试用同型号、近期唯一且连续收到的近距离广播估算。附近有多副同型号耳机时可能无法读取或误匹配。
 - **ATK N9 V2 大师版（Ultimate）耳机**：通过 2.4G 接收器（`373B:1262`）或 USB 数据线直连（`373B:1261`）读取电量百分比和充电状态。一个接收器与一个直连口同时接入时，保留接收器的设备设置，优先显示直连读数。蓝牙模式依赖 Windows 上报电量。
 - **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。
