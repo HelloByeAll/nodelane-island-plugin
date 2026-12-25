@@ -3,7 +3,7 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.5.2
+@version     0.5.3
 @author      NodeLane
 @api         1
 @min_host    0.4.12
@@ -164,7 +164,7 @@ local function normalize_parts(raw)
   for _, spec in ipairs(PART_KEYS) do
     local key = spec[1]
     local entry = raw[key]
-    if type(entry) == "table" and type(entry.battery) == "number" then
+    if type(entry) == "table" and type(entry.battery) == "number" and entry.battery >= 0 and entry.battery <= 100 then
       out[key] = {
         battery = entry.battery,
         charging = type(entry.charging) == "boolean" and entry.charging or nil,
@@ -266,7 +266,11 @@ end
 
 local function compact_ring(item)
   local id = item.id
-  if not item.battery then return charging_only(id) end
+  if not item.battery then
+    if item.charging then return charging_only(id) end
+    -- 只有充电盒读数时保留设备图标，不把盒电量当作耳机电量或充电状态。
+    return ui.symbol(item.symbol, { key = "icon:" .. id, size = 16, color = cfg.accent })
+  end
   local ring = battery_ring(item.battery, battery_tone(item.battery), 22, 3, "ring:" .. id,
     ui.symbol(item.symbol, { key = "icon:" .. id, size = 12, color = cfg.accent }))
   if not item.charging then return ring end
@@ -315,8 +319,9 @@ local function battery_items(rows)
   local options = device_options()
   local list = {}
   for _, dev in ipairs(rows or {}) do
+    local parts = type(dev) == "table" and normalize_parts(dev.parts) or nil
     if type(dev) == "table" and dev.connected ~= false
-      and (type(dev.battery) == "number" or (dev.battery == nil and dev.charging == true)) then
+      and (type(dev.battery) == "number" or (dev.battery == nil and (dev.charging == true or parts))) then
       local info = kinds[dev.kind] or kinds.wireless
       local name = type(dev.name) == "string" and dev.name ~= "" and dev.name or info.label
       local id = tostring(dev.id or name)
@@ -326,7 +331,7 @@ local function battery_items(rows)
         kind_label = info.label, battery = dev.battery,
         charging = type(dev.charging) == "boolean" and dev.charging or nil,
         approximate = dev.approximate == true,
-        parts = normalize_parts(dev.parts),
+        parts = parts,
         show = opt.show ~= false,
       }
     end
@@ -547,7 +552,7 @@ local function update_low_alerts(items, quiet)
       local level = item.battery
       local stage
       -- 充电中不触发低电量告警，并在接入充电时撤回已存在的提醒；放电时回升超过阈值 3 个百分点才解除。
-      if item.charging == true then
+      if level == nil or item.charging == true then
         stage = 0
       elseif level <= cfg.critical + ((previous == 2) and 3 or 0) then
         stage = 2

@@ -50,6 +50,7 @@ impl Kind {
             "openfit",
             "opendots",
             "freeclip",
+            "freearc",
             "shokz",
             "aftershokz",
             "openmove",
@@ -195,6 +196,8 @@ pub(crate) struct Device {
     pub bluetooth: bool,
     // 仅供 PnP / BLE 匹配，不能把蓝牙地址作为新字段暴露给 Lua。
     pub macs: Vec<String>,
+    // 只允许用已连接的经典蓝牙配对端点查询串口服务，不可使用同一容器的 LE 地址。
+    pub classic_address: Option<u64>,
     pub battery: Option<u8>,
     pub charging: Option<bool>,
     pub approximate: bool,
@@ -210,6 +213,7 @@ impl Device {
             connected,
             bluetooth,
             macs: Vec::new(),
+            classic_address: None,
             battery: None,
             charging: None,
             approximate: false,
@@ -245,6 +249,9 @@ fn aggregate<'a>(
         if source == Source::Paired
             && let Some(mac) = crate::battery::endpoint_mac(endpoint_id)
         {
+            if endpoint.connected && endpoint_id.starts_with("Bluetooth#Bluetooth") {
+                device.classic_address = u64::from_str_radix(&mac, 16).ok().filter(|&a| a != 0);
+            }
             device.macs.push(mac);
         }
         // A disconnected AEP can retain an old charge even when enumerated last.
@@ -560,6 +567,27 @@ mod tests {
         inventory.change(classic, Some(endpoint("Buds", true, None)), silent);
         assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(30));
         assert_eq!(baseline[0].battery, Some(80));
+    }
+
+    #[test]
+    fn only_active_paired_classic_endpoints_supply_the_serial_address() {
+        let mut inventory = Inventory::default();
+        let classic = (
+            Source::Paired,
+            "Bluetooth#Bluetooth00:01:02:03:04:05-10:20:30:40:50:60".into(),
+        );
+        let le = (
+            Source::Paired,
+            "BluetoothLE#BluetoothLE00:01:02:03:04:05-60:50:40:30:20:10".into(),
+        );
+        let buds = |connected| Some(endpoint("HUAWEI FreeClip 2", connected, Some(89)));
+        inventory.change(le, buds(true), |_| {});
+        inventory.change(classic.clone(), buds(false), |_| {});
+        assert_eq!(inventory.online()[0].classic_address, None);
+        inventory.change(classic.clone(), buds(true), |_| {});
+        assert_eq!(inventory.online()[0].classic_address, Some(0x102030405060));
+        inventory.change(classic, None, |_| {});
+        assert_eq!(inventory.online()[0].classic_address, None);
     }
 
     #[test]

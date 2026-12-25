@@ -17,10 +17,10 @@
 ---@field kind IslandDeviceKind
 ---@field connected boolean
 ---@field bluetooth boolean
----@field battery? integer # 0–100；合并自蓝牙 PnP / GATT BAS / AirPods 广播、Xbox 适配器或受支持的 2.4G 接收器。
+---@field battery? integer # 0–100；合并自蓝牙 PnP / GATT BAS / AirPods 广播 / 华为耳机 SPP、Xbox 适配器或受支持的 2.4G 接收器。
 ---@field charging? boolean # 已知充电状态时为布尔值，未知时省略。
 ---@field approximate? boolean # 电量由分段档位或电压曲线换算时为 true。
----@field parts? IslandDeviceParts # 分体耳机（如 AirPods / TWS）的左耳、右耳与充电盒独立电量。
+---@field parts? IslandDeviceParts # 分体耳机（如 AirPods、HUAWEI FreeClip 2）的左耳、右耳与充电盒独立电量。
 
 ---@class IslandDeviceEvent: IslandDevice
 ---@field action "connected"|"disconnected"

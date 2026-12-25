@@ -1356,6 +1356,61 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
 }
 
 #[test]
+fn freeclip_parts_refresh_when_the_case_disappears_or_only_the_case_is_known() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    devices.data(
+        r#"s.rows = {{
+        id="clip", name="HUAWEI FreeClip 2", kind="headphones", bluetooth=true, connected=true,
+        battery=96, parts={left={battery=99},right={battery=96},case={battery=69}}
+    }}"#,
+    );
+    let check = |expected: &str, unknown_total: bool| {
+        let commands = devices.battery_received();
+        let HostCommand::Upsert(snapshot) = commands.iter().find(|c| battery_command(c)).unwrap()
+        else {
+            unreachable!()
+        };
+        let views = &snapshot.views;
+        let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+        assert!(
+            expanded
+                .primitives
+                .iter()
+                .any(|p| matches!(&p.paint,Paint::Text(t) if t.text.content.as_ref()==expected)),
+            "{expected}"
+        );
+        let page = prefs::page(&session);
+        let (items, _) = forms::collection(&page);
+        assert!(items[0].subtitle.as_ref().unwrap().contains(expected));
+        if unknown_total {
+            let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
+            symbol(&compact, Slot::CompactLeading, "Headphones");
+            assert!(
+                !compact
+                    .primitives
+                    .iter()
+                    .any(|p| matches!(&p.paint,Paint::Text(t) if t.text.content.contains('%')))
+            );
+        }
+        assert!(alerts_only(commands).is_empty());
+    };
+    check("左 99% · 右 96% · 盒 69%", false);
+    devices.data("s.rows[1].parts.case=nil");
+    check("左 99% · 右 96%", false);
+    devices.data("s.rows[1].battery=nil; s.rows[1].parts={case={battery=8,charging=true}}");
+    check("盒 8% 充电", true);
+    devices.data("s.rows[1].battery=86; s.rows[1].parts=nil");
+    check("耳机", false);
+}
+
+#[test]
 fn gamesir_super_nova_keeps_charging_visible_without_a_percentage() {
     let devices = Devices::new(Startup::WatchError);
     devices.settled();

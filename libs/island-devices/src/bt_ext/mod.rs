@@ -1,7 +1,8 @@
-//! Bluetooth battery enhancements (BLE GATT BAS 1.1, AirPods Continuity BLE broadcast) and Xbox Wireless Adapter.
+//! Bluetooth battery enhancements (BLE GATT BAS 1.1, AirPods Continuity, Huawei SPP) and Xbox Wireless Adapter.
 
 pub(crate) mod airpods;
 pub(crate) mod bas_gatt;
+pub(crate) mod huawei;
 pub(crate) mod xbox;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -25,18 +26,26 @@ pub(crate) struct Overrides {
     pub by_id: BTreeMap<String, BtDeviceOverride>,
     /// Keyed by uppercase 12-hex Bluetooth MAC.
     pub by_mac: BTreeMap<String, BtDeviceOverride>,
+    by_classic: BTreeMap<u64, BtDeviceOverride>,
     // 仅有经典蓝牙配对时推断的 Pro 广播，不能覆盖 Windows 或已确认身份的读数。
     nearby_pro: Option<(String, BtDeviceOverride)>,
 }
 
 impl Overrides {
     pub fn apply(&self, base: Arc<Vec<Device>>) -> Arc<Vec<Device>> {
-        if self.by_id.is_empty() && self.by_mac.is_empty() && self.nearby_pro.is_none() {
+        if self.by_classic.is_empty()
+            && self.by_id.is_empty()
+            && self.by_mac.is_empty()
+            && self.nearby_pro.is_none()
+        {
             return base;
         }
         let mut updated: Option<Vec<Device>> = None;
         for (idx, dev) in base.iter().enumerate() {
-            let found = self
+            let classic = dev
+                .classic_address
+                .and_then(|address| self.by_classic.get(&address));
+            let fallback = self
                 .by_id
                 .get(&dev.id.to_ascii_uppercase())
                 .or_else(|| dev.macs.iter().find_map(|m| self.by_mac.get(m)))
@@ -45,9 +54,17 @@ impl Overrides {
                     (dev.connected && dev.battery.is_none() && id.eq_ignore_ascii_case(&dev.id))
                         .then_some(reading)
                 });
-            let Some(ov) = found else { continue };
-            let next_battery = ov.battery.or(dev.battery);
-            let next_charging = ov.charging.or(dev.charging);
+            let Some(ov) = classic.or(fallback) else {
+                continue;
+            };
+            let next_battery = ov
+                .battery
+                .or_else(|| fallback.and_then(|v| v.battery))
+                .or(dev.battery);
+            let next_charging = ov
+                .charging
+                .or_else(|| fallback.and_then(|v| v.charging))
+                .or(dev.charging);
             let next_approx = dev.approximate || ov.approximate;
             let next_parts = ov.parts.or(dev.parts);
             if dev.battery == next_battery
@@ -71,11 +88,16 @@ pub(crate) fn collect_overrides(
     base: &[Device],
     airpods_monitor: &mut airpods::Monitor,
     gatt_cache: &mut bas_gatt::Cache,
+    huawei_cache: Option<&mut huawei::Cache>,
     batch: &Batch,
 ) -> Overrides {
     let mut out = Overrides::default();
     gatt_cache.collect(base, &mut out, batch);
     airpods_monitor.collect(base, &mut out, batch);
+    // 失败时可用旧快照展示系统电量，但不能据此发起连接。
+    if let Some(cache) = huawei_cache {
+        cache.collect(base, &mut out, batch);
+    }
     xbox::collect_batteries(base, &mut out);
     out
 }
