@@ -3,7 +3,7 @@
 @id          dock-avoidance
 @name        自动避让
 @description 让顶部和右侧的胶囊避开窗口标题栏按钮、浏览器标签按钮和 WPS 标签页与工具栏
-@version     0.1.4
+@version     0.1.5
 @author      NodeLane
 @api         1
 @min_host    0.4.13
@@ -93,9 +93,10 @@ local function pixel(n) return math.floor(n + 0.5) end
 assert(positioning.on_context(function(next_context)
     context = next_context
     screens = {}
-    local seen = {}
+    local seen, live = {}, {}
     for _, t in ipairs(context.targets) do
-        if supports(t) and t.compact then
+        -- 展开期间仍观察原屏，避免收起时重订得到空快照，先归位再避让。
+        if supports(t) then
             local m, s = t.monitor, t.scale
             local x, y = pixel(m.x * s), pixel(m.y * s)
             local key = x .. ":" .. y
@@ -104,15 +105,6 @@ assert(positioning.on_context(function(next_context)
                 screens[#screens + 1], screens[#screens + 2] = x, y
                 screens[#screens + 1], screens[#screens + 2] = x + pixel(m.width * s), y + pixel(m.height * s)
             end
-        end
-    end
-    -- 屏幕变化只更新观察范围；空范围退订，保留工作线程，不同步等待扫描退出。
-    if not watcher and #screens > 0 then
-        watcher = assert(detector.start { browser = island.settings.browser, wps = island.settings.wps })
-    end
-    local live = {}
-    for _, t in ipairs(context.targets) do
-        if supports(t) then
             local state, home = states[t.id] or {}, t.home
             local old = state.target
             if old and (old.home.x ~= home.x or old.home.y ~= home.y or old.scale ~= t.scale
@@ -127,5 +119,9 @@ assert(positioning.on_context(function(next_context)
     end
     for id, state in pairs(states) do if not live[id] then cancel(state) end end
     states = live
+    -- 屏幕变化只更新观察范围；空范围退订，保留工作线程，不同步等待扫描退出。
+    if not watcher and #screens > 0 then
+        watcher = assert(detector.start { browser = island.settings.browser, wps = island.settings.wps })
+    end
     if watcher then update() else positioning.restore(context.revision) end
 end), "临时定位已由其他插件接管")

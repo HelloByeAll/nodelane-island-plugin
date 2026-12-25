@@ -32,7 +32,7 @@ fn run(mock: bool) {
         entry.insert_str(
             start,
             r#"
-        local clear, blocked = false, false
+        local clear, blocked, screens = false, false, 0
         island.on("block", function() blocked = true end)
         local tabs = {
             {adapter="wps",left=80,top=0,right=250,bottom=40},
@@ -51,6 +51,10 @@ fn run(mock: bool) {
                 snapshot=function(options, ...)
                     local count = select('#', ...)
                     assert(count == 0 or count == 4 or count == 8)
+                    -- 观察屏幕增减时，原生模块先返回空快照。
+                    local restart = screens ~= count and blocked
+                    screens = count
+                    if restart then return {} end
                     if options.browser and clear and not blocked then return {} end
                     clear = true
                     local regions = {
@@ -183,9 +187,27 @@ fn run(mock: bool) {
             ));
         }
         until(&|i| matches!(i,Input::TemporaryPositions{revision:2,points,..} if points.len()==2));
+        let expanded = PositionTarget {
+            compact: false,
+            movable: false,
+            home: Rect::new(160., 8., 40., 34.),
+            ..dock
+        };
+        send(3, [expanded, second].into());
+        until(
+            &|i| matches!(i,Input::TemporaryPositions{revision:3,points,..} if points.len()==1 && points[0].0==44),
+        );
+        send(4, [dock, second].into());
+        let Input::TemporaryPositions { points, .. } =
+            until(&|i| matches!(i, Input::TemporaryPositions { revision: 4, .. }))
+        else {
+            panic!()
+        };
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].1.y, 46.);
     }
     send(
-        3,
+        5,
         [PositionTarget {
             pinned: true,
             movable: false,
@@ -193,13 +215,13 @@ fn run(mock: bool) {
         }]
         .into(),
     );
-    until(&|i| matches!(i,Input::TemporaryPositions{revision:3,points,..} if points.is_empty()));
-    send(4, [dock, second].into());
-    until(&|i| matches!(i, Input::TemporaryPositions { revision: 4, .. }));
+    until(&|i| matches!(i,Input::TemporaryPositions{revision:5,points,..} if points.is_empty()));
+    send(6, [dock].into());
+    until(&|i| matches!(i, Input::TemporaryPositions { revision: 6, .. }));
     if mock {
         // 第二条固定在同屏下方，第一条必须越过它，不能只判断窗口控件。
         send(
-            5,
+            7,
             [
                 dock,
                 PositionTarget {
@@ -213,10 +235,10 @@ fn run(mock: bool) {
             .into(),
         );
         until(
-            &|i| matches!(i,Input::TemporaryPositions{revision:5,points,..} if points.len()==1 && points[0].0==0 && points[0].1.y==110.),
+            &|i| matches!(i,Input::TemporaryPositions{revision:7,points,..} if points.len()==1 && points[0].0==0 && points[0].1.y==110.),
         );
         // 设置切换由宿主换代，只有新观察器能处理后续定位。WPS 先绕过两个完整标签。
-        for (revision, browser, wps) in [(6, false, true), (7, false, false), (8, true, false)] {
+        for (revision, browser, wps) in [(8, false, true), (9, false, false), (10, true, false)] {
             fs::write(
                 root.dir.join("config.toml"),
                 format!("[plugins.dock-avoidance.settings]\nbrowser = {browser}\nwps = {wps}\n"),
@@ -256,7 +278,7 @@ fn run(mock: bool) {
                 continue;
             }
             until(
-                &|i| matches!(i,Input::TemporaryPositions{revision:6,points,..} if points.len()==1 && points[0].1.x==426. && points[0].1.y==8.),
+                &|i| matches!(i,Input::TemporaryPositions{revision:8,points,..} if points.len()==1 && points[0].1.x==426. && points[0].1.y==8.),
             );
             // 功能区占满整行后不能落在标签间隙或工具栏内，落在工具栏下沿加间距处。
             for name in ["ribbon", "island.obstacles.changed"] {
@@ -269,7 +291,7 @@ fn run(mock: bool) {
                 ));
             }
             until(
-                &|i| matches!(i,Input::TemporaryPositions{revision:6,points,..} if points.len()==1 && points[0].1.x==100. && points[0].1.y==156.),
+                &|i| matches!(i,Input::TemporaryPositions{revision:8,points,..} if points.len()==1 && points[0].1.x==100. && points[0].1.y==156.),
             );
         }
     }
