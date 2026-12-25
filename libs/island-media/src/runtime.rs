@@ -107,7 +107,7 @@ pub(crate) fn wait_handles(handles: &[HANDLE], milliseconds: u32) -> Result<usiz
 
 pub(crate) struct Wait<'a> {
     pub callbacks: &'a Callbacks,
-    stop: Option<&'a Event>,
+    pub stop: Option<&'a Event>,
     deadline: Instant,
 }
 

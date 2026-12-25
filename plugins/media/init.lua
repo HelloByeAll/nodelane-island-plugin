@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.10.3
+@version     0.10.5
 @author      NodeLane
 @api         1
 @min_host    0.4.7
@@ -21,6 +21,12 @@ default = "#FFAD89"
 type = "toggle"
 label = "显示播放进度"
 default = true
+
+[prevent_auto_hide]
+type = "toggle"
+label = "播放时保持灵动岛显示"
+description = "暂停或停止播放后恢复自动隐藏。需宿主 0.4.14 或更高版本开启「活动进行时保持显示」。"
+default = false
 
 [online_lyrics]
 type = "toggle"
@@ -311,7 +317,7 @@ local function refresh(reason)
     if not same or resumed then track_id = track_id + 1 end
     if like_timer then
         -- 窗口隐藏或重连会更新会话编号，同一播放器同曲仍要防连点。按钮消失不代表取消喜欢。
-        if not track or not s.supports_like or s.like_known and previous.liked ~= s.liked then
+        if s.like_error or not track or not s.supports_like or s.like_known and previous.liked ~= s.liked then
             stop_like()
         elseif not s.like_known then
             s.liked = previous.liked
@@ -328,7 +334,10 @@ local function refresh(reason)
     timing.locate(s, s)
     s.output = media.output() or false
     s.levels = track and s.playback_rate > 0 and s.output and s.output.volume > 0 and previous.levels or quiet
-    s.control_failed = false
+    -- 异步收藏在后台复核后才知道是否送达；失败时立即解除本次防连点。
+    s.control_failed = s.like_error ~= nil
+    if s.like_error then island.log.warn("media.like: " .. s.like_error) end
+    s.like_error = nil
     -- 红心或本地跳转临时失效会换发 session_id，系统音量不依赖这份凭据。
     s.volume_open = presentation == "expanded" and track and previous.volume_open and details
         and cfg.show_progress and s.output and s.duration > 0 or false

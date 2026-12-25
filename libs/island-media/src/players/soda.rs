@@ -8,7 +8,7 @@ use crate::{
     runtime::Wait,
 };
 pub(crate) use heart::SodaReceipt;
-pub(super) use heart::{host, probe, toggle};
+pub(super) use heart::{foreground, host, probe, toggle};
 use serde_json::Value;
 use std::{env, fmt::Write, fs::File, path::PathBuf};
 

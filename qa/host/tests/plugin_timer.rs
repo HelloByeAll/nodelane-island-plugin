@@ -12,6 +12,7 @@ use island_core::{
     },
     arbiter::{Arbiter, Notice, Owner},
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
+    scene::Anchor,
     stage::StageEvent,
     view::{Color, ContentTransition, Rect, Ring, Size, SymbolId, Text, TextStyle, View, ViewKind},
 };
@@ -517,7 +518,10 @@ fn on_demand_countdown_stays_in_the_dock_and_pause_keeps_the_user_expansion() {
     initial.click(&host, "start");
     let running = next_timer(&host);
     dock.command(HostCommand::Upsert(running.snapshot.clone()), now);
-    assert_eq!(dock.decision().expanded, Some(Owner::Activity(id.clone())));
+    assert_eq!(
+        dock.decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id.clone()))
+    );
     dock.close(now);
     dock.dock_hover(false, now);
     let later = now + ON_DEMAND_LEAVE_DELAY;
@@ -531,7 +535,10 @@ fn on_demand_countdown_stays_in_the_dock_and_pause_keeps_the_user_expansion() {
     let paused = wait_timer(&host, "pause", |t| t.text("sub") == "已暂停");
     assert!(!paused.snapshot.active);
     dock.command(HostCommand::Upsert(paused.snapshot), later);
-    assert_eq!(dock.decision().expanded, Some(Owner::Activity(id)));
+    assert_eq!(
+        dock.decision().expanded(Anchor::Dock),
+        Some(&Owner::Activity(id))
+    );
     assert_eq!(dock.next_deadline(), None);
     dock.dock_hover(false, later);
     dock.expire(later + ON_DEMAND_LEAVE_DELAY);
@@ -811,7 +818,7 @@ fn zero_length_round_stays_in_the_on_demand_dock_after_banner_timeout() {
     };
     assert_eq!(reason, AlertEndReason::Timeout);
     assert!(host.route(StageEvent::AlertEnded(id, revision, reason)));
-    assert_eq!(dock.decision().expanded, None);
+    assert_eq!(dock.decision().expanded(Anchor::Dock), None);
     assert_eq!(
         dock.decision().dock,
         [Owner::Activity(idle.snapshot.id.clone())]

@@ -272,7 +272,14 @@ impl WindowControls {
         // 汽水切页、切歌时文档和图标可能分批就绪。先快速恢复，长期不可读则退回常规频率。
         let delay = match player {
             window::Player::Qq => 7.,
-            window::Player::Soda if self.like.liked().is_some() => 5.,
+            window::Player::Soda if self.like.liked().is_some() => {
+                // 客户端里直接点红心没有 SMTC 通知，只有汽水在前台时加快复查。
+                if self.pid.is_some_and(soda::foreground) {
+                    1.5
+                } else {
+                    5.
+                }
+            }
             window::Player::Soda => {
                 self.retry = (previous_retry * 2.).clamp(0.5, 5.);
                 self.retry

@@ -356,6 +356,7 @@ function media.current()
         supports_local_lyrics = soda ~= nil and kind ~= "video", lyric_line = live,
         netease_id = id, is_local_session = standalone, supports_like = supports_like,
         can_like = can_like, liked = liked,
+        like_error = scenario == "soda:failed" and "media target changed" or nil,
         playback_rate = playing and scenario ~= "buffering" and (scenario == "double" and 2 or 1) or 0,
         session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session"
             or kind == "liked-resumed" or scenario == "qq:readonly") and "c" or "a"),
@@ -712,6 +713,26 @@ fn assert_cover(layout: &Layout, themed: bool) {
     if let Some(image) = background {
         assert!(matches!(image.paint, Paint::Image(..)));
     }
+}
+
+#[test]
+fn playback_can_request_visibility_even_while_hidden() {
+    let mut p = Playback::with_session("plain", Clock::Virtual, "");
+    assert!(!p.snapshot().prevent_auto_hide);
+    let mut settings = p.host.plugins()[0].settings.clone();
+    settings.insert("prevent_auto_hide".into(), true.into());
+    p.apply(settings.clone());
+    assert!(p.snapshot().prevent_auto_hide);
+
+    p.present(Some(Presentation::Compact));
+    p.session("paused");
+    assert!(!p.snapshot().prevent_auto_hide);
+    p.present(None);
+    p.session("plain");
+    assert!(p.snapshot().prevent_auto_hide);
+    settings.insert("prevent_auto_hide".into(), false.into());
+    p.apply(settings);
+    assert!(!p.snapshot().prevent_auto_hide);
 }
 
 #[test]
@@ -1166,6 +1187,24 @@ fn qq_and_soda_toggle_once_and_wait_for_the_current_players_heart() {
     assert_eq!(p.trace().matches("control like").count(), 1);
     p.session("soda:liked");
     assert_heart(&expanded(&p.snapshot()), "1:like:1", "取消喜欢", true);
+}
+
+#[test]
+fn soda_releases_the_button_on_async_failure_without_repeating_the_command() {
+    let p = Playback::with_session("soda:unliked", Clock::Virtual, "");
+    p.click(&expanded(&p.snapshot()), "1:like");
+    p.session("soda:pending-like");
+    p.session("soda:failed");
+    let failed = expanded(&p.snapshot());
+    assert_heart(&failed, "1:like:1", "喜欢", true);
+    assert!(has_text(&failed, "播控失败，请在播放器中重试"));
+    p.advance(2500);
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    p.session("soda:unliked");
+    assert!(!has_text(
+        &expanded(&p.snapshot()),
+        "播控失败，请在播放器中重试"
+    ));
 }
 
 #[test]

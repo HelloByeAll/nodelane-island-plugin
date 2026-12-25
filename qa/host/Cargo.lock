@@ -381,11 +381,11 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.4.13"
+version = "0.4.14"
 
 [[package]]
 name = "island-http"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "curl",
  "ring",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "island-script"
-version = "0.4.13"
+version = "0.4.14"
 dependencies = [
  "base64",
  "image",

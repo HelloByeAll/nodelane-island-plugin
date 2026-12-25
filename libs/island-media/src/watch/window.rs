@@ -8,9 +8,9 @@ use windows::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook},
             WindowsAndMessaging::{
                 DispatchMessageW, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
-                EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GetAncestor, MSG,
-                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE,
-                PeekMessageW, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+                GA_ROOT, GetAncestor, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+                OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
             },
         },
     },
@@ -47,7 +47,7 @@ pub(super) struct Events {
 }
 
 impl Events {
-    pub(super) fn bind(&mut self, pid: Option<u32>) -> bool {
+    pub(super) fn bind(&mut self, pid: Option<u32>, soda: bool) -> bool {
         if self.pid == pid {
             return false;
         }
@@ -60,7 +60,12 @@ impl Events {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         ] {
+            // 汽水回到前台时，旧的展开页动画和提示才可能重新渲染。
+            if first == EVENT_SYSTEM_FOREGROUND && !soda {
+                continue;
+            }
             // SAFETY: 定向订阅，钩子在本线程换会话或退出前由 Owned 释放。
             unsafe {
                 let hook = SetWinEventHook(
@@ -148,15 +153,15 @@ mod tests {
                 None,
                 None,
             )?;
-            assert!(events.bind(Some(std::process::id())));
-            assert!(!events.bind(Some(std::process::id())));
+            assert!(events.bind(Some(std::process::id()), true));
+            assert!(!events.bind(Some(std::process::id()), true));
             NotifyWinEvent(EVENT_OBJECT_SHOW, host, OBJID_WINDOW.0, 0);
             let wake = events.wait(&handles, 1000);
             let notified = events.changed();
             NotifyWinEvent(EVENT_OBJECT_HIDE, host, OBJID_WINDOW.0, 0);
             stop.signal();
             let stopped = events.wait(&handles, 1000);
-            assert!(!events.bind(None));
+            assert!(!events.bind(None, false));
             DestroyWindow(host)?;
             assert_eq!(wake?, handles.len());
             assert!(notified);

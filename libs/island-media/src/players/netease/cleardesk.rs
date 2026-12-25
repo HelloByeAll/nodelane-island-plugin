@@ -17,7 +17,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
             Com::{COINIT_APARTMENTTHREADED, IDispatch},
@@ -34,7 +34,10 @@ use windows::{
             Input::KeyboardAndMouse::IsWindowEnabled,
             WindowsAndMessaging::{
                 CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumChildWindows, FindWindowExW,
-                GetClientRect, IsChild, IsHungAppWindow,
+                GWL_EXSTYLE, GetClassNameW, GetClientRect, GetWindowLongPtrW, IsChild,
+                IsHungAppWindow, IsIconic, LWA_ALPHA, PostMessageW, SW_SHOWMINNOACTIVE,
+                SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow,
+                WM_MOUSEMOVE, WS_EX_LAYERED,
             },
         },
     },
@@ -148,6 +151,7 @@ impl Search {
         }
         let mut groups = Vec::new();
         let mut buttons = Vec::new();
+        let mut counts = Vec::new();
         for child in children(node) {
             if self.expired() {
                 return None;
@@ -166,6 +170,13 @@ impl Search {
                                 role,
                             },
                         ));
+                    } else if liked(&label).is_some() || numbered(&label, "comment_number") {
+                        // 歌曲详情页把喜欢/评论计数直接挂在播控组下，喜欢不再有 like 名称。
+                        counts.push(Button {
+                            node: child,
+                            label,
+                            role,
+                        });
                     }
                 }
                 ROLE_SYSTEM_STATICTEXT => {}
@@ -176,11 +187,13 @@ impl Search {
         if playback_group(&buttons) {
             return Some(Controls {
                 buttons,
+                counts,
                 group: node.clone(),
                 song_info: groups
                     .into_iter()
                     .find_map(|(role, child)| (role == ROLE_SYSTEM_GROUPING).then_some(child)),
                 search: *self,
+                restore: None,
             });
         }
         groups
@@ -401,11 +414,81 @@ fn warm_accessibility(host: HWND) {
     }
 }
 
+/// 播放页的底部播控条是悬停显隐：指针不在窗口上时，整条 bar 连可访问树都不在，
+/// 只有 pre/next/play 起来也没得点。向 CEF 视图投递一次客户区中心的 WM_MOUSEMOVE，
+/// 让页面自己把 bar 显示出来；不移动真实光标、不按键，也不依赖前台窗口。
+fn reveal_controls(host: HWND, pid: u32) {
+    unsafe extern "system" fn post(window: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: EnumChildWindows 在本线程同步回调，data 指向下方仍存活的独占变量。
+        let pid = unsafe { *(data.0 as *const u32) };
+        if !owns(window, pid) {
+            return true.into();
+        }
+        let mut class = [0u16; 64];
+        // SAFETY: 64 个 UTF-16 单元足够容纳 "Chrome_RenderWidgetHostHWND"（27 个单元）。
+        let len = unsafe { GetClassNameW(window, &mut class) }.clamp(0, 64) as usize;
+        let expected = w!("Chrome_RenderWidgetHostHWND");
+        // SAFETY: w! 字面量以 NUL 结尾，as_wide 读到该 NUL 为止。
+        if unsafe { expected.as_wide() } != &class[..len] {
+            return true.into();
+        }
+        let mut rect = RECT::default();
+        // SAFETY: 只读该控件的客户区尺寸，取中心作为页面里的悬停点。
+        if unsafe { GetClientRect(window, &mut rect) }.is_err()
+            || rect.right <= 0
+            || rect.bottom <= 0
+        {
+            return true.into();
+        }
+        let x = (rect.right / 2).min(0x7fff) as usize;
+        let y = (rect.bottom / 2).min(0x7fff) as usize;
+        // SAFETY: 只投递 WM_MOUSEMOVE，不含按下/抬起；CEF 在下一帧按悬停状态显示播控条。
+        let _ = unsafe {
+            PostMessageW(
+                Some(window),
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                LPARAM(((y << 16) | x) as isize),
+            )
+        };
+        true.into()
+    }
+    // SAFETY: 回调期间 pid 地址固定，调用结束后不保留指针。
+    unsafe {
+        let _ = EnumChildWindows(Some(host), Some(post), LPARAM(&raw const pid as isize));
+    }
+}
+
 pub(super) struct Controls {
     search: Search,
     group: IAccessible,
     song_info: Option<IAccessible>,
     buttons: Vec<(Command, Button)>,
+    counts: Vec<Button>,
+    restore: Option<MinimizedWindow>,
+}
+
+// 让查找失败、提前返回和成功使用控件共用同一条窗口恢复路径。
+struct MinimizedWindow {
+    host: HWND,
+    pid: u32,
+}
+
+impl Drop for MinimizedWindow {
+    fn drop(&mut self) {
+        // SAFETY: 跨进程查找期间窗口可能已重建。只撤销临时加的样式，保留客户端的其他改动。
+        unsafe {
+            if owns(self.host, self.pid) {
+                let _ = ShowWindow(self.host, SW_SHOWMINNOACTIVE);
+            }
+            if owns(self.host, self.pid) {
+                let style = GetWindowLongPtrW(self.host, GWL_EXSTYLE);
+                if style & WS_EX_LAYERED.0 as isize != 0 {
+                    SetWindowLongPtrW(self.host, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+                }
+            }
+        }
+    }
 }
 
 impl Controls {
@@ -419,12 +502,52 @@ impl Controls {
         if !search.valid(pid) {
             return None;
         }
-        let result = search.find_playback(pid).filter(|c| c.search.valid(pid));
-        if result.is_none() {
-            // worker 以 MTA 运行；先让 STA 客户端访问一次，促使 Chromium 异步建立可访问树。
-            warm_accessibility(host);
+        if let Some(result) = search.find_playback(pid).filter(|c| c.search.valid(pid)) {
+            return Some(result);
         }
-        result
+        if !owns(host, pid) {
+            return None;
+        }
+        // 最小化会冻结 CEF。仅在能临时全透明时无激活还原，避免闪窗或覆盖客户端已有的透明设置。
+        // SAFETY: 已重新核对窗口归属，样式由守卫在使用完控件后撤销。
+        let restore = if unsafe { IsIconic(host).as_bool() } {
+            unsafe {
+                let style = GetWindowLongPtrW(host, GWL_EXSTYLE);
+                let layered = WS_EX_LAYERED.0 as isize;
+                if style & layered != 0 {
+                    return None;
+                }
+                SetWindowLongPtrW(host, GWL_EXSTYLE, style | layered);
+                let guard = MinimizedWindow { host, pid };
+                SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA).ok()?;
+                let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
+                Some(guard)
+            }
+        } else {
+            None
+        };
+        // worker 以 MTA 运行；先让 STA 客户端访问一次，促使 Chromium 异步建立可访问树。
+        warm_accessibility(host);
+        // 播放页在没有指针悬停时把底部播控条从树里撤下；投递移动让页面重新显示，再轮询重找。
+        reveal_controls(host, pid);
+        let deadline = Instant::now() + Duration::from_millis(1600);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            let mut search = Search {
+                host,
+                view: host,
+                started: Instant::now(),
+                visited: 0,
+            };
+            if !search.valid(pid) {
+                break;
+            }
+            if let Some(mut result) = search.find_playback(pid).filter(|c| c.search.valid(pid)) {
+                result.restore = restore;
+                return Some(result);
+            }
+        }
+        None
     }
 
     fn button(&self, command: Command) -> Option<Button> {
@@ -456,6 +579,10 @@ impl Controls {
             if search.expired() {
                 return None;
             }
+        }
+        if command == Command::Like {
+            // 歌曲详情页的喜欢计数与 pre/pause/next 同组，没有 song_info 这一层。
+            likes.extend(song_likes(self.counts.iter().cloned(), |b| &b.label));
         }
         // 新旧布局的喜欢一起判重，不能在多个候选中择一投递。
         let button = unique(self.buttons.iter().chain(&likes), command)?;
@@ -717,6 +844,42 @@ mod tests {
             |s| s,
         );
         assert!(unique(&duplicate, Command::Like).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn live_controls_minimized() {
+        let _apt = Apartment::init(windows::Win32::System::Com::COINIT_MULTITHREADED).unwrap();
+        let host = window().expect("netease window");
+        let pid = owner(host);
+        let minimized = unsafe { IsIconic(host).as_bool() };
+        let style = unsafe { GetWindowLongPtrW(host, GWL_EXSTYLE) };
+        unsafe {
+            let _ = ShowWindow(host, SW_SHOWMINNOACTIVE);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // 实机使用可收藏的完整歌曲，首次探测和再次命中均不能留下透明窗口。
+        let probe = || {
+            let ready = Controls::find(host, pid).is_some_and(|c| {
+                [
+                    Command::Previous,
+                    Command::Toggle,
+                    Command::Next,
+                    Command::Like,
+                ]
+                .into_iter()
+                .all(|cmd| c.can(cmd))
+            });
+            let after = unsafe { GetWindowLongPtrW(host, GWL_EXSTYLE) };
+            ready
+                && unsafe { IsIconic(host).as_bool() }
+                && (style ^ after) & WS_EX_LAYERED.0 as isize == 0
+        };
+        let results = [probe(), probe()];
+        if !minimized && owns(host, pid) {
+            let _ = unsafe { ShowWindow(host, SW_SHOWNOACTIVATE) };
+        }
+        assert_eq!(results, [true, true]);
     }
 
     #[test]

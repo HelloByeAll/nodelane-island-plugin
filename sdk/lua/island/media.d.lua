@@ -28,6 +28,7 @@
 ---@field supports_like boolean # QQ Music and Soda Music audio sessions, or local NetEase playback. The control may be temporarily unavailable.
 ---@field can_like boolean # Independent of seek support. False while waiting for Soda Music to confirm a toggle.
 ---@field liked? boolean # True if liked, false if unliked; nil when unknown. Read back from the player.
+---@field like_error? string # Failure to dispatch a queued toggle for this track, on the next watch update.
 ---@field can_seek boolean # Native seek or a local target. QQ Music's fallback requires its visible, non-minimized player window.
 
 ---@class IslandMediaOutput
@@ -44,7 +45,7 @@
 ---@field toggle fun(state: IslandMediaState): boolean, string?
 ---@field next fun(state: IslandMediaState): boolean, string?
 ---@field previous fun(state: IslandMediaState): boolean, string?
----@field like fun(state: IslandMediaState): boolean, string? # Send one toggle if can_like. An active watch handles QQ Music's matching removal prompt and reports the actual liked state.
+---@field like fun(state: IslandMediaState): boolean, string? # With an active watch Soda Music queues one toggle, and QQ Music handles the matching removal prompt. Read liked on updates.
 ---@field seek fun(state: IslandMediaState, seconds: number): boolean, string? # Request [0, duration]; watch for the actual position.
 ---@field output fun(analyze?: boolean): IslandMediaOutput?, string? # True samples loopback, false stops it, omitted reads volume and peak only.
 ---@field set_volume fun(id: string, level: number): IslandMediaOutput?, string? # Set [0, 1] only if id is still the default; positive values unmute.

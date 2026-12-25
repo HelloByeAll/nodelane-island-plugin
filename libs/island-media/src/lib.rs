@@ -187,6 +187,10 @@ fn push_state(lua: Lua, state: &State, id: u64) {
         lua.boolean(liked);
         lua.set(c"liked");
     }
+    if let Some(error) = &state.like_error {
+        lua.bytes(error.as_bytes());
+        lua.set(c"like_error");
+    }
     if let Some(cover) = &state.track.cover {
         lua.bytes(cover);
         lua.set(c"cover");
@@ -254,6 +258,12 @@ fn control(lua: Lua, command: Command) -> c_int {
             Ok(Some(false))
         } else if command == Command::Like && target.liked != m.like.liked() {
             Err(media::changed())
+        } else if command == Command::Like
+            && players::is_soda(&target.app_id)
+            && let (Some(worker), Some(source)) = (&m.worker, &m.source)
+        {
+            // 订阅时把汽水跨进程校验和唯一一次点击交给媒体线程，Lua 只等待入队。
+            return worker.queue_soda(source, target).map(Some);
         } else {
             m.query(|wait, source| match source {
                 Some(source) => media::control(source, command, &target, wait, &mut follow),

@@ -16,7 +16,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, DeleteDC, GetPixel, SelectObject},
+        Graphics::Gdi::{
+            CreateBitmap, CreateCompatibleDC, DeleteDC, GetPixel, MONITOR_DEFAULTTONULL,
+            MonitorFromWindow, SelectObject,
+        },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::Com::IServiceProvider,
         UI::{
@@ -25,7 +28,9 @@ use windows::{
                 ROLE_SYSTEM_PANE, ROLE_SYSTEM_STATICTEXT,
             },
             Input::KeyboardAndMouse::IsWindowEnabled,
-            WindowsAndMessaging::{FindWindowExW, GetWindowRect, IsHungAppWindow, IsWindowVisible},
+            WindowsAndMessaging::{
+                FindWindowExW, GetForegroundWindow, GetWindowRect, IsHungAppWindow, IsWindowVisible,
+            },
         },
     },
     core::{BSTR, GUID, HRESULT, IUnknown, Interface, Owned, Result, w},
@@ -176,6 +181,11 @@ pub(in crate::players) fn host() -> Option<HWND> {
     }
 }
 
+pub(in crate::players) fn foreground(pid: u32) -> bool {
+    // SAFETY: 仅核对前台窗口归属，不切换焦点。
+    window::owns(unsafe { GetForegroundWindow() }, pid)
+}
+
 fn renderer(host: HWND, pid: u32) -> Option<HWND> {
     // SAFETY: 只访问同进程唯一的文档窗口，登录弹窗或重建期间不投递。
     unsafe {
@@ -197,8 +207,7 @@ fn renderer(host: HWND, pid: u32) -> Option<HWND> {
     }
 }
 
-fn mini_state(pid: u32, track: &Track, scan: &Scan) -> Option<bool> {
-    // 4.0 隐藏主窗后可能还有迷你播放器。只借同进程、完整同曲的双图标读状态，不点击浮窗。
+fn mini_state(pid: u32, track: &Track, scan: &Scan) -> Option<Option<bool>> {
     let caption = format!("{}-{}", track.title.trim(), track.artist.trim());
     let mut last = None;
     let mut found = None;
@@ -206,10 +215,18 @@ fn mini_state(pid: u32, track: &Track, scan: &Scan) -> Option<bool> {
         scan.check()?;
         // SAFETY: 在查询文档前检查进程，跳过有标题的主窗。
         let Ok(h) = (unsafe { FindWindowExW(None, last, w!("Chrome_WidgetWin_1"), w!("")) }) else {
-            return found;
+            return Some(found);
         };
         last = Some(h);
-        if !window::owns(h, pid) {
+        // 4.0 会把浮窗移到屏幕下方，WS_VISIBLE 仍为真，SVG 却不再更新。
+        // SAFETY: 在播放器的 DPI 上下文核对实际显示器，兼容负坐标的副屏。
+        if !window::owns(h, pid) || !window::can_locate_bar(h) {
+            continue;
+        }
+        let _dpi = window::Dpi::enter(h)?;
+        if !unsafe { IsWindowVisible(h) }.as_bool()
+            || unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONULL) }.is_invalid()
+        {
             continue;
         }
         let Some(view) = renderer(h, pid) else {
@@ -251,6 +268,10 @@ fn sprite_color(rgb: u32) -> Option<bool> {
 }
 
 fn sprite(host: HWND, button: &IAccessible) -> Option<bool> {
+    // SAFETY: 隐藏和最小化时没有可靠的窗口像素。
+    if !unsafe { IsWindowVisible(host) }.as_bool() || !window::can_locate_bar(host) {
+        return None;
+    }
     let _dpi = window::Dpi::enter(host)?;
     let mut rect = RECT::default();
     let (mut x, mut y, mut width, mut height) = (0, 0, 0, 0);
@@ -448,7 +469,8 @@ impl Heart {
             return None;
         }
         let scan = Scan {
-            deadline: Instant::now() + Duration::from_millis(900),
+            // 4.0 可能需要跨两个无障碍文档；高负载下单个文档就可能耗尽原来的 900 ms。
+            deadline: Instant::now() + Duration::from_millis(1800),
             stop,
         };
         let host = host()?;
@@ -483,6 +505,8 @@ impl Heart {
                     .children()?
                     .iter()
                     .filter(|n| n.has("toast") || n.has("toast-container"))
+                    // 被遮挡时退出动画会长时间停住，这时出现的文案仍属于上一次操作。
+                    .filter(|n| !n.has("list-leave-active"))
                     .filter_map(|n| n.receipt(3)),
             ));
             read_icon = before || *phase == SodaReceipt::Confirmed;
@@ -493,12 +517,12 @@ impl Heart {
             icons.icons()
         } else {
             heart.path(&["collect-container", "collect-heart"])?;
-            // 同曲的迷你窗也可能停留在旧状态。主窗可见时，动画或取色失败都等主窗重读。
-            // SAFETY: 只查询本轮绑定的主窗是否可见。
-            if unsafe { IsWindowVisible(host) }.as_bool() && window::can_locate_bar(host) {
+            // 前台主窗渲染实时；切到后台后精灵图可能冻结，此时先读屏幕上的同曲浮窗。
+            // SAFETY: 只比对前台句柄，不切换焦点。图标过渡中或多窗冲突时等下一轮。
+            if unsafe { GetForegroundWindow() } == host {
                 sprite(host, &heart.acc)
             } else {
-                mini_state(pid, track, &scan)
+                mini_state(pid, track, &scan)?.or_else(|| sprite(host, &heart.acc))
             }
         };
         scan.check()?;
@@ -551,7 +575,7 @@ pub(in crate::players) fn toggle(
     }
     let liked = system.target.liked.ok_or_else(changed)?;
     let mut receipt = SodaReceipt::Before(!liked);
-    let Some(heart) = Heart::find(target.pid, &track, None, Some(&mut receipt)) else {
+    let Some(heart) = Heart::find(target.pid, &track, system.wait.stop, Some(&mut receipt)) else {
         return Ok(false);
     };
     // 系统歌词逐句变化，不用原始标题事件取消动作；重读还原后的曲目和时间轴。

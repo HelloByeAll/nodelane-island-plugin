@@ -112,7 +112,7 @@ pub(crate) enum Source {
     Fixture(u32),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct State {
     pub source: Source,
     pub track: Arc<Track>,
@@ -126,6 +126,7 @@ pub(crate) struct State {
     pub can_next: bool,
     pub can_previous: bool,
     pub like: Like,
+    pub like_error: Option<String>,
     pub can_seek: bool,
     pub timeline: Timeline,
 }
@@ -354,6 +355,7 @@ pub(crate) fn snapshot(
         can_next: controls.IsNextEnabled()?,
         can_previous: controls.IsPreviousEnabled()?,
         like,
+        like_error: None,
         can_seek,
         timeline,
     }))
@@ -625,6 +627,7 @@ pub(super) mod tests {
             can_next: false,
             can_previous: false,
             like: Like::Unsupported,
+            like_error: None,
             can_seek: true,
             timeline: Timeline::new(
                 position as f64 / TICKS_PER_SECOND,

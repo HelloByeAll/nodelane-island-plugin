@@ -425,6 +425,7 @@ impl Log {
                 Like::Toggle(value) => Like::Toggle(song.liked(probe.at, value)),
                 other => other,
             },
+            like_error: None,
             cover_url: song.cover_url,
             can_seek: probe.seek,
             timeline,

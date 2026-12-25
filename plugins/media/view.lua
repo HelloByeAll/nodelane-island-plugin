@@ -195,6 +195,8 @@ return function(s, cfg, actions)
     local cover = s.images.minimal or ui.symbol("Music", { key = "cover_icon", color = s.playing and accent or color.secondary })
     local icon = s.images.compact or ui.symbol("Music", { key = "cover_icon", color = accent })
     return {
+        -- 收为小黑条时仍按播放状态请求恢复显示，不依赖当前呈现档位。
+        prevent_auto_hide = cfg.prevent_auto_hide and s.playing,
         compact = {
             leading = ui.hstack { spacing = s.compact_lyrics and 6 or p.gap.inline, icon, compact_label(s, live) },
             trailing = waveform(26, 22),
