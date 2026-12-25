@@ -28,7 +28,7 @@
 先[准备开发宿主](../guide/index.md)。切换开发目录前从托盘退出当前实例。以下命令在插件仓库根目录装配[正在播放](../examples/plugins.md#正在播放)的 Lua 模块、资源和 DLL：
 
 ```powershell
-cargo build --release --locked -p island-media -p island-json -p island-apps
+cargo build --release --locked -p island-media -p island-json
 if ($LASTEXITCODE) { throw '编译失败' }
 $entry = '.\target\dev\media'
 New-Item -ItemType Directory -Force "$entry\island", "$entry\media.store" | Out-Null
@@ -36,7 +36,6 @@ Copy-Item .\plugins\media\*.lua $entry
 Copy-Item .\plugins\media\assets\* "$entry\media.store" -Recurse
 Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
 Copy-Item .\target\release\island_json.dll "$entry\island\json.dll"
-Copy-Item .\target\release\island_apps.dll "$entry\island\apps.dll"
 & $island --dev-plugins .\target\dev
 ```
 

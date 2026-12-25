@@ -1,6 +1,14 @@
 //! 播放器进程校验和后台点击。点击逻辑移植自 ClearDesk v2.4.6
 //! WindowPeek.PostClick（MIT，Copyright (c) 2026 visual-life）。
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use super::{Check, Identity, Like, LocalControl, SodaReceipt, WindowControls, qqmusic, soda};
+use crate::{
+    media::{Command, Track, changed},
+    runtime::Event,
+};
+use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    sync::Arc,
+};
 use windows::{
     Win32::{
         Foundation::{FILETIME, HANDLE, HWND, LPARAM, WAIT_TIMEOUT, WPARAM},
@@ -20,8 +28,100 @@ use windows::{
             },
         },
     },
-    core::{HSTRING, PWSTR},
+    core::{HSTRING, PWSTR, Result},
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Player {
+    Qq,
+    Soda,
+}
+
+#[derive(Debug)]
+pub(super) struct Target {
+    pub player: Player,
+    pub pid: u32,
+    pub process: OwnedHandle,
+    pub created: i64,
+    pub duration: f64,
+}
+
+impl Player {
+    fn target(self, track: &Track, duration: f64) -> Option<Target> {
+        let (host, exe) = match self {
+            Self::Qq => (qqmusic::daemon()?, "QQMusic.exe"),
+            Self::Soda => (soda::host()?, "SodaMusic.exe"),
+        };
+        let pid = owner(host);
+        let (process, created, path) = process(pid, exe, None)?;
+        // SMTC 报完整路径时还要核对安装目录，不能跨实例借用同名窗口。
+        if track.app_id.contains(['\\', '/'])
+            && !same_path(&path, &HSTRING::from(track.app_id.replace('/', "\\")))
+        {
+            return None;
+        }
+        Some(Target {
+            player: self,
+            pid,
+            process,
+            created,
+            duration,
+        })
+    }
+
+    pub(super) fn bind(
+        self,
+        track: &Track,
+        duration: f64,
+        stop: Option<&Event>,
+        receipt: Option<&mut SodaReceipt>,
+    ) -> WindowControls {
+        let mut controls = WindowControls {
+            duration,
+            like: Like::Unavailable,
+            ..Default::default()
+        };
+        let Some(target) = self.target(track, duration) else {
+            return controls;
+        };
+        controls.pid = Some(target.pid);
+        let (like, seek) = match self {
+            Self::Qq => qqmusic::probe(target.pid, track, stop),
+            Self::Soda => (soda::probe(target.pid, track, stop, receipt), false),
+        };
+        // 只传递进程身份，不缓存窗口和无障碍对象。任一能力可用即可绑定。
+        if (seek || matches!(like, Like::Toggle(_) | Like::Pending(_))) && alive(&target.process) {
+            controls.target = Some(Arc::new(target));
+            controls.like = like;
+            controls.seek = seek;
+        }
+        controls
+    }
+}
+
+impl LocalControl for Target {
+    fn identity(&self) -> Identity {
+        Identity::Window {
+            pid: self.pid,
+            created: self.created,
+            duration: self.duration,
+        }
+    }
+
+    fn control(&self, command: Command, check: Check<'_>) -> Result<bool> {
+        let Check::System(system) = check else {
+            return Ok(false);
+        };
+        if !alive(&self.process) {
+            return Err(changed());
+        }
+        match (self.player, command) {
+            (Player::Qq, Command::Seek(_) | Command::Like) => self.control_qq(command, system),
+            (Player::Soda, Command::Like) => soda::toggle(self, system),
+            _ => Ok(false),
+        }
+    }
+}
 
 pub(super) fn owner(window: HWND) -> u32 {
     let mut owner = 0;

@@ -55,7 +55,7 @@ function quota.open_url(url) end
 function quota.system_proxy() end
 
 ---读取或保存手动翻到的页根 Key。没有有效记录时无返回值。
----@alias IslandQuotaPage "overview"|"codex"|"claude"|"agy"|"kiro"|"dsh"|"trae"|"workbuddy"|"traecn"|"traeintl"|"mimoplan"|"glm"|"minimax"|"wallets"
+---@alias IslandQuotaPage "overview"|"codex"|"claude"|"agy"|"kiro"|"doubao"|"dsh"|"trae"|"workbuddy"|"traecn"|"traeintl"|"mimoplan"|"glm"|"minimax"|"wallets"
 ---@param key? IslandQuotaPage
 ---@return IslandQuotaPage? key, "invalid"|"unavailable"|nil err
 function quota.page(key) end

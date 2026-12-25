@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          quota
 @name        AI 额度
-@description 查看 Codex、Claude Code、Antigravity、Kiro、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
-@version     0.4.0
+@description 查看 Codex、Claude Code、Antigravity、Kiro、豆包、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
+@version     0.4.1
 @author      NodeLane
 @api         1
 @min_host    0.4.12
@@ -58,6 +58,8 @@ local sources = {
         url = "https://open.bigmodel.cn/api/monitor/usage/quota/limit" },
     minimax = { name = "MiniMax", direct = true, tint = pink,
         url = "https://api.minimax.cn/v1/token_plan/remains" },
+    doubao = { name = "豆包", direct = true, tint = "#609DFF",
+        url = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?aid=1044603" },
     codex = { name = "Codex", tint = pink, url = "https://chatgpt.com/backend-api/wham/usage" },
     claude = { name = "Claude", tint = lime, url = "https://api.anthropic.com/api/oauth/usage" },
     agy = { name = "Antigravity", tint = aqua },
@@ -356,6 +358,7 @@ local labels = { ["Credits"] = "积分", ["Extra credits"] = "额外积分", ["T
 local function cached(a)
     if not a then return nil, "缓存中未找到" end
     local data, waiting = allowance()
+    local doubao = a.provider == "doubao-work" or a.provider == "doubao"
     data.read = timestamp(a.asOf) or timestamp(a.readAt)
     local problem = a.error and "平台异常" or a.readError and "读取失败" or a.asOf and "上次读数" or nil
     local total
@@ -375,12 +378,18 @@ local function cached(a)
                 reset = timestamp(w.resetsAt), expires = timestamp(w.runsOutAt),
                 expiring = number(w.runsOut), kept = number(w.outlasts) }
             local limit, used = number(w.limit), number(w.amount)
-            if w.unit == "credits" and limit and used and used >= 0 and limit >= used then
+            local credits = w.unit == "credits" or doubao and w.unit == "额度"
+            if credits and limit and used and used >= 0 and limit >= used then
                 item.points = limit - used
             end
             local aside = w.aside
             if a.provider == "workbuddy" or a.provider == "work-buddy" then
                 aside = total and w.name ~= "Total credits" or not total and w.name ~= "Credits"
+            elseif doubao and w.name == "活动赠送额度" then
+                -- Magpie 把赠额截止时间也放在 resetsAt，赠额过期不会自动补充。
+                item.expires, item.reset, item.unknown = item.expires or item.reset, nil, "到期时间未知"
+                if item.expires and item.expires <= os.time() then item.left = nil end
+                aside = aside or data.low ~= nil
             end
             append(data, item, aside)
         end
@@ -458,8 +467,95 @@ local function json_call(url, headers, method, body, done)
     return function() if cancel then cancel() end end
 end
 
+-- 豆包返回带千分位的积分字符串；“<1”不能当作精确用量。
+local function doubao_amount(value)
+    if type(value) == "string" and value:find(",") then
+        local tail = value:match("^%d%d?%d?(,[^.]+)")
+        if not tail or tail:gsub(",%d%d%d", "") ~= "" or value:find("%..*,") then return end
+        value = value:gsub(",", "")
+    end
+    return number(value)
+end
+
+local function doubao_usage(body)
+    local data = allowance()
+    local display = object(object(body.current_subscription).display)
+    data.plan = plan_name(display.short_name) or plan_name(display.product_name)
+    local labels = { "5 小时", "周限额", "赠额", "套餐" }
+    local function add(w, kind, model, exhausted, aside)
+        local label, finish = labels[kind], epoch(w.end_time)
+        if not label or kind == 3 and finish and finish <= os.time() then return end
+        local total, used = doubao_amount(w.total_amount), doubao_amount(w.used_amount)
+        if total and total <= 0 or used and used < 0 then return end
+        local points
+        if total and used then points = exhausted and 0 or math.max(0, total - used) end
+        local left = exhausted and 0 or remaining(w.used_percent or w.total_used_percent)
+        if not left and points then left = points / total end
+        if not left or left < 0 or left > 1 then return end
+        if not data.low and points then data.note = string.format("%g / %g 积分", points, total) end
+        -- 赠额到期即失效，不能当作下一轮重置；旧版滚动窗口没有时间时也不推算。
+        append(data, { label = label, model = model, points = points, left = left,
+            reset = kind ~= 3 and finish or nil, expires = kind == 3 and finish or nil,
+            unknown = kind == 3 and "到期时间未知" or nil }, aside)
+    end
+    -- 优先展示个人套餐；不同来源各有上限，企业或赠额用尽不应触发个人套餐预警。
+    for _, key in ipairs({ "window_limit_section", "enterprise_window_limit_section", "incentive_quota_section" }) do
+        local section, aside = object(body[key]), data.low ~= nil
+        for _, entry in ipairs(object(section.window_limit_groups)) do
+            local group = object(entry)
+            local model = key == "enterprise_window_limit_section" and "企业" or plan_name(group.feature_group_name)
+            for _, item in ipairs(object(group.window_limits)) do
+                local w = object(item)
+                add(w, number(w.window_type), model, section.usage_exhausted == true, aside)
+            end
+        end
+    end
+    if not data.low then
+        for _, grant in ipairs(object(body.incentive_quota_entitlements)) do
+            add(object(grant), 3, "活动", false, false)
+        end
+    end
+    if data.low then return data end
+end
+
+local function doubao_query(key, done)
+    if type(key) ~= "string" or not key:match("^sessionid=[%w_%-%.%%]+$") then
+        return done(nil, "请填写 sessionid=…")
+    end
+    local headers = { Cookie = key, ["Content-Type"] = "application/json", Referer = "https://www.doubao.com/" }
+    local fallback
+    local function read(reply, err, status)
+        local code = number(object(reply).code)
+        if status == 401 or status == 403 or code == 710012001 then return done(nil, "请更新豆包登录") end
+        if code == 710022004 then return done(nil, "请在豆包完成验证") end
+        if not reply or code ~= 0 or type(reply.data) ~= "table" then return done(nil, err or "豆包查询失败") end
+        return reply.data
+    end
+    local cancel = json_call(sources.doubao.url, headers, "POST", '{"product_line":"membership"}', function(...)
+        local summary = read(...)
+        if not summary then return end
+        local data = doubao_usage(summary)
+        if data then return done(data) end
+        -- 部分免费账号的活动赠额只在订阅概览里，汇总已有读数时不重复查询。
+        fallback = json_call("https://www.doubao.com/alice/commerce/sale/subscription/overview?aid=1044603",
+            headers, "POST", '{"product_line":""}', function(...)
+                local overview = read(...)
+                if not overview then return end
+                local grants = doubao_usage(overview)
+                if grants then return done(grants) end
+                if type(overview.incentive_quota_entitlements) ~= "table" then return done(nil, "暂无读数") end
+                local empty = allowance()
+                empty.note = "暂无有效额度"
+                done(empty)
+            end)
+    end)
+    return function() if fallback then fallback() else cancel() end end
+end
+
 local function request(id, key, done, login)
+    if id == "doubao" then return doubao_query(key, done) end
     if type(key) ~= "string" or not key:match("^[!-~]+$") then return done(nil, "请检查密钥") end
+    if key:match("^sessionid=") then return done(nil, "请选择豆包") end
     local headers = { Authorization = "Bearer " .. key }
     if id == "mimoplan" and not key:match("^tp%-") then return done(nil, "请使用 tp- 套餐密钥") end
     if id == "glm" then headers.Authorization = key end
@@ -926,7 +1022,7 @@ brand("zai", "Z.ai", aqua, { "zai-code" })
 brand("kimi", "Kimi", "#489CFF", { "kimi-code", "moonshot", "kimi-cn" })
 brand("bailian", "阿里云百炼", "#38DBE9", { "aliyun", "alibaba", "alibabacloud" })
 brand("qwen", "通义千问", "#9282FE", { "qwen-code" })
-brand("doubao", "豆包", "#609DFF")
+brand("doubao", "豆包", "#609DFF", { "doubao-work" })
 brand("codebuddy", "CodeBuddy", "#9482FF", { "codebuddy-cn", "codebuddy-global" })
 brand("hunyuan", "混元", "#47C1FF")
 brand("siliconcloud", "硅基流动", "#A382FF", { "siliconflow" })
@@ -946,8 +1042,8 @@ local function provider_name(id)
 end
 -- 同品牌的按量钱包和编程套餐可能是两份额度，区服明确时也只互斥对应区服。
 local equivalent = { agy = "agy", codex = "codex", claude = "claude", kiro = "kiro", workbuddy = "workbuddy",
-    deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm" }
-local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl" }
+    deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm", doubao = "doubao" }
+local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl", "doubao" }
 local function muted(settings, provider)
     for _, name in ipairs(object(settings.muted)) do if name == provider then return true end end
 end
@@ -1076,7 +1172,7 @@ local function countdown(w, now, key)
     -- 满额且没有启动重置窗口时，无需等待；已用过但缺少时间的窗口仍是未知。
     local label
     if not s and w.expires then label = os.date("%m/%d 到期", w.expires)
-    elseif not s then label = w.left == 1 and not w.external and "无需重置" or "重置时间未知"
+    elseif not s then label = w.unknown or (w.left == 1 and not w.external and "无需重置" or "重置时间未知")
     elseif s <= 0 then label = "等待重置"
     elseif s >= 86400 then
         label = string.format("%d天 %02d:%02d 后重置", s / 86400, s / 3600 % 24, s / 60 % 60)
@@ -1242,7 +1338,7 @@ local function detail(row, s)
             local name = w.model and w.model .. " · " .. w.label or w.label
             local value = w.points and string.format("%g 积分 · %s", w.points, percent(w)) or percent(w)
             local reset = w.reset and os.date("%m/%d %H:%M", w.reset) .. " 重置"
-                or w.expires and os.date("%m/%d %H:%M", w.expires) .. " 到期" or "重置时间未知"
+                or w.expires and os.date("%m/%d %H:%M", w.expires) .. " 到期" or w.unknown or "重置时间未知"
             lines[#lines + 1] = ui.hstack { spacing = 8,
                 ui.text(name, { style = "label", frame = { w = "fill" } }),
                 text(value, "subtitle", window_tint(row, w)), text(reset, "caption", color.secondary) }
@@ -1251,7 +1347,7 @@ local function detail(row, s)
             lines[#lines + 1] = ui.button(text("查看更多周期", "caption"), function()
                 act:set { offset = start + 3 <= #data.windows and start + 3 or 1 }
             end, { key = "more:" .. row.id, accessible_name = "查看更多周期" })
-        elseif src.cache and data.main[1] and data.main[1].points then
+        elseif src.cache and data.main[1] and data.main[1].points and (data.main[1].expiring or data.main[1].kept) then
             local w = data.main[1]
             local expiry = w.expires and os.date("%m/%d %H:%M", w.expires) or "未知"
             lines[#lines + 1] = text("最近到期 " .. (w.expiring or "未知") .. " · " .. expiry ..
@@ -1703,7 +1799,8 @@ local accounts = f.entities {
             -- 已保存的密钥绑定原平台，防止改选平台后把旧密钥发到别处。
             f.select("platform", "平台", { options = choices, default = "deepseek",
                 disabled_when = function(v) return v.key ~= nil end }),
-            f.secret("key", "API Key 或 TRAE 授权令牌", { required = true, placeholder = "粘贴密钥或令牌" }),
+            f.secret("key", "API Key、TRAE 令牌或豆包 Cookie", { required = true,
+                placeholder = "豆包只填 sessionid=…，其他平台填密钥或令牌" }),
             f.text("alias", "账号备注（选填）", { placeholder = "例如：工作、个人；同平台留空自动编号" }),
         },
         validate = function(v)

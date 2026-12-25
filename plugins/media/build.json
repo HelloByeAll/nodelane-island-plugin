@@ -1,1 +1,1 @@
-{ "release": true, "modules": ["media", "json", "apps"] }
+{ "release": true, "modules": ["media", "json"] }

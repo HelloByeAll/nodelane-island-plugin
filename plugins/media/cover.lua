@@ -91,7 +91,8 @@ local function qq_album(s, body)
 end
 
 function M.update(s, previous, visible, publish)
-    local qq = s.player and s.player.id == "Tencent.QQMusic" and s.duration > 0
+    local app = ((s.app_id or ""):match("[^/\\]+$") or ""):lower():gsub("%.exe$", "")
+    local qq = not s.is_video and (app == "tencent.qqmusic" or app == "qqmusic" or app == "qq音乐") and s.duration > 0
         and #s.title + #s.artist <= 1024 and s.title:find("%S") ~= nil and s.artist:find("%S") ~= nil
     local track = previous and previous.track_id == s.track_id and math.abs(previous.duration - s.duration) <= 2
     -- QQ 音乐重发同曲属性时可能暂时清空缩略图；只保留本曲已成功显示的系统封面。

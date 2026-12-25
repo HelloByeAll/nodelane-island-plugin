@@ -26,7 +26,7 @@ plugins/<id>/
 ```
 
 - `release` 为布尔值。`false` 仅供开发或指定 ID 单独打包，`true` 参加批量打包并在根目录 [packages/](packages/) 维护签名包。
-- `modules` 只列所需的本仓库原生模块短名，如[正在播放](plugins/media/build.json)的 `["media", "json", "apps"]`。`media` 对应 `libs/island-media`，安装为 `island/media.dll`。宿主内置模块不用登记。
+- `modules` 只列所需的本仓库原生模块短名，如[正在播放](plugins/media/build.json)的 `["media", "json"]`。`media` 对应 `libs/island-media`，安装为 `island/media.dll`。宿主内置模块不用登记。
 - 需要独立构建的插件在 `artifacts` 数组逐项列出额外运行文件，路径相对插件自己的 `target/dev/<id>/`。打包前按该插件的 `README.md` 构建。公共脚本只复制列出的文件，不执行插件脚本。
 - 装配收集入口同级的 Lua、`assets/` 中的 PNG、JPEG、`NOTICE.txt` 和声明的 x64 DLL。运行时资源沿用 `<id>.store/` 相对路径，`assets/icon.png` 同时作为商店图标。`store/` 仅含展示资料，打包时由脚本另行交给 CLI。
 - 开发时按[运行目录](docs/modules/index.md#装配调试目录)装配，避免直接打包整个源码目录。纯 Lua 插件可参考 [FluxDown](docs/examples/fluxdown.md)。

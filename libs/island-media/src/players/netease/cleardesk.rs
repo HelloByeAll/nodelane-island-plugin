@@ -4,6 +4,7 @@
 use crate::{
     media::Command,
     players::Like,
+    players::accessible::{children, document, msaa_number, name, role},
     players::window::{
         self, Dpi, alive, can_locate_bar, owner, owns, prepare_click, process, same_path,
     },
@@ -12,7 +13,6 @@ use crate::{
 };
 use std::{
     os::windows::io::OwnedHandle,
-    ptr,
     time::{Duration, Instant},
 };
 use windows::{
@@ -25,74 +25,23 @@ use windows::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
-            Variant::{VARIANT, VT_I4},
         },
         UI::{
             Accessibility::{
-                AccessibleChildren, AccessibleObjectFromWindow, IAccessible,
-                ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_PUSHBUTTON,
+                IAccessible, ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_PUSHBUTTON,
                 ROLE_SYSTEM_STATICTEXT, WindowFromAccessibleObject,
             },
             Input::KeyboardAndMouse::IsWindowEnabled,
             WindowsAndMessaging::{
                 CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumChildWindows, FindWindowExW,
-                GetClientRect, IsChild, IsHungAppWindow, OBJID_CLIENT,
+                GetClientRect, IsChild, IsHungAppWindow,
             },
         },
     },
-    core::{BOOL, HSTRING, Interface, Owned, Type, w},
+    core::{BOOL, HSTRING, Interface, Owned, w},
 };
 
 const SEEK_BAR: &str = "播放进度调节";
-
-fn document(window: HWND) -> Option<IAccessible> {
-    let mut obj = ptr::null_mut();
-    // SAFETY: 调用线程已初始化 COM。成功时接管指定 IID 的引用，不跨线程传递。
-    unsafe {
-        AccessibleObjectFromWindow(window, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut obj)
-            .ok()?;
-        IAccessible::from_abi(obj).ok()
-    }
-}
-
-fn children(node: &IAccessible) -> Vec<IAccessible> {
-    // SAFETY: 保留上游的子节点上限。只处理 CEF 返回的独立对象，VARIANT 析构释放枚举引用。
-    unsafe {
-        let count = node.accChildCount().unwrap_or(0).clamp(0, 250);
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut raw = vec![VARIANT::default(); count as usize];
-        let mut obtained = 0;
-        if AccessibleChildren(node, 0, &mut raw, &mut obtained).is_err() {
-            return Vec::new();
-        }
-        raw.iter()
-            .take(obtained as usize)
-            .filter_map(|v| IDispatch::try_from(v).ok()?.cast().ok())
-            .collect()
-    }
-}
-
-fn role(node: &IAccessible) -> Option<u32> {
-    // SAFETY: CHILDID_SELF = 0，读取节点自身的角色。
-    msaa_number(&unsafe { node.get_accRole(&0.into()) }.ok()?)
-}
-
-fn msaa_number(value: &VARIANT) -> Option<u32> {
-    // 空 VARIANT 和字符串也可能被系统强转为整数，不能把未知状态当作可用按钮。
-    if value.vt() != VT_I4 {
-        return None;
-    }
-    u32::try_from(i32::try_from(value).ok()?).ok()
-}
-
-fn name(node: &IAccessible) -> String {
-    // SAFETY: 仅查询目标进程控件自身的无障碍名称。
-    unsafe { node.get_accName(&0.into()) }
-        .unwrap_or_default()
-        .to_string()
-}
 
 fn unique<'a, T: 'a>(
     buttons: impl IntoIterator<Item = &'a (Command, T)>,
@@ -706,6 +655,7 @@ mod tests {
             assert!(playback_group(&buttons));
             assert!(unique(&buttons, Command::Like).is_none());
         }
+        use windows::Win32::System::Variant::VARIANT;
         assert_eq!(msaa_number(&VARIANT::from(0)), Some(0));
         for state in [VARIANT::from(-1), VARIANT::default(), VARIANT::from("0")] {
             assert!(msaa_number(&state).is_none());

@@ -1,6 +1,6 @@
 # AI 额度
 
-显示灵动岛时自动识别本机登录的 Codex、Claude Code、Antigravity、Kiro 和 TRAE CN。点齿轮可接入 TRAE、DeepSeek Harness、WorkBuddy 或 Magpie，管理各来源并查看查询失败的原因。订阅每页最多两张，落单的订阅独占一张宽卡。
+显示灵动岛时自动识别本机登录的 Codex、Claude Code、Antigravity、Kiro 和 TRAE CN。点齿轮可接入豆包、TRAE、DeepSeek Harness、WorkBuddy 或 Magpie，管理各来源并查看查询失败的原因。订阅每页最多两张，落单的订阅独占一张宽卡。
 
 ![Antigravity 的 Gemini 5 小时和周限额，示例数据](plugin-quota-single.png)
 
@@ -37,6 +37,11 @@ WorkBuddy 主卡取总积分，详情分别列出基础和额外积分，不重�
 | MiniMax | 分模型显示当前周期和周额度，优先读取剩余百分比，旧格式按剩余次数处理 |
 | TRAE CN 令牌 | 填写国区授权令牌，查看档位、剩余 / 总积分、最早到期时间 |
 | TRAE 国际版 | 填写国际版授权令牌，查看美元额度或积分 |
+| 豆包 | 查看会员套餐积分、企业额度和活动赠额，也支持旧版 5 小时和周限额 |
+
+**豆包 / 豆包工作**：在「添加账号」选择「豆包」，凭据栏只填本人豆包网页登录的单项 Cookie `sessionid=…`，无需其他 Cookie。保存后打开账号开关。凭据由 Windows 凭据库保存，仅发往 `www.doubao.com` 的订阅接口，不跟随重定向；登录过期后在原账号中更新。也可在「Magpie」页关联 `doubao-work` 或 `doubao`，启用后优先使用缓存。
+
+直连卡片优先显示个人套餐，缺少个人额度时依次显示企业额度、活动赠额。点开详情查看各项读数和时间，赠额按到期时间展示，与套餐重置分开。免费账号的汇总没有读数时会再查订阅概览。仅显示平台返回的有效额度，不把不同来源相加，也不换算为火山方舟 API 余额。
 
 TRAE 令牌只填令牌本身，不含 `Cloud-IDE-JWT ` 前缀。国区和国际版分开保存，分别发往 `api.trae.cn` 和 `api-sg-central.trae.ai`，过期后重新填写。
 
@@ -108,6 +113,6 @@ Token 总数、输入和输出均按千（K）、百万（M）、十亿（B）�
 
 默认在显示岛或打开设置期间每 5 分钟刷新，展开时到达重置时间会再查一次，也可点右上角手动刷新。重置时间与订阅到期时间分别显示。查询失败会标明原因，已有的上次读数变灰。隐藏且关闭设置时停止自动查询。预览只用示例数据。
 
-平台识别与接口解析参考 [CodexBar](https://github.com/steipete/CodexBar)、[CC Switch](https://github.com/farion1231/cc-switch) 和 [BrimDeck](https://github.com/MoFeng2223/BrimDeck)。平台标识取自上述项目及 [Lobe Icons](https://github.com/lobehub/lobe-icons)。
+平台识别与接口解析参考 [CodexBar](https://github.com/steipete/CodexBar)、[CC Switch](https://github.com/farion1231/cc-switch) 和 [BrimDeck](https://github.com/MoFeng2223/BrimDeck)。平台标识取自上述项目及 [Lobe Icons](https://github.com/lobehub/lobe-icons)。豆包额度字段参考 [Magpie 豆包工作](https://github.com/magpie-community/plugins/tree/main/packages/doubao-work)、[dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao) 和 [TokenTracker](https://github.com/xiufengsun/TokenTracker/blob/main/docs/doubao-limits.md)。
 
 [发行插件](plugins.md) · [本机 AI 订阅](../modules/http.md#本机-ai-订阅)

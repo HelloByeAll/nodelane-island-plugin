@@ -15,6 +15,7 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 | `my-status.lua` | 修改「显示文字」，核对桌面和预览。两者复用同一个 View 构建函数 |
 | `pomodoro.lua` | 暂停、继续、完成提醒和偏好预览 |
 | `tasks.lua` | 点「模拟」推进下载、构建和导出。测试批量进度、取消、失败重试和迟到回执 |
+| [`clipboard-demo.lua`](clipboard.md) | 剪贴板交互原型：用六条示例文本体验查找、全文阅读、模拟复制、固定、暂停和清理 |
 | `power_ffi.lua` | 通过 LuaJIT FFI 调用 `GetSystemPowerStatus`，区分无电池、未知和有效读数 |
 
 `tasks.lua` 按同源同批合并 Activity。下载按总完成量计算，已完成的项目仍计入分母；总量未知或单位混合时显示项数和阶段。进度达到 100% 仍等校验成功。取消不报成功，重试撤回旧提醒。

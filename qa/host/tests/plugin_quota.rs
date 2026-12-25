@@ -105,6 +105,7 @@ os.getenv = function(k) if k == "MIMO_API_KEY" then return "mimo" end end
 island.secrets.has = function() return true end
 local saved = {}
 island.secrets.get = function(slot)
+    if slot == "member" or slot == "free" then return "sessionid=" .. slot end
     if slot:match("^workbuddy%.") then return saved[slot] end
     if slot:match("^magpie%.") then return slot:sub(8) end
     return slot:match("^forms%.") and "deepseek" or slot
@@ -122,6 +123,8 @@ end
 island.secrets.delete = function(slot) saved[slot] = nil end
 local wb = "https://www.workbuddy.cn"
 local expected = {
+    ["https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?aid=1044603"] = "doubao",
+    ["https://www.doubao.com/alice/commerce/sale/subscription/overview?aid=1044603"] = "grants",
     ["https://q.eu-central-1.amazonaws.com/"] = "kiro",
     ["https://codewhisperer.us-east-1.amazonaws.com/"] = "kiro-us",
     ["https://chatgpt.com/backend-api/wham/usage"] = "desktop",
@@ -146,6 +149,33 @@ local expected = {
 island.on("step", function(mode)
     if mode == "idle" then
         assert(not next(jobs) and not next(polls) and not next(pending) and not timer and not tick and not wb_timer)
+    elseif mode == "doubao" or mode == "doubao_cancel" then
+        pending.free({status=200,body=[[{"code":0,"data":{"window_limit_section":{"window_limit_groups":[]}}}]]})
+        assert(pending.grants)
+        if mode == "doubao" then
+            pending.grants({status=200,body=[[{"code":0,"data":{"incentive_quota_entitlements":[
+                {"total_amount":"1,600","used_amount":"800","end_time":1800000000000},
+                {"total_amount":"300","used_amount":"99","end_time":1700000000000},
+                {"total_amount":"2,0010","used_amount":"1"}]}}]]})
+            pending.member({status=200,body=[[{"code":0,"data":{"current_subscription":{"display":{"short_name":"标准版"}},
+                "window_limit_section":{"window_limit_groups":[{"window_limits":[false,
+                    {"window_type":4,"total_amount":"9,000","used_amount":"449","used_percent":4,"end_time":1800000000000}]}]},
+                "enterprise_window_limit_section":{"window_limit_groups":[{"window_limits":[
+                    {"window_type":4,"total_amount":"1,000","used_amount":"500"}]}]},
+                "incentive_quota_section":{"window_limit_groups":[{"window_limits":[
+                    {"window_type":3,"total_amount":"100","used_amount":"95","end_time":1800000100000}]}]}}}]]})
+            assert(not next(pending))
+        end
+    elseif mode == "doubao_expired" then
+        pending.member({status=200,body=[[{"code":710012001,"msg":"private-response"}]]})
+        pending.free({status=200,body=[[{"code":0,"data":{"window_limit_section":{"window_limit_groups":[
+            {"window_limits":[{"window_type":1,"used_percent":30},{"window_type":2,"used_percent":75}]}]}}}]]})
+        assert(not next(pending))
+    elseif mode == "doubao_cache" then
+        assert(not pending.member and not pending.free)
+        pending.cache({status=200,body=[[{"object":"list","data":[{"provider":"doubao-work","pin":"cached",
+            "windows":[{"name":"本月","remaining":80,"amount":20,"limit":100,"unit":"额度"},
+                {"name":"活动赠送额度","remaining":6,"amount":94,"limit":100,"unit":"额度","resetsAt":"2027-01-16T08:00:00Z"}]}]}]]})
     elseif mode == "kiro_login" then
         native.kiro_token = function() return "kiro", "arn:aws:codewhisperer:eu-central-1:123456789012:profile/mock", "IDE" end
     elseif mode == "kiro" then
@@ -371,7 +401,12 @@ return { request_async = function(opts, callback)
     if id == "traecn" and opts.headers.Authorization == "Cloud-IDE-JWT trae-token" then id = "trae" end
     assert(id and not opts.follow_redirects)
     local auth = opts.headers.Authorization
-    if id == "kiro" or id == "kiro-us" then
+    if id == "doubao" or id == "grants" then
+        assert(not auth and opts.method == "POST" and opts.headers["Content-Type"] == "application/json")
+        assert(opts.body == (id == "doubao" and '{"product_line":"membership"}' or '{"product_line":""}'))
+        local who = opts.headers.Cookie:match("^sessionid=(%a+)$")
+        if id == "doubao" then id = who else assert(who == "free") end
+    elseif id == "kiro" or id == "kiro-us" then
         assert(auth == "Bearer kiro" and opts.method == "POST")
         assert(opts.headers["X-Amz-Target"] == "AmazonCodeWhispererService.GetUsageLimits")
         assert(opts.headers["Content-Type"] == "application/x-amz-json-1.0")
@@ -1439,6 +1474,70 @@ fn codex_desktop_login_survives_a_failed_first_lookup_and_recovers() {
     step(&host, "expired");
     present(&host, None);
     step(&host, "idle");
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn doubao_separates_membership_and_grants_and_respects_magpie() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+agy=false
+environment=false
+wallets=[
+    {id="a", platform="doubao", key="member", alias="工作"},
+    {id="b", platform="doubao", key="free", alias="个人"}
+]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let first = step(&host, "doubao").unwrap();
+    check_anchor(&first);
+    let cards = expanded(&first);
+    for label in [
+        "豆包 · 工作",
+        "标准版",
+        "8551 / 9000 积分",
+        "96%",
+        "1:00:01 后重置",
+        "豆包 · 个人",
+        "800 / 1600 积分",
+        "50%",
+        "到期",
+    ] {
+        assert!(has(&cards, label), "缺少 {label}");
+    }
+    assert_eq!(rings(&cards, None), 2);
+    assert!(!has(&cards, "sessionid") && !has(&cards, "5%"));
+    click(&host, &cards, "查看 豆包 · 工作 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "企业") && has(&detail, "500 积分 · 50%"));
+    assert!(has(&detail, "赠额") && has(&detail, "5 积分 · 5%") && has(&detail, "到期"));
+    click(&host, &detail, "返回订阅");
+    click(&host, &view_after(&host, "sync"), "刷新额度与余额");
+    let expired = view_after(&host, "doubao_expired");
+    assert!(has(&expired, "请更新豆包登录") && !has(&expired, "private-response"));
+    assert!(has(&expired, "5 小时") && has(&expired, "周限额") && has(&expired, "25%"));
+    click(&host, &expired, "刷新额度与余额");
+    step(&host, "doubao_cancel");
+    present(&host, None);
+    step(&host, "idle");
+    change(
+        &mut host,
+        toml::toml! {
+            magpie = true
+            linked = [{ id="m", provider="doubao-work", slot="magpie.cached", enabled=true }]
+        },
+    );
+    present(&host, Some(Presentation::Expanded));
+    let cached = view_after(&host, "doubao_cache");
+    assert!(has(&cached, "豆包") && has(&cached, "剩余 80 积分") && !has(&cached, "个人"));
+    assert_eq!(rings(&cached, None), 1);
+    click(&host, &cached, "查看 豆包 详情");
+    let detail = view_after(&host, "sync");
+    assert!(has(&detail, "活动赠送额度") && has(&detail, "6 积分 · 6%") && has(&detail, "到期"));
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }
 

@@ -617,6 +617,7 @@ fn valid_page(key: &str) -> bool {
             | "claude"
             | "agy"
             | "kiro"
+            | "doubao"
             | "trae"
             | "dsh"
             | "workbuddy"

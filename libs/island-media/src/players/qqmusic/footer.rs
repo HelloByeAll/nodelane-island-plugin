@@ -1,5 +1,4 @@
-//! 底栏定位移植自 Melos 的 QQMusicProgress.cs、QQMusicFooterReader.cs（MIT，Copyright (c) 2026 AmorFate）。
-//! https://github.com/Yourkaikai/Melos/tree/main/src/AFMediaBar/Classes/Services/Media
+//! QQ 音乐底栏定位参考 Melos 的 QQMusicProgress.cs、QQMusicFooterReader.cs。
 //! 参考 ClearDesk 的 QQMusicSeek.cs（MIT，Copyright (c) 2026 visual-life）。
 //! https://github.com/visual-life/ClearDesk/blob/main/src/QQMusicSeek.cs
 use crate::players::window::{Dpi, can_locate_bar, owns, prepare_click};
@@ -13,15 +12,15 @@ use windows::Win32::{
         Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
             IUIAutomationElement, IUIAutomationInvokePattern,
-            IUIAutomationLegacyIAccessiblePattern, TreeScope_Children,
+            IUIAutomationLegacyIAccessiblePattern, TreeScope_Children, TreeScope_Descendants,
             UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId as BUTTON, UIA_CONTROLTYPE_ID,
             UIA_ControlTypePropertyId, UIA_CustomControlTypeId as CUSTOM,
             UIA_GroupControlTypeId as GROUP, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsLegacyIAccessiblePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
-            UIA_LegacyIAccessiblePatternId, UIA_PaneControlTypeId as PANE, UIA_ProcessIdPropertyId,
-            UIA_SliderControlTypeId as SLIDER, UIA_TextControlTypeId as TEXT,
-            UIA_WindowControlTypeId as WINDOW,
+            UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PaneControlTypeId as PANE,
+            UIA_ProcessIdPropertyId, UIA_SliderControlTypeId as SLIDER,
+            UIA_TextControlTypeId as TEXT, UIA_WindowControlTypeId as WINDOW,
         },
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
@@ -212,7 +211,7 @@ fn center(r: RECT) -> POINT {
     }
 }
 
-fn packed(point: POINT) -> LPARAM {
+pub(super) fn packed(point: POINT) -> LPARAM {
     LPARAM(((point.y << 16) | point.x) as isize)
 }
 
@@ -232,6 +231,71 @@ fn comments(name: &str) -> bool {
         let count = count.strip_suffix('w').unwrap_or(count);
         suffix.is_empty() || !count.is_empty() && count.bytes().all(|c| c.is_ascii_digit())
     })
+}
+
+// 最小化后矩形和 IsOffscreen 不能定位鼠标，但同组的操作名称仍可供绝对命令回读。
+pub(super) fn read_state(host: HWND, pid: u32, stop: Option<&Event>) -> Option<bool> {
+    let valid = || owns(host, pid) && !stop.is_some_and(Event::signaled);
+    if !valid() {
+        return None;
+    }
+    // SAFETY: 只搜索已核实的主窗。结果有歧义、控件禁用或组结构变化都不猜测。
+    unsafe {
+        let uia: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        uia.SetConnectionTimeout(200).ok()?;
+        uia.SetTransactionTimeout(300).ok()?;
+        let root = uia.ElementFromHandle(host).ok()?;
+        let unliked = uia
+            .CreatePropertyCondition(UIA_NamePropertyId, &"我喜欢".into())
+            .ok()?;
+        let liked_action = uia
+            .CreatePropertyCondition(UIA_NamePropertyId, &"取消喜欢".into())
+            .ok()?;
+        let condition = uia.CreateOrCondition(&unliked, &liked_action).ok()?;
+        let matches = root.FindAll(TreeScope_Descendants, &condition).ok()?;
+        if matches.Length().ok()? != 1 || !valid() {
+            return None;
+        }
+        let heart = matches.GetElement(0).ok()?;
+        if heart.CurrentControlType().ok()? != BUTTON || !heart.CurrentIsEnabled().ok()?.as_bool() {
+            return None;
+        }
+        let parent = uia
+            .ControlViewWalker()
+            .ok()?
+            .GetParentElement(&heart)
+            .ok()?;
+        let row = parent
+            .FindAll(TreeScope_Children, &uia.ControlViewCondition().ok()?)
+            .ok()?;
+        if row.Length().ok()? != 4 {
+            return None;
+        }
+        let mut cover = false;
+        let mut more = false;
+        let mut comment = false;
+        let mut state = None;
+        for i in 0..4 {
+            let item = row.GetElement(i).ok()?;
+            if !valid() || item.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            match item.CurrentControlType().ok()? {
+                PANE => cover = true,
+                BUTTON if uia.CompareElements(&item, &heart).ok()?.as_bool() => {
+                    state = liked(&item.CurrentName().ok()?.to_string());
+                }
+                BUTTON => {
+                    let name = item.CurrentName().ok()?.to_string();
+                    more |= name == "更多";
+                    comment |= comments(&name);
+                }
+                _ => return None,
+            }
+        }
+        (cover && more && comment && valid()).then_some(state?)
+    }
 }
 
 fn covers(r: RECT, p: POINT) -> bool {
@@ -550,12 +614,12 @@ impl<'a> Heart<'a> {
         })
     }
 
-    pub(super) fn toggle(self, verify: impl Fn() -> bool) -> Option<()> {
+    pub(super) fn toggle(self, mut verify: impl FnMut() -> bool) -> Option<()> {
         let reader = &self.reader;
         let button = &self.button;
         let point = center(button.rect);
         // 每次 UIA 查询后再确认系统会话和主窗，悬停期间切歌或换播放器也要作废。
-        let ready = || {
+        let mut ready = || {
             reader.budget()?;
             // SAFETY: 悬停前和执行前都直接核对原按钮，不能沿用初查时的启用状态。
             let enabled = unsafe { button.element.CurrentIsEnabled() }.ok()?.as_bool();

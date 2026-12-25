@@ -24,6 +24,7 @@ use crate::{
     callbacks::Callbacks,
     lua::Host,
     media::{self, Cache, Manager, Session, Source, State, sessions},
+    players::{Removal, SodaReceipt},
     runtime::{Apartment, Event, Wait, wait_for},
 };
 
@@ -31,6 +32,8 @@ pub(crate) type Snapshot = Arc<std::result::Result<Option<State>, String>>;
 
 const SETTLE: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_secs(3);
+const LIKE_RETRY: Duration = Duration::from_millis(700);
+const SODA_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 enum Focus {
@@ -82,20 +85,33 @@ struct Recheck {
 
 struct LikeReadback {
     source: Source,
-    liked: bool,
+    target: media::Target,
     next: Instant,
-    second: Instant,
+    follow: Follow,
     last: Instant,
 }
 
+#[derive(Default)]
+pub(crate) enum Follow {
+    #[default]
+    Regular,
+    Qq(Removal),
+    Soda(SodaReceipt),
+}
+
 impl LikeReadback {
-    fn new(source: Source, liked: bool, sent: Instant) -> Self {
+    fn new(source: Source, target: media::Target, follow: Follow, sent: Instant) -> Self {
+        let (first, last) = if matches!(follow, Follow::Soda(_)) {
+            (SODA_POLL, SODA_POLL * 20)
+        } else {
+            (SETTLE, LIKE_RETRY * 2)
+        };
         Self {
             source,
-            liked,
-            next: sent + SETTLE,
-            second: sent + Duration::from_millis(700),
-            last: sent + Duration::from_millis(1400),
+            target,
+            next: sent + first,
+            follow,
+            last: sent + last,
         }
     }
 }
@@ -112,31 +128,53 @@ impl Recheck {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.settle
-            .into_iter()
-            .chain(self.like.as_ref().map(|check| check.next))
-            .min()
+        let like = self.like.as_ref().map(|check| match &check.follow {
+            Follow::Qq(removal) => check.next.min(removal.next),
+            _ => check.next,
+        });
+        self.settle.into_iter().chain(like).min()
     }
 
     fn take_due(&mut self, now: Instant) -> bool {
-        let settle = self.settle.take_if(|at| *at <= now).is_some();
+        let mut settle = self.settle.take_if(|at| *at <= now).is_some();
+        if let Some(check) = &mut self.like
+            && let Follow::Qq(removal) = &mut check.follow
+            && now >= removal.next
+        {
+            // 短间隔只查窗口和输入。发现模态框才重选会话，关闭后重新开始红心补读。
+            match removal.tick(now) {
+                Some(refresh) => settle |= refresh,
+                None => {
+                    check.follow = Follow::Regular;
+                    check.next = now + SETTLE;
+                    check.last = now + LIKE_RETRY * 2;
+                    return true;
+                }
+            }
+        }
         if let Some(check) = &mut self.like
             && now >= check.next
         {
             // 慢读跨过多个截止点时只补读一次。
-            if now >= check.last {
+            if now >= check.last
+                && let Follow::Qq(removal) = &check.follow
+            {
+                check.next = removal.deadline;
+            } else if now >= check.last {
                 self.like = None;
-            } else if now < check.second {
-                check.next = check.second;
             } else {
-                check.next = check.last;
+                check.next = match check.follow {
+                    Follow::Soda(_) => (now + SODA_POLL).min(check.last),
+                    _ if now < check.last - LIKE_RETRY => check.last - LIKE_RETRY,
+                    _ => check.last,
+                };
             }
             return true;
         }
         settle
     }
 
-    fn observe(&mut self, state: &State) {
+    fn observe(&mut self, state: &mut State, receipt: Option<SodaReceipt>, stop: &Event) {
         // SMTC 切换跳转方式或临时丢失窗口会更新播控凭据，但不代表换了红心。
         self.like.take_if(|check| {
             let changed = match (&check.source, &state.source) {
@@ -152,7 +190,28 @@ impl Recheck {
                 ) => session != next || song_id != id,
                 (old, new) => old != new,
             };
-            changed || state.like.liked().is_some_and(|v| v != check.liked)
+            // 切歌通知可能在命令线程交接补读请求前就被消费，仍须核对派发时的曲目。
+            if changed || state.is_video || !check.target.matches(&state.track) {
+                return true;
+            }
+            let flipped = state
+                .like
+                .liked()
+                .is_some_and(|v| Some(v) != check.target.liked);
+            if !flipped && let Follow::Qq(removal) = &mut check.follow {
+                removal.observe(state, stop);
+            }
+            if let Follow::Soda(phase) = &mut check.follow {
+                // 提示和稳定图标可能分两轮到达；纯进度通知不改变等待阶段。
+                if let Some(next) = receipt {
+                    *phase = next;
+                }
+                if !flipped || *phase != SodaReceipt::Confirmed {
+                    state.like = crate::Like::Pending(check.target.liked);
+                    return false;
+                }
+            }
+            flipped
         });
     }
 }
@@ -277,9 +336,9 @@ impl Worker {
         self.shared.read()
     }
 
-    pub fn follow_like(&self, source: Source, liked: bool) {
-        self.shared.pending.lock().expect("media recheck lock").like =
-            Some(LikeReadback::new(source, liked, Instant::now()));
+    pub fn follow_like(&self, source: Source, target: media::Target, follow: Follow) {
+        let check = LikeReadback::new(source, target, follow, Instant::now());
+        self.shared.pending.lock().expect("media recheck lock").like = Some(check);
         self.added.signal();
     }
 
@@ -409,11 +468,18 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         }
         // 句柄持续有信号时，即便等待 0 毫秒也不会超时，须在读取前检查截止点。
         let now = Instant::now();
-        if recheck.take_due(now)
-            || matches!(focus, Focus::Leaving { deadline, .. } if now >= deadline)
-        {
-            reload = true;
+        let settle_due = recheck.settle.is_some_and(|at| at <= now);
+        if recheck.take_due(now) {
+            // 汽水提示轮询只需核对播放区，最后一次或另有状态变更才重新读取封面。
+            let receipt = recheck.like.as_ref().and_then(|check| match check.follow {
+                Follow::Soda(phase) => Some(phase),
+                _ => None,
+            });
+            reload |= settle_due || receipt.is_none();
+            // 窗口变化和命令回读必须绕过同曲缓存，不能被高频歌词通知推迟。
+            cache.adapter.refresh_window(receipt);
         }
+        reload |= matches!(focus, Focus::Leaving { deadline, .. } if now >= deadline);
         if std::mem::take(&mut rescan) || reload || candidates.signaled() {
             sessions = sessions::list(&manager.source)?;
             // 先订阅再异步读曲目。后台属性只触发重选，避免歌词变化导致前台重读封面和播放栏。
@@ -480,7 +546,7 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                 reload = true;
                 continue;
             }
-            let value = match active {
+            let mut value = match active {
                 Some(active) => update.transpose().and_then(|sample| {
                     media::snapshot(&manager.source, active, &wait, &mut cache, sample)
                 }),
@@ -515,8 +581,8 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
                 continue;
             }
             // 丢弃的快照不会通知 Lua，不能用它提前结束喜欢回读。
-            if let Ok(Some(state)) = &value {
-                recheck.observe(state);
+            if let Ok(Some(state)) = &mut value {
+                recheck.observe(state, cache.adapter.take_receipt(), stop);
             }
             reload = !matches!(&value, Ok(Some(state)) if !state.track.title.is_empty());
             let retry = value.is_err();
@@ -585,6 +651,18 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    fn target(state: &crate::media::State, liked: bool) -> crate::media::Target {
+        crate::media::Target {
+            app_id: state.track.app_id.clone(),
+            title: state.track.title.clone(),
+            artist: state.track.artist.clone(),
+            album: state.track.album.clone(),
+            status: state.status.into(),
+            liked: Some(liked),
+            session_id: 1,
+        }
+    }
+
     #[test]
     fn music_handoff_waits_for_stable_loss_and_cannot_starve() {
         use super::*;
@@ -623,10 +701,16 @@ mod tests {
         let mut state = media::tests::state("playing", 0, 0);
         let mut check = Recheck {
             settle: None,
-            like: Some(LikeReadback::new(state.source.clone(), false, sent)),
+            like: Some(LikeReadback::new(
+                state.source.clone(),
+                target(&state, false),
+                Follow::Regular,
+                sent,
+            )),
         };
         // 每 10 ms 都有通知，等待永不超时。首次回读仍是旧值，第二次控件暂不可读。
         let mut reads = Vec::new();
+        let stop = Event::new(true).unwrap();
         for ms in (0..=2000).step_by(10) {
             let now = sent + Duration::from_millis(ms);
             if ms == 200 {
@@ -638,7 +722,7 @@ mod tests {
                 reads.push(ms);
             }
             state.like = crate::Like::Toggle((ms < 700).then_some(false));
-            check.observe(&state);
+            check.observe(&mut state, None, &stop);
         }
         assert_eq!(reads, [300, 500, 700, 1400]);
         assert_eq!(check.deadline(), None);
@@ -655,7 +739,7 @@ mod tests {
         };
         for (id, liked) in [(1, Some(false)), (2, None)] {
             let mut state = media::tests::state("paused", 0, 0);
-            worker.follow_like(state.source.clone(), true);
+            worker.follow_like(state.source.clone(), target(&state, true), Follow::Regular);
             worker.retry_listen();
             assert!(worker.added.signaled() && !worker.added.signaled());
             let mut check = Recheck::default();
@@ -664,7 +748,7 @@ mod tests {
             let settle = check.settle.unwrap();
             state.source = Source::Fixture(id);
             state.like = crate::Like::Toggle(liked);
-            check.observe(&state);
+            check.observe(&mut state, None, &worker.stop);
             assert_eq!(check.deadline(), Some(settle));
             assert!(check.take_due(settle));
             assert_eq!(check.deadline(), None);
@@ -673,13 +757,88 @@ mod tests {
         let now = Instant::now();
         worker.shared.pending.lock().unwrap().like = Some(LikeReadback::new(
             Source::Fixture(1),
-            true,
+            target(&media::tests::state("playing", 0, 0), true),
+            Follow::Regular,
             now - Duration::from_secs(2),
         ));
         let mut delayed = Recheck::default();
         delayed.receive(&worker.shared);
         assert!(delayed.take_due(now));
         assert!(!delayed.take_due(now));
+    }
+
+    #[test]
+    fn soda_accepts_the_receipt_and_stable_icon_in_either_order() {
+        use super::*;
+        use crate::Like;
+        let stop = Event::new(true).unwrap();
+        let mut state = media::tests::state("playing", 0, 0);
+        Arc::make_mut(&mut state.track).app_id = "汽水音乐".into();
+        let sent = Instant::now();
+        for (old, receipt_first) in [(false, true), (true, false)] {
+            let mut check = Recheck {
+                like: Some(LikeReadback::new(
+                    state.source.clone(),
+                    target(&state, old),
+                    Follow::Soda(SodaReceipt::Waiting(!old)),
+                    sent,
+                )),
+                ..Default::default()
+            };
+            assert!(check.take_due(sent + SODA_POLL));
+            state.like = Like::Toggle(Some(!old));
+            check.observe(&mut state, Some(SodaReceipt::Waiting(!old)), &stop);
+            assert_eq!(state.like, Like::Pending(Some(old)));
+            if receipt_first {
+                state.like = Like::Unavailable;
+                check.observe(&mut state, Some(SodaReceipt::Confirmed), &stop);
+                assert_eq!(state.like, Like::Pending(Some(old)));
+            }
+            assert!(check.take_due(sent + SODA_POLL * 2));
+            state.like = Like::Toggle(Some(!old));
+            check.observe(
+                &mut state,
+                (!receipt_first).then_some(SodaReceipt::Confirmed),
+                &stop,
+            );
+            assert_eq!(state.like, Like::Toggle(Some(!old)));
+            assert!(check.like.is_none());
+        }
+        let mut check = Recheck {
+            like: Some(LikeReadback::new(
+                state.source.clone(),
+                target(&state, true),
+                Follow::Soda(SodaReceipt::Stale(false)),
+                sent,
+            )),
+            ..Default::default()
+        };
+        for i in 1..=20 {
+            assert!(check.take_due(sent + SODA_POLL * i));
+            // 上首留下了“已取消喜欢”，新曲动画即使提前变白，也不能借旧提示提早解禁。
+            state.like = Like::Toggle(Some(false));
+            check.observe(
+                &mut state,
+                (i != 2).then_some(SodaReceipt::Stale(false)),
+                &stop,
+            );
+            if i < 20 {
+                assert_eq!(state.like, Like::Pending(Some(true)));
+            }
+        }
+        assert_eq!(state.like, Like::Toggle(Some(false)));
+        assert!(check.deadline().is_none());
+        check.like = Some(LikeReadback::new(
+            state.source.clone(),
+            target(&state, false),
+            Follow::Soda(SodaReceipt::Waiting(true)),
+            sent,
+        ));
+        Arc::make_mut(&mut state.track).title.push_str(" (Live)");
+        state.like = Like::Toggle(Some(true));
+        check.observe(&mut state, None, &stop);
+        assert!(check.like.is_none());
+        assert_eq!(state.like, Like::Toggle(Some(true)));
     }
 
     #[test]

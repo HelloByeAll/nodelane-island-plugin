@@ -27,7 +27,7 @@ use support::{Fixture, Gate};
 use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 
 const DEFAULT_ACCENT: Color = Color::rgb(0xFFAD89);
-const MODULES: [&str; 3] = ["media", "json", "apps"];
+const MODULES: [&str; 2] = ["media", "json"];
 
 fn plugin_files(modules: &[&str]) -> Fixture {
     let files = Fixture::new();
@@ -261,11 +261,6 @@ island.on("fixture.cover", function(kind)
     done({ status = 200, body = kind == "png" and png or kind })
 end)
 local scenario, position, watched = "INITIAL_SESSION", 64, nil
--- 记录点击实际传给 Windows 的目标，自动化测试不唤醒桌面播放器。
-package.loaded["island.apps"] = { activate = function(id, exe)
-    record("activate " .. id .. " " .. exe)
-    return scenario ~= "soda:denied" and "window"
-end }
 local hold_like
 island.on("fixture.hold_like", function(handle) hold_like = ffi.cast("void *", tonumber(handle)) end)
 -- 便携版授权在插件自己的 VM 内模拟，不修改测试进程或依赖本机安装。
@@ -337,11 +332,12 @@ function media.current()
     local soda = scenario:match("^soda:(.+)$")
     local live = soda and soda:match("^live:(.+)$")
     local kind = qq or soda or cloud or scenario
-    -- QQ 系统会话仍可回读红心，汽水没有喜欢能力。
-    local supports_like = standalone or qq ~= nil and kind ~= "video"
-    local can_like = supports_like and kind ~= "no-like" and kind ~= "readonly"
+    local supports_like = standalone or (qq ~= nil or soda ~= nil) and kind ~= "video"
+    local can_like = supports_like and kind ~= "no-like" and kind ~= "readonly" and kind ~= "pending-like"
     local liked
-    if can_like and (qq or id == "123") then
+    if kind == "pending-like" then
+        liked = false
+    elseif can_like and (qq or soda or id == "123") then
         liked = kind == "liked" or kind == "liked-resumed"
     end
     local cover = (qq and not qq:match("^missing") or scenario == "png") and png or (scenario == "corrupt" and "bad PNG" or nil)
@@ -354,7 +350,7 @@ function media.current()
         title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
             or kind:match("^missing:(.+)$") or kind:match("^track:(.+)$") or scenario:match("^large:(.+)$") or "夜航",
         artist = unnamed and "" or scenario == "id-only" and "  " or "林声", album = scenario == "untitled" and "" or "潮汐",
-        app_id = soda and "汽水音乐" or qq and ((qq == "no-like" or qq == "liked") and [[C:\Music\QQMusic.EXE]] or "Tencent.QQMusic")
+        app_id = soda and "汽水音乐" or qq and ((qq == "no-like" or qq == "liked" or qq == "unliked") and [[C:\Music\QQMusic.EXE]] or "Tencent.QQMusic")
             or (id or scenario == "buffering") and "cloudmusic.exe"
             or (other and "player.b" or "player.a"), playing = playing,
         supports_local_lyrics = soda ~= nil and kind ~= "video", lyric_line = live,
@@ -379,7 +375,7 @@ end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "like"}) do
     media[name] = function(target, seconds)
         local current = media.current()
-        if current.session_id ~= target.session_id or current.title ~= target.title or current.status ~= target.status
+        if current.session_id ~= target.session_id or current.app_id ~= target.app_id or current.title ~= target.title or current.status ~= target.status
             or current.netease_id ~= (target.netease_id or nil) then
             return false, "media target changed"
         end
@@ -389,7 +385,7 @@ for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek", "l
             assert(ffi.C.WaitForSingleObject(hold_like, 5000) == 0)
             hold_like = nil
         end
-        if scenario == "declined" or scenario == "seek-denied" or scenario == "local:like-denied" then
+        if scenario == "declined" or scenario == "seek-denied" or scenario:match(":like%-denied$") then
             return false, "command declined"
         end
         if name == "seek" then
@@ -1089,9 +1085,9 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     p.present(Some(Presentation::Expanded));
     let controls = expanded(&p.snapshot());
     assert_cover(&controls, true);
-    assert_heart(&controls, "2:open", "打开 QQ 音乐", true);
+    assert_heart(&controls, "2:like", "喜欢", true);
     p.click(&local, "1:like");
-    assert!(!p.trace().contains("control like") && !p.trace().contains("activate "));
+    assert!(!p.trace().contains("control like"));
     p.slide(&controls, "2:seek", 0.75);
     let jumped = expanded(&p.snapshot());
     assert!(p.trace().contains("seek 93.75"));
@@ -1102,7 +1098,7 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
     p.session("qq:readonly");
     p.advance(300);
     let readonly = expanded(&p.snapshot());
-    assert_heart(&readonly, "3:open", "打开 QQ 音乐", true);
+    assert_heart(&readonly, "3:like", "切换喜欢", false);
     assert!(has_text(&readonly, "尾声"));
     assert!(matches!(
         primitive(&readonly, "bar").paint,
@@ -1128,46 +1124,48 @@ fn qq_smtc_uses_system_art_and_shared_lyrics_as_seek_support_changes() {
 }
 
 #[test]
-fn qq_and_soda_hearts_open_only_the_displayed_player() {
-    let p = Playback::with_session("qq:no-like", Clock::Virtual, "");
-    let qq = expanded(&p.snapshot());
-    assert_heart(&qq, "1:open", "打开 QQ 音乐", true);
-    p.click(&qq, "1:open");
-    assert!(p.host.try_recv().is_none());
+fn qq_and_soda_toggle_once_and_wait_for_the_current_players_heart() {
+    for player in ["qq", "soda"] {
+        let p = Playback::with_session(&format!("{player}:unliked"), Clock::Virtual, "");
+        let ready = expanded(&p.snapshot());
+        assert_heart(&ready, "1:like", "喜欢", true);
+        p.click(&ready, "1:like");
+        p.click(&ready, "1:like");
+        assert_heart(&expanded(&p.snapshot()), "1:like:1", "喜欢", false);
+        assert_eq!(p.trace().matches("control like").count(), 1);
 
-    // 能回读已喜欢时仍应打开应用，不能发送取消喜欢。
-    p.session("qq:liked");
-    let liked = expanded(&p.snapshot());
-    assert!(
-        matches!(&button_icon(&liked, "1:open").paint, Paint::Symbol(s)
-        if Some(s.id) == SymbolId::parse("HeartFill"))
-    );
-    p.click(&liked, "1:open");
-    assert_eq!(
-        p.trace()
-            .matches("activate Tencent.QQMusic QQMusic")
-            .count(),
-        2
-    );
+        p.session(&format!("{player}:liked"));
+        let red = expanded(&p.snapshot());
+        assert_heart(&red, "1:like:1", "取消喜欢", true);
+        assert!(
+            matches!(&button_icon(&red, "1:like:1").paint, Paint::Symbol(s)
+            if Some(s.id) == SymbolId::parse("HeartFill"))
+        );
+        p.click(&red, "1:like:1");
+        p.session(&format!("{player}:unliked"));
+        assert_heart(&expanded(&p.snapshot()), "1:like:2", "喜欢", true);
+        p.session(if player == "qq" {
+            "soda:liked"
+        } else {
+            "qq:liked"
+        });
+        p.click(&red, "1:like:1");
+        assert_eq!(p.trace().matches("control like").count(), 2);
+    }
 
-    p.session("soda:denied");
-    let soda = expanded(&p.snapshot());
-    assert_heart(&soda, "2:open", "打开汽水音乐", true);
-    p.click(&liked, "1:open");
-    p.click(&soda, "2:open");
-    assert!(has_text(&expanded(&p.snapshot()), "无法打开播放器"));
-    p.session("soda:seekable");
-    let retry = expanded(&p.snapshot());
-    p.click(&retry, "2:open");
-    p.session("absent");
-    p.click(&retry, "2:open");
-    let trace = p.trace();
-    assert_eq!(
-        trace.matches("activate com.soda.music SodaMusic").count(),
-        2
-    );
-    assert_eq!(trace.matches("activate ").count(), 4);
-    assert!(!trace.contains("control like"));
+    let p = Playback::with_session("soda:no-like", Clock::Virtual, "");
+    assert_heart(&expanded(&p.snapshot()), "1:like", "切换喜欢", false);
+    p.session("soda:unliked");
+    p.click(&expanded(&p.snapshot()), "1:like");
+    // 网络回执晚于 Lua 的防连点计时器，仍不能再点一次。
+    p.session("soda:pending-like");
+    p.advance(2500);
+    let pending = expanded(&p.snapshot());
+    assert_heart(&pending, "1:like:1", "喜欢", false);
+    p.click(&pending, "1:like:1");
+    assert_eq!(p.trace().matches("control like").count(), 1);
+    p.session("soda:liked");
+    assert_heart(&expanded(&p.snapshot()), "1:like:1", "取消喜欢", true);
 }
 
 #[test]
@@ -1267,22 +1265,61 @@ fn heart_follows_the_player_without_animating_other_buttons_or_repeating_clicks(
 }
 
 #[test]
-fn unsupported_sessions_never_reuse_a_heart_or_its_action() {
+fn unsupported_sessions_keep_a_disabled_heart_without_reusing_its_action() {
     // 同曲 SMTC 也能带网易云编号，但不能借此控制本地客户端。
-    for (from, to, key) in [
-        ("liked", "smtc-netease", "1:like"),
-        ("qq:liked", "qq:video", "1:open"),
-        ("qq:liked", "plain", "1:open"),
-        ("soda:seekable", "soda:video", "1:open"),
+    for (from, to) in [
+        ("liked", "smtc-netease"),
+        ("qq:liked", "qq:video"),
+        ("qq:liked", "plain"),
+        ("soda:seekable", "soda:video"),
     ] {
         let p = Playback::with_session(from, Clock::Virtual, "");
         let old = expanded(&p.snapshot());
         p.session(to);
         let current = expanded(&p.snapshot());
-        assert!(!current.primitives.iter().any(|b| matches!(&b.id,
-            NodeId::Stable(Identity::Key(k)) if k.0.contains(":like") || k.0.ends_with(":open"))));
-        p.click(&old, key);
-        assert!(!p.trace().contains("control like") && !p.trace().contains("activate "));
+        let heart = primitive(&current, "like_icon");
+        assert!(matches!(&heart.paint, Paint::Symbol(s)
+            if Some(s.id) == SymbolId::parse("Heart") && s.color == Some(Color::ICON_DISABLED)));
+        assert_eq!(heart.rect, primitive(&old, "like_icon").rect);
+        p.click(&old, "1:like");
+        assert!(!p.trace().contains("control like"));
+    }
+}
+
+#[test]
+fn changing_local_permissions_keeps_the_volume_slider_and_transport_icons_on_screen() {
+    let p = Playback::with_session("qq:seekable", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    p.click(&expanded(&p.snapshot()), "show_volume");
+    let initial = p.snapshot();
+    let before = expanded(&initial);
+    let (mut stage, mut now) = open_stage(&p, initial);
+    stage.handle(Input::ReducedMotion(false), now);
+    // 模态框撤销窗口能力、关闭后换发凭据，旧点击失效，正在操作的音量条不退出。
+    for scenario in ["qq:readonly", "qq:seekable"] {
+        p.session(scenario);
+        let snapshot = p.snapshot();
+        let current = expanded(&snapshot);
+        assert_eq!(
+            primitive(&current, "volume:speakers").rect,
+            primitive(&before, "volume:speakers").rect
+        );
+        p.click(&before, "1:next");
+        assert!(!p.trace().contains("control next"));
+        stage.handle(Input::Command(HostCommand::Upsert(Box::new(snapshot))), now);
+        now += Duration::from_millis(50);
+        stage.advance(0.05, now);
+        // 除了爱心，四个图标在过渡中也应各有一份，且不淡出。
+        for key in ["prev_icon", "play_icon", "next_icon", "volume_icon"] {
+            let mut count = 0;
+            stage.draw_commands(|cmd| {
+                if cmd.node == &primitive(&before, key).id {
+                    count += 1;
+                    near(cmd.opacity, 1.);
+                }
+            });
+            assert_eq!(count, 1, "{key}");
+        }
     }
 }
 
@@ -1660,7 +1697,10 @@ fn volume_follows_the_default_output_and_never_commits_to_its_replacement() {
     p.click(&reopened, "show_volume");
     p.send("fixture.device", Some("absent"));
     p.advance(500);
-    assert_timeline(&expanded(&p.snapshot()), 64, 125);
+    let offline = expanded(&p.snapshot());
+    assert_timeline(&offline, 64, 125);
+    assert!(matches!(&primitive(&offline, "show_volume").paint, Paint::Button(b) if b.disabled));
+    assert_eq!(primitive(&offline, "volume_icon").rect, speaker.rect);
     // 输出设备重新接入后不能把用户眼前的播放进度变成音量滑块。
     p.send("fixture.device", Some("speakers"));
     p.advance(500);
@@ -2397,6 +2437,10 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
     let volume_only = expanded(&changed);
     assert_eq!(progress(&volume_only), None);
     assert!(has_text(&volume_only, "60%"));
+    p.click(&volume_only, "fold_volume");
+    let folded = assert_folded(&p.snapshot(), true);
+    p.click(&folded, "show_volume");
+    assert!(has_text(&expanded(&p.snapshot()), "60%"));
     let amber = Color::SEMANTIC_WARNING;
     assert_eq!(changed.accent, Some(amber));
     bars(&compact(&changed, None), amber);

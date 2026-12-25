@@ -84,7 +84,7 @@ impl Target {
         Ok(())
     }
 
-    fn matches(&self, track: &Track) -> bool {
+    pub(crate) fn matches(&self, track: &Track) -> bool {
         self.app_id == track.app_id
             && self.title == track.title
             && self.artist == track.artist
@@ -215,6 +215,17 @@ pub(crate) struct Cache<'a> {
 }
 
 impl Cache<'_> {
+    fn same_soda_track(&self, track: &Track) -> bool {
+        // 汽水系统歌词逐句触发属性通知。会话由监听器切换时清空，时长由适配器单独核对。
+        players::is_soda(&track.app_id)
+            && self.track.as_ref().is_some_and(|old| {
+                old.app_id == track.app_id
+                    && old.title == track.title
+                    && old.artist == track.artist
+                    && old.album == track.album
+            })
+    }
+
     pub fn reset(&mut self) {
         self.track = None;
         self.has_timeline = false;
@@ -296,6 +307,7 @@ pub(crate) fn snapshot(
     let players::Playback {
         timeline,
         local,
+        local_seek,
         like,
         cover_url,
         song_id,
@@ -305,7 +317,7 @@ pub(crate) fn snapshot(
         sample,
         rate,
         cache.switched,
-        playback_update.is_none(),
+        playback_update.is_none() && !cache.same_soda_track(&track),
     );
     // 补充源先切歌会暂时匹配不上旧标题；即使缺少下一次属性通知也再读一次。
     cache.recheck = cache.switched
@@ -317,8 +329,7 @@ pub(crate) fn snapshot(
         cache.track = Some(track.clone());
     }
 
-    // 只有红心的窗口绑定不能覆盖原生跳转，也不能给没有时长的会话授予跳转。
-    let local_seek = !native_seek && local.is_some() && timeline.duration > 0.;
+    // 红心和跳转分别授权，存在本地控制对象不代表有可操作的进度条。
     let can_seek = native_seek && timeline.duration > 0. || local_seek;
     Ok(Some(State {
         // 同名歌曲也可能是不同版本。编号变化时同时更新 Lua 的动作身份。
@@ -449,6 +460,7 @@ pub(crate) struct SystemControl<'a> {
     command: Command,
     pub target: &'a Target,
     pub wait: &'a Wait<'a>,
+    pub follow: &'a mut crate::watch::Follow,
 }
 
 impl SystemControl<'_> {
@@ -506,6 +518,7 @@ pub(crate) fn control(
     command: Command,
     target: &Target,
     wait: &Wait,
+    follow: &mut crate::watch::Follow,
 ) -> Result<Option<bool>> {
     let (system, local) = match source {
         Source::System {
@@ -527,6 +540,7 @@ pub(crate) fn control(
                     command,
                     target,
                     wait,
+                    follow,
                 },
                 local.as_ref().filter(|_| borrow),
             )
@@ -623,6 +637,27 @@ pub(super) mod tests {
                 },
             ),
         }
+    }
+
+    #[test]
+    fn soda_lyric_updates_do_not_rescan_the_player_or_reuse_a_different_song() {
+        let mut track = Track {
+            app_id: "汽水音乐".into(),
+            title: "夜航".into(),
+            artist: "林声".into(),
+            ..Default::default()
+        };
+        let mut cache = Cache {
+            track: Some(Arc::new(track.clone())),
+            ..Default::default()
+        };
+        track.lyric_line = Some("下一句".into());
+        assert!(cache.same_soda_track(&track));
+        track.artist.push('乙');
+        assert!(!cache.same_soda_track(&track));
+        track.artist.pop();
+        cache.reset();
+        assert!(!cache.same_soda_track(&track));
     }
 
     #[test]

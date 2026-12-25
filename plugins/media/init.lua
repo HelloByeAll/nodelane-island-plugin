@@ -3,11 +3,12 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.9.2
+@version     0.10.3
 @author      NodeLane
 @api         1
 @min_host    0.4.7
 @icon        media.store/icon.png
+@tags        影音 音乐 播控 歌词
 ==/IslandPlugin==
 
 ==Settings==
@@ -47,7 +48,6 @@ resident = "always"
 ==/Channels==
 ]]
 local media = require "island.media"
-local apps = require "island.apps"
 local cover = require "cover"
 local lyrics = require "lyrics"
 local timing = require "timing"
@@ -57,14 +57,6 @@ local activity_id = "playback"
 local act, presentation, accent, gap, last_read_error
 local boundary, seek_timer, like_timer, tick, period
 local track_id, details, prefer_lyrics = 0, true, false
-
--- SMTC 可能报中文名或可执行文件路径。仅用固定的 Windows 注册标识唤醒客户端。
-local qq = { id = "Tencent.QQMusic", exe = "QQMusic", action = "打开 QQ 音乐" }
-local soda = { id = "com.soda.music", exe = "SodaMusic", action = "打开汽水音乐" }
-local players = {
-    ["tencent.qqmusic"] = qq, qqmusic = qq, ["qq音乐"] = qq,
-    ["com.soda.music"] = soda, sodamusic = soda, ["汽水音乐"] = soda, qishui = soda, qishuimusic = soda,
-}
 
 local function valid_time(seconds)
     -- 换算成毫秒后仍须能区分相邻整数；异常时间按未知处理。
@@ -81,12 +73,9 @@ local function prepare(s)
     local id = s.netease_id
     s.netease_id = type(id) == "string" and #id <= 20 and id:match("^[1-9]%d*$") or false
     s.is_local_session = s.is_local_session == true
-    -- 打开客户端与切换喜欢是两种操作。QQ 可回读红心，但不依赖客户端按钮是否可用。
-    local name = ((s.app_id or ""):match("[^/\\]+$") or ""):lower():gsub("%.exe$", "")
-    s.player = not s.is_video and players[name] or false
-    s.open_failed = false
-    s.supports_like = s.supports_like == true
-    s.can_like = not s.player and s.supports_like and s.can_like == true
+    -- 只有适配器能决定本曲能否收藏，不能从播放器名或跳转权限推断。
+    s.supports_like = not s.is_video and s.supports_like == true
+    s.can_like = s.supports_like and s.can_like == true
     s.like_known = s.supports_like and type(s.liked) == "boolean"
     s.liked = s.like_known and s.liked
     s.themed = cfg.cover_theme and not s.is_video
@@ -248,10 +237,10 @@ local function control(name)
         -- 只反馈命令结果，播放状态等播放器事件确认。
         local failed = not ok
         if guarded then
-            -- 给原生补读留出时间。旧版不报告状态，只防一秒内的连点。
+            -- 汽水等待回执期间由原生层另行禁用。旧版网易云不报告状态，只防一秒连点。
             local pending = name == "like" and not failed
             if pending then
-                like_timer = island.after(s.like_known and 2000 or 1000, function()
+                like_timer = island.after(s.is_local_session and not s.like_known and 1000 or 2000, function()
                     like_timer = nil
                     act:set { like_busy = false, liked = act.state.like_known and act.state.liked }
                 end)
@@ -267,14 +256,6 @@ local actions = {
     previous = control("previous"), next = control("next"), like = control("like"),
     play = control("play"), pause = control("pause"), toggle = control("toggle"),
 }
-
-function actions.open_player()
-    if gap or not act then return end
-    local player = act.state.player
-    if not player then return end
-    local failed = not apps.activate(player.id, player.exe)
-    if failed ~= act.state.open_failed then act:set { open_failed = failed } end
-end
 
 local function view(s)
     return render(s, cfg, actions)
@@ -305,7 +286,7 @@ local function refresh(reason)
     end
     -- 切歌会短暂撤销会话或清空元数据。保留展开档位和页码，连续空事件不延长宽限期。
     if previous and reason ~= "gap" and (missing or s.status == "changing" or s.status == "opened"
-        or (s.title == "" and previous.title ~= "") or (same and s.duration == 0 and previous.duration > 0)) then
+        or (s.title == "" and previous.title ~= "") or (track and s.duration == 0 and previous.duration > 0)) then
         if not gap then
             stop_playback()
             gap = island.after(1800, function() refresh("gap") end)
@@ -346,9 +327,10 @@ local function refresh(reason)
     s.lyrics = lyrics.update(s, track and previous, wants_lyrics(s), sync_clock)
     timing.locate(s, s)
     s.output = media.output() or false
-    s.levels = same and s.playback_rate > 0 and s.output and s.output.volume > 0 and previous.levels or quiet
+    s.levels = track and s.playback_rate > 0 and s.output and s.output.volume > 0 and previous.levels or quiet
     s.control_failed = false
-    s.volume_open = presentation == "expanded" and same and previous.volume_open and details
+    -- 红心或本地跳转临时失效会换发 session_id，系统音量不依赖这份凭据。
+    s.volume_open = presentation == "expanded" and track and previous.volume_open and details
         and cfg.show_progress and s.output and s.duration > 0 or false
     s.images = cover.update(s, previous, presentation ~= nil, function(patch) act:set(patch) end)
     if not act or accent ~= cfg.accent then
@@ -396,7 +378,12 @@ function actions.set_volume(value)
 end
 
 function actions.toggle_volume()
-    if not gap and act then sync_clock { volume_open = not act.state.volume_open } end
+    if gap or not act or not act.state.output then return end
+    -- M 点扬声器直接展开音量；没有进度条可返回时再点收起。
+    local timeline = cfg.show_progress and act.state.duration > 0
+    details = not details or timeline
+    sync_clock { details = details, volume_open = timeline and not act.state.volume_open }
+    start_tick(act.state)
 end
 
 function actions.toggle_details()

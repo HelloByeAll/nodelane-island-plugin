@@ -1,10 +1,11 @@
 local p = require "island.presentation"
 local ui, color = island.ui, p.color
 local clear = "#FFFFFF00"
-local play = ui.symbol("Play", { size = 34 })
-local pause = ui.symbol("Pause", { size = 34 })
-local previous = ui.symbol("Previous", { size = 24 })
-local following = ui.symbol("Next", { size = 24 })
+-- 按钮 Key 随播控凭据变化以撤销旧手势，图标独立续接，避免整排重新入场。
+local play = ui.symbol("Play", { key = "play_icon", size = 34 })
+local pause = ui.symbol("Pause", { key = "play_icon", size = 34 })
+local previous = ui.symbol("Previous", { key = "prev_icon", size = 24 })
+local following = ui.symbol("Next", { key = "next_icon", size = 24 })
 
 local function colors(accent)
     -- 在宿主黑底上检查 4.5:1 对比度；暗色改用白字，滑块混入白色保留色相。
@@ -122,7 +123,7 @@ local function controls_page(s, xl, timeline, accent, tint, actions)
     -- 优先发明确的播放或暂停命令；有些播放器只提供切换。
     local command = s.playing and "pause" or "play"
     if not s["can_" .. command] then command = "toggle" end
-    -- 五列等分，图标和点击区都居中。缺少喜欢或音量时仍保留对应列。
+    -- 五列等分，能力变化只切换禁用态，不增删按钮。
     local frame = { w = "fill", h = xl and 56 or 40 }
     local function button(key, name, icon, action)
         local run = s["can_" .. action] and not s[action .. "_busy"] and actions[action] or nil
@@ -131,38 +132,29 @@ local function controls_page(s, xl, timeline, accent, tint, actions)
         return ui.button(icon, run, { key = s.track_id .. key, accessible_name = name, disabled = not run,
             accent = clear, frame = frame })
     end
-    local heart, speaker
-    if s.player or s.supports_like then
-        -- 只按客户端回读点亮红心，命令送达不代表喜欢成功。
-        local icon = ui.symbol(s.liked and "HeartFill" or "Heart", {
-            size = 22, color = s.liked and color.destructive or color.primary,
-        })
-        if s.player then
-            heart = ui.button(icon, actions.open_player, { key = s.track_id .. ":open",
-                accessible_name = s.player.action, accent = clear, frame = frame })
-        else
-            local name = s.liked and "取消喜欢" or (s.like_known and "喜欢" or "切换喜欢")
-            heart = button(":like", name, icon, "like")
-        end
-    end
-    if xl and s.output and timeline then
-        local icon = ui.symbol(s.output.volume == 0 and "Mute" or "Volume", {
-            size = 22, color = s.volume_open and accent or color.primary,
-        })
-        speaker = ui.button(icon, actions.toggle_volume, { key = s.volume_open and "show_progress" or "show_volume",
-            frame = frame, accent = clear,
-            accessible_name = s.volume_open and "返回播放进度" or "调节系统音量" })
-    end
+    -- 只按客户端回读点亮红心，命令送达不代表喜欢成功。
+    local heart = ui.symbol(s.liked and "HeartFill" or "Heart", {
+        key = "like_icon", size = 22, color = s.liked and color.destructive or color.primary,
+    })
+    local name = s.liked and "取消喜欢" or (s.like_known and "喜欢" or "切换喜欢")
+    local volume = xl and s.output and (s.volume_open or not timeline)
+    local speaker = ui.symbol(s.output and s.output.volume == 0 and "Mute" or "Volume", {
+        key = "volume_icon", size = 22, color = volume and accent or color.primary,
+    })
     local row = ui.hstack { spacing = 0,
-        heart or ui.spacer(0),
+        button(":like", name, heart, "like"),
         button(":prev", "上一首", previous, "previous"),
         s.playing and button(":pause", "暂停", pause, command) or button(":play", "播放", play, command),
         button(":next", "下一首", following, "next"),
-        speaker or ui.spacer(0),
+        ui.button(speaker, s.output and actions.toggle_volume or nil, {
+            key = volume and (timeline and "show_progress" or "fold_volume") or "show_volume",
+            frame = frame, accent = clear, disabled = not s.output,
+            accessible_name = volume and (timeline and "返回播放进度" or "收起音量条") or "调节系统音量",
+        }),
     }
     if xl and (timeline or s.output) then
         return ui.vstack { key = "controls", spacing = 28,
-            meter(s, s.output and (s.volume_open or not timeline), tint, actions), row }
+            meter(s, volume, tint, actions), row }
     end
     return ui.vstack { key = "controls", row }
 end
@@ -191,7 +183,7 @@ return function(s, cfg, actions)
         center = ui.vstack { spacing = p.gap.title, align = "start",
             ui.text(s.caption, { key = "title", style = xl and "kpi" or "title",
                 scroll = { mode = "bounce", delay_ms = 800, end_delay_ms = 800 } }),
-            ui.text(s.open_failed and "无法打开播放器" or s.control_failed and "播控失败，请在播放器中重试" or artist,
+            ui.text(s.control_failed and "播控失败，请在播放器中重试" or artist,
                 { key = "sub", style = xl and "title" or "subtitle", color = color.tertiary }),
         }
         if expandable then
