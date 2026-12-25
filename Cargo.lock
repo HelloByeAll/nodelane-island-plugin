@@ -1496,6 +1496,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-feishu"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-ime"
 version = "0.1.0"
 dependencies = [
