@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          quota
 @name        AI 额度
-@description 查看 Codex、Claude Code、Antigravity、Kiro、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
-@version     0.4.0
+@description 查看 Codex、Claude Code、Antigravity、Kiro、豆包、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
+@version     0.4.1
 @author      NodeLane
 @api         1
 @min_host    0.4.12
@@ -58,6 +58,8 @@ local sources = {
         url = "https://open.bigmodel.cn/api/monitor/usage/quota/limit" },
     minimax = { name = "MiniMax", direct = true, tint = pink,
         url = "https://api.minimax.cn/v1/token_plan/remains" },
+    doubao = { name = "豆包", direct = true, tint = "#609DFF",
+        url = "https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?aid=1044603" },
     codex = { name = "Codex", tint = pink, url = "https://chatgpt.com/backend-api/wham/usage" },
     claude = { name = "Claude", tint = lime, url = "https://api.anthropic.com/api/oauth/usage" },
     agy = { name = "Antigravity", tint = aqua },
@@ -356,6 +358,7 @@ local labels = { ["Credits"] = "积分", ["Extra credits"] = "额外积分", ["T
 local function cached(a)
     if not a then return nil, "缓存中未找到" end
     local data, waiting = allowance()
+    local doubao = a.provider == "doubao-work" or a.provider == "doubao"
     data.read = timestamp(a.asOf) or timestamp(a.readAt)
     local problem = a.error and "平台异常" or a.readError and "读取失败" or a.asOf and "上次读数" or nil
     local total
@@ -375,12 +378,18 @@ local function cached(a)
                 reset = timestamp(w.resetsAt), expires = timestamp(w.runsOutAt),
                 expiring = number(w.runsOut), kept = number(w.outlasts) }
             local limit, used = number(w.limit), number(w.amount)
-            if w.unit == "credits" and limit and used and used >= 0 and limit >= used then
+            local credits = w.unit == "credits" or doubao and w.unit == "额度"
+            if credits and limit and used and used >= 0 and limit >= used then
                 item.points = limit - used
             end
             local aside = w.aside
             if a.provider == "workbuddy" or a.provider == "work-buddy" then
                 aside = total and w.name ~= "Total credits" or not total and w.name ~= "Credits"
+            elseif doubao and w.name == "活动赠送额度" then
+                -- Magpie 把赠额截止时间也放在 resetsAt，赠额过期不会自动补充。
+                item.expires, item.reset, item.unknown = item.expires or item.reset, nil, "到期时间未知"
+                if item.expires and item.expires <= os.time() then item.left = nil end
+                aside = aside or data.low ~= nil
             end
             append(data, item, aside)
         end
@@ -458,7 +467,229 @@ local function json_call(url, headers, method, body, done)
     return function() if cancel then cancel() end end
 end
 
+-- 豆包返回带千分位的积分字符串；“<1”不能当作精确用量。
+local function doubao_amount(value)
+    if type(value) == "string" and value:find(",") then
+        local tail = value:match("^%d%d?%d?(,[^.]+)")
+        if not tail or tail:gsub(",%d%d%d", "") ~= "" or value:find("%..*,") then return end
+        value = value:gsub(",", "")
+    end
+    return number(value)
+end
+
+local function doubao_usage(body)
+    local data = allowance()
+    local display = object(object(body.current_subscription).display)
+    data.plan = plan_name(display.short_name) or plan_name(display.product_name)
+    local labels = { "5 小时", "周限额", "赠额", "套餐" }
+    local function add(w, kind, model, exhausted, aside)
+        local label, finish = labels[kind], epoch(w.end_time)
+        if not label or kind == 3 and finish and finish <= os.time() then return end
+        local total, used = doubao_amount(w.total_amount), doubao_amount(w.used_amount)
+        if total and total <= 0 or used and used < 0 then return end
+        local points
+        if total and used then points = exhausted and 0 or math.max(0, total - used) end
+        local left = exhausted and 0 or remaining(w.used_percent or w.total_used_percent)
+        if not left and points then left = points / total end
+        if not left or left < 0 or left > 1 then return end
+        if not data.low and points then data.note = string.format("%g / %g 积分", points, total) end
+        -- 赠额到期即失效，不能当作下一轮重置；旧版滚动窗口没有时间时也不推算。
+        append(data, { label = label, model = model, points = points, left = left,
+            reset = kind ~= 3 and finish or nil, expires = kind == 3 and finish or nil,
+            unknown = kind == 3 and "到期时间未知" or nil }, aside)
+    end
+    -- 优先展示个人套餐；不同来源各有上限，企业或赠额用尽不应触发个人套餐预警。
+    for _, key in ipairs({ "window_limit_section", "enterprise_window_limit_section", "incentive_quota_section" }) do
+        local section, aside = object(body[key]), data.low ~= nil
+        for _, entry in ipairs(object(section.window_limit_groups)) do
+            local group = object(entry)
+            local model = key == "enterprise_window_limit_section" and "企业" or plan_name(group.feature_group_name)
+            for _, item in ipairs(object(group.window_limits)) do
+                local w = object(item)
+                add(w, number(w.window_type), model, section.usage_exhausted == true, aside)
+            end
+        end
+    end
+    if not data.low then
+        for _, grant in ipairs(object(body.incentive_quota_entitlements)) do
+            add(object(grant), 3, "活动", false, false)
+        end
+    end
+    if data.low then return data end
+end
+
+-- 豆包「可用额度」明细分项：groups 按套餐 / 创作 / 赠送分组，items 是每个套餐或赠额条目。
+local doubao_categories = { [1] = "套餐", [2] = "创作", [3] = "赠送" }
+
+local function doubao_detail_usage(body, summary)
+    local data = allowance()
+    if type(summary) == "table" then
+        local display = object(object(summary.current_subscription).display)
+        data.plan = plan_name(display.short_name) or plan_name(display.product_name)
+    end
+    local now, groups = os.time(), {}
+    local total_all, total_remaining = 0, 0
+    for _, entry in ipairs(object(body.groups)) do
+        local group = object(entry)
+        local title = plan_name(group.title) or doubao_categories[number(group.category)]
+        if title then
+            local items, category_total, category_used, category_remaining = {}, 0, 0, 0
+            for _, raw in ipairs(object(group.items)) do
+                local item = object(raw)
+                local total, used = doubao_amount(item.total_amount), doubao_amount(item.used_amount)
+                if total and total > 0 and used and used >= 0 then
+                    local name = plan_name(item.display_name) or "额度"
+                    local finish, kind = epoch(item.end_time), number(item.time_type)
+                    -- 到期类赠额只展示未到期条目；刷新类周期即使刚过刷新点也保留，等待接口更新。
+                    if not (kind == 2 and finish and finish <= now) then
+                        local points = math.max(0, total - used)
+                        local left = math.min(1, math.max(0, points / total))
+                        items[#items + 1] = {
+                            label = name, model = title, points = points, left = left,
+                            total = total, used = used,
+                            reset = kind == 1 and finish or nil,
+                            expires = kind == 2 and finish or nil,
+                            unknown = not finish and (kind == 2 and "到期时间未知" or kind == 1 and "刷新时间未知") or nil,
+                        }
+                        category_total = category_total + total
+                        category_used = category_used + used
+                        category_remaining = category_remaining + points
+                    end
+                end
+            end
+            if #items > 0 and category_total > 0 then
+                local left = math.min(1, math.max(0, category_remaining / category_total))
+                groups[#groups + 1] = {
+                    title = title, category = number(group.category), total = category_total,
+                    used = category_used, remaining = category_remaining, left = left, items = items,
+                }
+                total_all, total_remaining = total_all + category_total, total_remaining + category_remaining
+            end
+        end
+    end
+    if #groups == 0 then return end
+    local reported = doubao_amount(body.total_remaining_amount)
+    -- 接口偶尔会把已不在明细里的旧额度算进 total_remaining_amount，超过可见总量时以明细合计为准。
+    if reported and reported >= 0 and reported <= total_all then total_remaining = reported end
+    local categories = {}
+    for _, group in ipairs(groups) do
+        local window = { label = group.title, points = group.remaining, left = group.left,
+            unknown = "共 " .. #group.items .. " 项" }
+        group.window = window
+        categories[#categories + 1] = window
+    end
+    -- 第一页先展示套餐 / 创作 / 赠送三类汇总，再列出各分类下的具体明细。
+    for _, window in ipairs(categories) do data.windows[#data.windows + 1] = window end
+    for _, group in ipairs(groups) do
+        for _, item in ipairs(group.items) do data.windows[#data.windows + 1] = item end
+    end
+    -- 主卡最多两个环：优先展示剩余比例较低的分类，并保持套餐 / 创作 / 赠送的原始顺序。
+    local order = {}
+    for i, window in ipairs(categories) do order[i] = { window = window, index = i } end
+    table.sort(order, function(a, b)
+        if a.window.left == b.window.left then return a.index < b.index end
+        return a.window.left < b.window.left
+    end)
+    local chosen = {}
+    for i = 1, math.min(2, #order) do chosen[#chosen + 1] = order[i] end
+    table.sort(chosen, function(a, b) return a.index < b.index end)
+    data.main = {}
+    for _, item in ipairs(chosen) do data.main[#data.main + 1] = item.window end
+    local left = total_all > 0 and math.min(1, math.max(0, total_remaining / total_all)) or categories[1].left
+    data.low = { label = "可用", points = total_remaining, left = left }
+    data.note = string.format("%g / %g 积分", total_remaining, total_all)
+    data.total = total_all
+    data.groups = groups
+    return data
+end
+
+-- 豆包网页端登录态：允许粘贴整段 Cookie 请求头，也兼容只填 sessionid=…。
+local function doubao_cookie(value)
+    if type(value) ~= "string" then return nil end
+    local text = value:gsub("^%s*[Cc][Oo][Oo][Kk][Ii][Ee]%s*:%s*", "")
+    text = text:gsub("[\r\n]+", "; "):match("^%s*(.-)%s*$")
+    if text == "" or #text > 2560 or text:find("%c") then return nil end
+    local cookies, seen = {}, {}
+    for item in text:gmatch("[^;]+") do
+        local name, val = item:match("^%s*([%w_%-%.]+)%s*=%s*(.-)%s*$")
+        if name and val and #val > 0 and #val <= 2048 and not val:find("[%c%s;]") then
+            if not seen[name] then
+                seen[name] = true
+                cookies[#cookies + 1] = name .. "=" .. val
+            end
+        end
+    end
+    if not seen.sessionid then return nil end
+    return table.concat(cookies, "; ")
+end
+
+local doubao_detail_url = "https://www.doubao.com/alice/commerce/sale/subscription/quota_balance/detail/?aid=1044603"
+
+local function doubao_query(key, done)
+    local cookie = doubao_cookie(key)
+    if not cookie then
+        return done(nil, "请填写豆包 Cookie（可整段粘贴，需含 sessionid=…，也可在设置中扫码登录）")
+    end
+    -- 带上浏览器身份头，避免纯 Cookie 请求被识别成脚本而触发验证。
+    local headers = { Cookie = cookie, ["Content-Type"] = "application/json",
+        ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
+        ["Accept-Language"] = "zh-CN,zh;q=0.9", Origin = "https://www.doubao.com",
+        Referer = "https://www.doubao.com/chat/",
+        ["sec-ch-ua"] = '"Google Chrome";v="147", "Chromium";v="147", "Not_A Brand";v="24"',
+        ["sec-ch-ua-mobile"] = "?0", ["sec-ch-ua-platform"] = '"Windows"' }
+    local active
+    local function read(reply, err, status)
+        local code = number(object(reply).code)
+        if status == 401 or status == 403 or code == 710012001 then
+            return done(nil, "请更新豆包 Cookie（可在设置中扫码登录）")
+        end
+        if code == 710022004 then return done(nil, "请在豆包完成验证后重试") end
+        if not reply or code ~= 0 or type(reply.data) ~= "table" then return done(nil, err or "豆包查询失败") end
+        return reply.data
+    end
+    local function with_detail(base, summary, finish)
+        active = json_call(doubao_detail_url, headers, "POST", '{"product_line":"membership"}', function(reply)
+            active = nil
+            local detail
+            if reply and number(reply.code) == 0 and type(reply.data) == "table" then
+                detail = doubao_detail_usage(reply.data, summary)
+            end
+            finish(detail or base)
+        end)
+    end
+    active = json_call(sources.doubao.url, headers, "POST", '{"product_line":"membership"}', function(...)
+        local summary = read(...)
+        if not summary then return end
+        active = nil
+        local data = doubao_usage(summary)
+        if data then return with_detail(data, summary, done) end
+        -- 部分免费账号的活动赠额只在订阅概览里；展示汇总读数时也尝试读取分项明细。
+        active = json_call("https://www.doubao.com/alice/commerce/sale/subscription/overview?aid=1044603",
+            headers, "POST", '{"product_line":""}', function(...)
+                active = nil
+                local overview = read(...)
+                if not overview then return end
+                local grants = doubao_usage(overview)
+                if grants then return with_detail(grants, overview, done) end
+                if type(overview.incentive_quota_entitlements) ~= "table" then return done(nil, "暂无读数") end
+                local empty = allowance()
+                empty.note = "暂无有效额度"
+                active = json_call(doubao_detail_url, headers, "POST", '{"product_line":"membership"}', function(reply)
+                    active = nil
+                    local detail
+                    if reply and number(reply.code) == 0 and type(reply.data) == "table" then
+                        detail = doubao_detail_usage(reply.data, overview)
+                    end
+                    done(detail or empty)
+                end)
+            end)
+    end)
+    return function() if active then active() end end
+end
+
 local function request(id, key, done, login)
+    if id == "doubao" then return doubao_query(key, done) end
+    if type(key) == "string" and key:find("sessionid=", 1, true) then return done(nil, "请选择豆包") end
     if type(key) ~= "string" or not key:match("^[!-~]+$") then return done(nil, "请检查密钥") end
     local headers = { Authorization = "Bearer " .. key }
     if id == "mimoplan" and not key:match("^tp%-") then return done(nil, "请使用 tp- 套餐密钥") end
@@ -926,7 +1157,7 @@ brand("zai", "Z.ai", aqua, { "zai-code" })
 brand("kimi", "Kimi", "#489CFF", { "kimi-code", "moonshot", "kimi-cn" })
 brand("bailian", "阿里云百炼", "#38DBE9", { "aliyun", "alibaba", "alibabacloud" })
 brand("qwen", "通义千问", "#9282FE", { "qwen-code" })
-brand("doubao", "豆包", "#609DFF")
+brand("doubao", "豆包", "#609DFF", { "doubao-work" })
 brand("codebuddy", "CodeBuddy", "#9482FF", { "codebuddy-cn", "codebuddy-global" })
 brand("hunyuan", "混元", "#47C1FF")
 brand("siliconcloud", "硅基流动", "#A382FF", { "siliconflow" })
@@ -946,8 +1177,8 @@ local function provider_name(id)
 end
 -- 同品牌的按量钱包和编程套餐可能是两份额度，区服明确时也只互斥对应区服。
 local equivalent = { agy = "agy", codex = "codex", claude = "claude", kiro = "kiro", workbuddy = "workbuddy",
-    deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm" }
-local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl" }
+    deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm", doubao = "doubao" }
+local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl", "doubao" }
 local function muted(settings, provider)
     for _, name in ipairs(object(settings.muted)) do if name == provider then return true end end
 end
@@ -1063,7 +1294,7 @@ local function scan(id)
     local job
     if id == "codex" or id == "claude" or id == "agy" then job = quota.tokens(id) end
     -- 进入详情后旧分页器已销毁，不能复用上次返回时的标识。
-    act:set { focus = id, offset = 1, return_id = false, pager = false, scanning = job ~= nil, stats = false }
+    act:set { focus = id, offset = 1, doubao_group = false, return_id = false, pager = false, scanning = job ~= nil, stats = false }
     if not job then return end
     cancel_scan = poll_job(job, function(stats)
         cancel_scan = nil
@@ -1076,7 +1307,7 @@ local function countdown(w, now, key)
     -- 满额且没有启动重置窗口时，无需等待；已用过但缺少时间的窗口仍是未知。
     local label
     if not s and w.expires then label = os.date("%m/%d 到期", w.expires)
-    elseif not s then label = w.left == 1 and not w.external and "无需重置" or "重置时间未知"
+    elseif not s then label = w.unknown or (w.left == 1 and not w.external and "无需重置" or "重置时间未知")
     elseif s <= 0 then label = "等待重置"
     elseif s >= 86400 then
         label = string.format("%d天 %02d:%02d 后重置", s / 86400, s / 3600 % 24, s / 60 % 60)
@@ -1209,8 +1440,96 @@ local function tokens(s)
         ui.spacer(0), note and text(note, "caption", color.secondary) }
 end
 
+local function points_text(value)
+    local n = number(value) or 0
+    local s = string.format("%d", math.floor(n + 0.5))
+    local r = s:reverse():gsub("(%d%d%d)", "%1,")
+    r = r:reverse()
+    if r:sub(1, 1) == "," then r = r:sub(2) end
+    return r
+end
+
+-- 豆包额度按官方「可用额度 → 套餐 / 创作 / 赠送 → 具体条目」三级展开。
+local function doubao_usage_detail(row, data, src, s)
+    local group
+    for _, g in ipairs(data.groups or {}) do
+        if s.doubao_group == g.title then group = g break end
+    end
+    local back = ui.button(ui.symbol("ChevronLeft"), function()
+        if group then
+            act:set { doubao_group = false, offset = 1 }
+        else
+            stop_scan()
+            act:set { focus = false, return_id = row.id, offset = 1, doubao_group = false, stats = false, scanning = false }
+        end
+    end, { key = "back:" .. row.id, accessible_name = group and "返回分类" or "返回订阅", frame = { w = 38, h = 38 } })
+    local title, info
+    if group then
+        title = src.name .. " · " .. group.title
+        info = string.format("剩余 %s / %s 积分 · 共 %d 项",
+            points_text(group.remaining), points_text(group.total), #group.items)
+    else
+        local total_remaining = data.low and data.low.points or 0
+        title = data.plan and src.name .. " · " .. data.plan or src.name
+        info = string.format("可用 %s / %s 积分 · 共 %d 类",
+            points_text(total_remaining), points_text(data.total or 0), #(data.groups or {}))
+    end
+    local center = ui.hstack { spacing = 10, logo(row.id, 32), p.titles(title, info) }
+    local lines = { spacing = 8, align = "start" }
+    if not group then
+        for _, g in ipairs(data.groups or {}) do
+            local tint = window_tint(row, g.window or { left = g.left or 0 })
+            lines[#lines + 1] = ui.button(ui.hstack {
+                spacing = 8, padding = { x = 14 }, frame = { w = "fill" },
+                ui.text(g.title, { style = "title", frame = { w = "fill" } }),
+                text("剩余 " .. points_text(g.remaining), "subtitle", tint),
+                text("共 " .. #g.items .. " 项", "caption", color.secondary),
+                ui.symbol("ChevronRight", { size = 13, color = color.secondary, shrink = false }),
+            }, function() act:set { doubao_group = g.title, offset = 1 } end,
+                { key = "dgroup:" .. row.id .. ":" .. tostring(g.category or g.title), frame = { w = "fill" },
+                    accessible_name = "查看" .. g.title .. "明细" })
+        end
+    else
+        local tint = window_tint(row, group.window or { left = group.left or 0 })
+        lines[#lines + 1] = ui.hstack { spacing = 10, padding = { x = 14 },
+            text("已用 " .. points_text(group.used), "caption", color.secondary),
+            text("总量 " .. points_text(group.total), "caption", color.secondary),
+            text("剩余 " .. points_text(group.remaining), "subtitle", tint),
+        }
+        local start = math.max(1, math.min(tonumber(s.offset) or 1, #group.items))
+        if start > #group.items then start = 1 end
+        for i = start, math.min(start + 2, #group.items) do
+            local item = group.items[i]
+            local item_tint = window_tint(row, item)
+            local when = item.reset and (os.date("%m/%d %H:%M", item.reset) .. " 刷新")
+                or item.expires and (os.date("%m/%d %H:%M", item.expires) .. " 到期")
+                or item.unknown or ""
+            lines[#lines + 1] = ui.vstack { align = "start", spacing = 1, frame = { w = "fill" }, padding = { x = 14 },
+                ui.hstack { spacing = 6, frame = { w = "fill" },
+                    ui.text(item.label, { style = "label", frame = { w = "fill" } }),
+                    text("剩余 " .. points_text(item.points), "subtitle", item_tint),
+                    when ~= "" and text(when, "caption", color.secondary) or nil,
+                },
+                text(string.format("已用 %s · 总量 %s · 剩余 %s",
+                    points_text(item.used), points_text(item.total), points_text(item.points)), "caption", color.secondary),
+            }
+        end
+        if #group.items > 3 then
+            local page = math.floor((start - 1) / 3) + 1
+            local pages = math.ceil(#group.items / 3)
+            lines[#lines + 1] = ui.button(text(string.format("更多明细 %d/%d ›", page, pages), "caption"), function()
+                act:set { offset = start + 3 <= #group.items and start + 3 or 1 }
+            end, { key = "dgroup-more:" .. row.id, accessible_name = "查看更多明细" })
+        end
+    end
+    return back, center, ui.vstack(lines)
+end
+
 local function detail(row, s)
     local data, src = row.data, sources[row.id]
+    if data.groups and #data.groups > 0 then
+        return doubao_usage_detail(row, data, src, s)
+    end
     local back = ui.button(ui.symbol("ChevronLeft"), function()
         stop_scan()
         -- 右卡可能换搭档甚至跨组，返回时跟随账号而不是打开详情时的页键。
@@ -1242,16 +1561,17 @@ local function detail(row, s)
             local name = w.model and w.model .. " · " .. w.label or w.label
             local value = w.points and string.format("%g 积分 · %s", w.points, percent(w)) or percent(w)
             local reset = w.reset and os.date("%m/%d %H:%M", w.reset) .. " 重置"
-                or w.expires and os.date("%m/%d %H:%M", w.expires) .. " 到期" or "重置时间未知"
+                or w.expires and os.date("%m/%d %H:%M", w.expires) .. " 到期" or w.unknown or "重置时间未知"
             lines[#lines + 1] = ui.hstack { spacing = 8,
                 ui.text(name, { style = "label", frame = { w = "fill" } }),
                 text(value, "subtitle", window_tint(row, w)), text(reset, "caption", color.secondary) }
         end
         if #data.windows > 3 then
-            lines[#lines + 1] = ui.button(text("查看更多周期", "caption"), function()
+            local more = data.groups and "查看更多明细" or "查看更多周期"
+            lines[#lines + 1] = ui.button(text(more, "caption"), function()
                 act:set { offset = start + 3 <= #data.windows and start + 3 or 1 }
-            end, { key = "more:" .. row.id, accessible_name = "查看更多周期" })
-        elseif src.cache and data.main[1] and data.main[1].points then
+            end, { key = "more:" .. row.id, accessible_name = more })
+        elseif src.cache and data.main[1] and data.main[1].points and (data.main[1].expiring or data.main[1].kept) then
             local w = data.main[1]
             local expiry = w.expires and os.date("%m/%d %H:%M", w.expires) or "未知"
             lines[#lines + 1] = text("最近到期 " .. (w.expiring or "未知") .. " · " .. expiry ..
@@ -1703,7 +2023,8 @@ local accounts = f.entities {
             -- 已保存的密钥绑定原平台，防止改选平台后把旧密钥发到别处。
             f.select("platform", "平台", { options = choices, default = "deepseek",
                 disabled_when = function(v) return v.key ~= nil end }),
-            f.secret("key", "API Key 或 TRAE 授权令牌", { required = true, placeholder = "粘贴密钥或令牌" }),
+            f.secret("key", "API Key、TRAE 令牌或豆包 Cookie", { required = true,
+                placeholder = "豆包可粘贴整段 Cookie（含 sessionid=…），其他平台填密钥或令牌" }),
             f.text("alias", "账号备注（选填）", { placeholder = "例如：工作、个人；同平台留空自动编号" }),
         },
         validate = function(v)
@@ -1880,6 +2201,966 @@ local function workbuddy_login(enabled)
     children[#children + 1] = prefs.action_group { actions = { action } }
     -- 详情节点由宿主提供展开/收起箭头，状态说明和操作按钮一并折叠。
     return prefs.detail { title = "WorkBuddy 官网登录", description = description, children = children }
+end
+
+-- 豆包扫码登录：走豆包网页端 passport 二维码流程，成功后把 Cookie 写入账户密钥槽。
+local dlogin, doubao_ctx
+local doubao_web_cancel_helper
+local doubao_web_start
+local doubao_passport_origin = "https://accounts.doubao.com"
+local doubao_www_origin = "https://www.doubao.com"
+local doubao_passport_aid = 497858
+local doubao_browser_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+local doubao_b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local doubao_b64_lookup
+local doubao_cookie_order = { "sessionid", "sessionid_ss", "sid_tt", "uid_tt", "uid_tt_ss", "sid_guard",
+    "ttwid", "odin_tt", "passport_csrf_token", "passport_csrf_token_default", "s_v_web_id", "msToken",
+    "login_time", "session_tlb_tag", "tea_store", "webid" }
+
+local function doubao_base64_decode(input)
+    if type(input) ~= "string" then return end
+    if not doubao_b64_lookup then
+        doubao_b64_lookup = {}
+        for i = 1, #doubao_b64_alphabet do
+            doubao_b64_lookup[doubao_b64_alphabet:sub(i, i)] = i - 1
+        end
+    end
+    local clean = input:gsub("%s+", "")
+    if clean == "" or #clean % 4 ~= 0 or clean:find("[^%w%+/=]") then return end
+    local out = {}
+    for i = 1, #clean, 4 do
+        local a, b, c, d = clean:sub(i, i), clean:sub(i + 1, i + 1), clean:sub(i + 2, i + 2), clean:sub(i + 3, i + 3)
+        local n1, n2 = doubao_b64_lookup[a], doubao_b64_lookup[b]
+        local n3 = c == "=" and 0 or doubao_b64_lookup[c]
+        local n4 = d == "=" and 0 or doubao_b64_lookup[d]
+        if not n1 or not n2 or not n3 or not n4 then return end
+        out[#out + 1] = string.char(math.floor(n1 * 4 + n2 / 16))
+        if c ~= "=" then out[#out + 1] = string.char(math.floor((n2 % 16) * 16 + n3 / 4)) end
+        if d ~= "=" then out[#out + 1] = string.char(math.floor((n3 % 4) * 64 + n4)) end
+    end
+    return table.concat(out)
+end
+
+local function doubao_jar_apply(jar, set_cookies)
+    if type(set_cookies) == "string" then set_cookies = { set_cookies } end
+    if type(set_cookies) ~= "table" then return end
+    for _, raw in ipairs(set_cookies) do
+        if type(raw) == "string" then
+            local pair = raw:match("^%s*([^;]+)")
+            local name, value
+            if pair then name, value = pair:match("^%s*([%w_%-%.]+)%s*=%s*(.-)%s*$") end
+            if name and value then
+                local lower = raw:lower()
+                local age = lower:match("max%-age%s*=%s*(%-?%d+)")
+                local expired = value == "" or (age and tonumber(age) <= 0)
+                    or lower:find("expires%s*=%s*thu, 01 jan 1970", 1, true) ~= nil
+                if expired then jar[name] = nil
+                elseif #value <= 2048 and not value:find("[%c%s;]") then jar[name] = value end
+            end
+        end
+    end
+end
+
+local function doubao_cookie_pairs(jar)
+    local parts, seen, rest = {}, {}, {}
+    for _, name in ipairs(doubao_cookie_order) do
+        local value = jar[name]
+        if type(value) == "string" and value ~= "" and not seen[name] then
+            seen[name] = true
+            parts[#parts + 1] = name .. "=" .. value
+        end
+    end
+    for name, value in pairs(jar) do
+        if not seen[name] and type(value) == "string" and value ~= "" then rest[#rest + 1] = name end
+    end
+    table.sort(rest)
+    for _, name in ipairs(rest) do parts[#parts + 1] = name .. "=" .. jar[name] end
+    return table.concat(parts, "; ")
+end
+
+local function doubao_header_value(reply, wanted)
+    local headers = type(reply) == "table" and reply.headers
+    if type(headers) ~= "table" then return end
+    for name, value in pairs(headers) do
+        if type(name) == "string" and name:lower() == wanted then
+            if type(value) == "table" then return value[1] end
+            if type(value) == "string" then return value end
+        end
+    end
+end
+
+local function doubao_redirect_url(current, location)
+    if type(location) ~= "string" then return end
+    location = location:match("^%s*(.-)%s*$")
+    if location == "" then return end
+    local url = location
+    if location:sub(1, 2) == "//" then
+        url = "https:" .. location
+    elseif location:sub(1, 1) == "/" then
+        local origin = current:match("^(https://[^/]+)")
+        url = origin and origin .. location or nil
+    elseif not location:match("^https://") then
+        local base = current:match("^(https://[^/]+/[^?]*/)")
+        url = base and base .. location or nil
+    end
+    if not url or #url > 4096 or url:find("[%c%s]") or not url:match("^https://") then return end
+    return url
+end
+
+local function doubao_host_ok(url)
+    local host = type(url) == "string" and url:match("^https://([^/:]+)")
+    return host ~= nil and (host == "doubao.com" or host:match("%.doubao%.com$") ~= nil)
+end
+
+local function doubao_login_active(s)
+    return dlogin == s and session ~= nil and session:is_open() and doubao_ctx ~= nil
+end
+
+local function doubao_login_update()
+    if session and session:is_open() then session:set {} end
+end
+
+local function doubao_login_stop_timers(s)
+    if s.timer then pcall(s.timer.cancel, s.timer); s.timer = nil end
+    if s.tick then pcall(s.tick.cancel, s.tick); s.tick = nil end
+    if s.request_cancel then pcall(s.request_cancel); s.request_cancel = nil end
+end
+
+local function doubao_login_fail(s, stage, message)
+    if dlogin ~= s then return end
+    doubao_login_stop_timers(s)
+    s.stage, s.message, s.qr_png, s.token = stage or "error", message, nil, nil
+    doubao_login_update()
+end
+
+local function doubao_login_cancel()
+    if dlogin then
+        if doubao_web_cancel_helper then doubao_web_cancel_helper(dlogin) end
+        doubao_login_stop_timers(dlogin)
+    end
+    dlogin = nil
+    doubao_login_update()
+end
+
+local function doubao_login_close()
+    if dlogin then
+        if doubao_web_cancel_helper then doubao_web_cancel_helper(dlogin) end
+        doubao_login_stop_timers(dlogin)
+    end
+    dlogin, doubao_ctx = nil, nil
+end
+
+local doubao_trace_seq = 0
+local function doubao_login_trace_id()
+    doubao_trace_seq = doubao_trace_seq + 1
+    local seed = (os.time() % 0x7fffffff) * 131 + math.floor((os.clock() % 1000) * 997)
+        + math.random(0, 0xfffff) + doubao_trace_seq * 2654435
+    return string.format("%08x", math.floor(seed) % 0x100000000)
+end
+
+local function doubao_passport_query(s)
+    if type(s.trace) ~= "string" or s.trace == "" then return "" end
+    return "&biz_trace_id=" .. s.trace
+        .. "&passport_jssdk_version=4.4.6&passport_jssdk_type=normal&is_from_ttaccountsdk=1"
+        .. "&language=zh&account_app_language=zh-CN&multi_login=1&account_sdk_source=web"
+end
+
+local function doubao_login_headers(s, extra)
+    local headers = {
+        ["User-Agent"] = doubao_browser_ua,
+        Accept = "application/json, text/plain, */*",
+        ["Accept-Language"] = "zh-CN,zh;q=0.9",
+        ["Content-Type"] = "application/json",
+        Referer = "https://www.doubao.com/",
+        ["sec-ch-ua"] = '"Google Chrome";v="147", "Chromium";v="147", "Not_A Brand";v="24"',
+        ["sec-ch-ua-mobile"] = "?0", ["sec-ch-ua-platform"] = '"Windows"',
+    }
+    if s.trace then
+        s.jar.biz_trace_id = s.trace
+        headers["x-tt-passport-trace-id"] = s.trace
+    end
+    local cookie = doubao_cookie_pairs(s.jar)
+    if cookie ~= "" then headers.Cookie = cookie end
+    -- 官方 SDK 每次请求都从 Cookie 读取最新的 csrf token；扫码后服务端可能轮换它。
+    local csrf = s.jar.passport_csrf_token or s.jar.passport_csrf_token_default or s.csrf
+    if csrf then headers["x-tt-passport-csrf-token"] = csrf end
+    for k, v in pairs(extra or {}) do headers[k] = v end
+    return headers
+end
+
+local function doubao_login_request(s, url, extra, done)
+    if not doubao_login_active(s) then return end
+    local opts = {
+        url = url, headers = doubao_login_headers(s, extra), method = "GET",
+        follow_redirects = false, timeout_ms = 10000, connect_timeout_ms = 4000, accept_encoding = "",
+    }
+    local proxy = quota.system_proxy()
+    if proxy ~= "" then opts.proxy = proxy end
+    local cancel
+    local function launch()
+        if not doubao_login_active(s) then return end
+        local function finish(reply, err)
+            if not doubao_login_active(s) then return end
+            s.request_cancel = nil
+            if not reply and opts.proxy and opts.proxy ~= "" then
+                opts.proxy = nil
+                return launch()
+            end
+            if not reply then return done(nil, err == "timeout" and "timeout" or "network") end
+            doubao_jar_apply(s.jar, reply.set_cookies)
+            done(reply)
+        end
+        local launched, handle = pcall(http.request_async, opts, finish)
+        if launched and handle then
+            cancel = handle
+            s.request_cancel = function() if cancel then cancel() end end
+        else
+            finish(nil)
+        end
+    end
+    launch()
+end
+
+local function doubao_login_json(reply)
+    if type(reply) ~= "table" or reply.status ~= 200 or type(reply.body) ~= "string" then return end
+    local ok, body = pcall(json.decode, reply.body)
+    if ok and type(body) == "table" then return body end
+end
+
+local function doubao_login_fail_network(s, message)
+    doubao_login_fail(s, "error", message)
+end
+
+local function doubao_login_log(text)
+    pcall(island.log.warn, "[doubao-qr] " .. tostring(text))
+end
+
+local function doubao_login_brief(value, limit)
+    if type(value) ~= "string" then return "" end
+    local text = value:gsub("[%c]+", " "):gsub("%s+", " ")
+    limit = limit or 160
+    if #text > limit then
+        local cut = limit
+        while cut > 0 and cut < #text do
+            local next_byte = text:byte(cut + 1)
+            if next_byte < 0x80 or next_byte >= 0xC0 then break end
+            cut = cut - 1
+        end
+        text = text:sub(1, cut) .. "…"
+    end
+    return text
+end
+
+local doubao_login_poll
+local function doubao_login_schedule_poll(s)
+    if not doubao_login_active(s) then return end
+    if s.timer then pcall(s.timer.cancel, s.timer); s.timer = nil end
+    s.timer = island.after(1500, function()
+        s.timer = nil
+        if dlogin == s then doubao_login_poll(s) end
+    end)
+end
+
+local function doubao_login_store(s)
+    local has_session = type(s.jar.sessionid) == "string" and s.jar.sessionid ~= ""
+        or type(s.jar.sessionid_ss) == "string" and s.jar.sessionid_ss ~= ""
+    if not has_session then
+        doubao_login_log("store missing sessionid; cookie names=" .. (function()
+            local names = {}
+            for name in pairs(s.jar) do names[#names + 1] = name end
+            table.sort(names)
+            return table.concat(names, ",")
+        end)())
+        return doubao_login_fail(s, "error", "登录确认成功，但未获取到会话凭据，请刷新二维码后重试。")
+    end
+    local cookie = doubao_cookie(doubao_cookie_pairs(s.jar))
+    if not cookie then
+        return doubao_login_fail(s, "error", "登录成功但未获取到有效豆包凭据，请重新扫码。")
+    end
+    local ctx = doubao_ctx
+    if not ctx or not session or not session:is_open() then
+        return doubao_login_fail(s, "error", "设置窗口已关闭，请重新扫码登录。")
+    end
+    local list, owned = {}, {}
+    for _, raw in ipairs(object(ctx.settings.wallets)) do
+        local a = {}
+        for k, v in pairs(raw) do a[k] = v end
+        list[#list + 1] = a
+        if a.platform == "doubao" then owned[#owned + 1] = a end
+    end
+    local target, slot, updated_existing
+    if #owned == 1 and type(owned[1].key) == "string" and owned[1].key ~= "" then
+        target, slot, updated_existing = owned[1], owned[1].key, true
+        target.enabled = true
+    else
+        slot = "forms." .. ctx.new_id()
+        target = { id = ctx.new_id(), platform = "doubao", key = slot, enabled = true, alias = "" }
+        list[#list + 1] = target
+    end
+    local committed = pcall(ctx.config.commit, { settings = { wallets = list }, secrets = { [slot] = cookie } })
+    if not committed then
+        return doubao_login_fail(s, "error", "保存登录凭据失败，请重试或检查 Windows 凭据管理器。")
+    end
+    -- 设置页默认会关闭“新添加的直连账号”；扫码后应立即生效，再显式打开一次。
+    local current, again, need = object(ctx.settings.wallets), {}, false
+    for i, raw in ipairs(current) do
+        local a = {}
+        for k, v in pairs(raw) do a[k] = v end
+        if a.id == target.id and a.enabled ~= true then a.enabled, need = true, true end
+        again[i] = a
+    end
+    if need then pcall(ctx.config.commit, { settings = { wallets = again } }) end
+    doubao_login_stop_timers(s)
+    s.stage = "done"
+    s.message = updated_existing and "已更新豆包账号，凭据加密保存在本机。" or "已添加豆包账号，凭据加密保存在本机。"
+    s.qr_png, s.token = nil, nil
+    apply_settings()
+    doubao_login_update()
+end
+
+local function doubao_login_finish(s, redirect)
+    local first
+    if type(redirect) == "string" and redirect ~= "" then
+        first = doubao_redirect_url(doubao_passport_origin .. "/", redirect)
+        if not first or not doubao_host_ok(first) then
+            doubao_login_log("finish bad redirect host=" .. tostring(first and first:match("^https://([^/]+)") or "?"))
+            return doubao_login_fail(s, "error", "登录跳转地址异常，请刷新二维码后重试。")
+        end
+    else
+        doubao_login_log("finish confirmed without redirect_url; refreshing homepage for cookies")
+    end
+    local hops = 0
+    local function after_cookies()
+        if not doubao_login_active(s) then return end
+        doubao_login_store(s)
+    end
+    if not first then
+        return doubao_login_request(s, doubao_www_origin .. "/", nil, function(reply)
+            if not doubao_login_active(s) then return end
+            after_cookies()
+        end)
+    end
+    local function step(url)
+        if not doubao_login_active(s) then return end
+        hops = hops + 1
+        if hops > 10 then
+            return doubao_login_fail(s, "error", "登录跳转次数过多，请刷新二维码后重试。")
+        end
+        doubao_login_request(s, url, nil, function(reply, err)
+            if not doubao_login_active(s) then return end
+            if not reply then
+                return doubao_login_fail(s, "error", err == "timeout" and "完成登录超时，请刷新二维码后重试。" or "完成登录失败，请刷新二维码后重试。")
+            end
+            local location = doubao_header_value(reply, "location")
+            doubao_login_log("finish hop=" .. tostring(hops) .. " status=" .. tostring(reply.status)
+                .. " location=" .. tostring(type(location) == "string" and #location > 0) .. " sessionid=" .. tostring(s.jar.sessionid ~= nil))
+            if reply.status >= 300 and reply.status < 400 and location then
+                local next_url = doubao_redirect_url(url, location)
+                if not next_url or not doubao_host_ok(next_url) then
+                    return doubao_login_fail(s, "error", "登录跳转地址异常，请刷新二维码后重试。")
+                end
+                return step(next_url)
+            end
+            after_cookies()
+        end)
+    end
+    step(first)
+end
+
+doubao_login_poll = function(s)
+    if not doubao_login_active(s) or (s.stage ~= "wait" and s.stage ~= "scanned") then return end
+    if os.time() >= (s.expire_at or 0) then
+        return doubao_login_fail(s, "expired", "二维码已过期，请刷新二维码。")
+    end
+    local token = s.token
+    if type(token) ~= "string" or not token:match("^[%w_%-]+$") then
+        return doubao_login_fail(s, "error", "二维码状态异常，请刷新二维码。")
+    end
+    local url = doubao_passport_origin .. "/passport/web/check_qrconnect/?next=https%3A%2F%2Fwww.doubao.com&token="
+        .. token .. "&aid=" .. doubao_passport_aid .. doubao_passport_query(s)
+    doubao_login_request(s, url, nil, function(reply, err)
+        if not doubao_login_active(s) then return end
+        if not reply then
+            doubao_login_log("poll network err=" .. tostring(err) .. " try=" .. tostring((s.errors or 0) + 1))
+            s.errors = (s.errors or 0) + 1
+            if s.errors >= 3 then
+                return doubao_login_fail(s, "error", err == "timeout" and "扫码状态查询超时，请刷新二维码后重试。" or "网络异常，请刷新二维码后重试。")
+            end
+            return doubao_login_schedule_poll(s)
+        end
+        local body = doubao_login_json(reply)
+        local data = body and object(body.data)
+        local code = number(data and data.error_code)
+        if code == nil and body then code = number(body.error_code) end
+        local message = body and type(body.message) == "string" and body.message or ""
+        local description = type(data and data.description) == "string" and data.description
+            or type(body and body.description) == "string" and body.description
+            or message
+        if not data or code and code ~= 0 or (message ~= "" and message ~= "success") then
+            local lower = tostring(description):lower()
+            doubao_login_log(string.format("poll bad reply status=%s json=%s code=%s message=%s desc=%s len=%s csrf=%s",
+                tostring(reply.status), tostring(body ~= nil), tostring(code), doubao_login_brief(message, 80),
+                doubao_login_brief(description, 160), tostring(type(reply.body) == "string" and #reply.body or 0),
+                tostring((s.jar.passport_csrf_token or s.jar.passport_csrf_token_default or s.csrf) == s.csrf)))
+            if not body then
+                doubao_login_log("poll non-json body=" .. doubao_login_brief(reply.body, 160))
+            else
+                doubao_login_log("poll bad body=" .. doubao_login_brief(reply.body, 200))
+            end
+            if lower:find("过期", 1, true) or lower:find("失效", 1, true) or lower:find("expired", 1, true) then
+                return doubao_login_fail(s, "expired", "二维码已过期，请刷新二维码。")
+            end
+            if code == 2035 then
+                return doubao_login_fail(s, "error", "登录会话已失效，请刷新二维码后重试。")
+            end
+            s.errors = (s.errors or 0) + 1
+            if s.errors >= 3 then
+                local suffix = code and code ~= 0 and ("（错误码 " .. tostring(code) .. "）") or ""
+                return doubao_login_fail(s, "error", "查询扫码状态失败" .. suffix .. "，请刷新二维码后重试。")
+            end
+            return doubao_login_schedule_poll(s)
+        end
+        s.errors = 0
+        local status = type(data.status) == "string" and data.status or ""
+        if status ~= "new" then
+            local names = {}
+            if type(reply.set_cookies) == "table" then
+                for _, raw in ipairs(reply.set_cookies) do
+                    local name = type(raw) == "string" and raw:match("^%s*([%w_%-%.]+)=")
+                    if name then names[#names + 1] = name end
+                end
+            end
+            doubao_login_log("poll status=" .. status .. " redirect=" .. tostring(type(data.redirect_url) == "string" and #data.redirect_url > 0)
+                .. " set=" .. table.concat(names, ","))
+        end
+        if status == "confirmed" then
+            local redirect = type(data.redirect_url) == "string" and data.redirect_url or ""
+            s.stage = "confirming"
+            doubao_login_update()
+            return doubao_login_finish(s, redirect)
+        elseif status == "expired" then
+            return doubao_login_fail(s, "expired", "二维码已过期，请刷新二维码。")
+        elseif status == "canceled" or status == "cancelled" then
+            return doubao_login_fail(s, "error", "已取消扫码登录，请刷新二维码后重试。")
+        elseif status == "scanned" then
+            local has_session = type(s.jar.sessionid) == "string" and s.jar.sessionid ~= ""
+                or type(s.jar.sessionid_ss) == "string" and s.jar.sessionid_ss ~= ""
+            if has_session then
+                doubao_login_log("scanned response already carries sessionid; storing")
+                s.stage = "confirming"
+                doubao_login_update()
+                return doubao_login_store(s)
+            end
+            if s.stage ~= "scanned" then s.stage = "scanned"; doubao_login_update() end
+        elseif status == "new" then
+            if s.stage ~= "wait" then s.stage = "wait"; doubao_login_update() end
+        end
+        doubao_login_schedule_poll(s)
+    end)
+end
+
+local function doubao_login_tick(s)
+    if not doubao_login_active(s) then return end
+    local stage = s.stage
+    if stage == "wait" or stage == "scanned" or stage == "confirming" then
+        if os.time() >= (s.expire_at or 0) then
+            return doubao_login_fail(s, "expired", "二维码已过期，请刷新二维码。")
+        end
+        doubao_login_update()
+    end
+end
+
+local function doubao_login_fetch(s)
+    doubao_login_request(s, doubao_www_origin .. "/", nil, function(reply, err)
+        if not doubao_login_active(s) then return end
+        if not reply then
+            return doubao_login_fail_network(s, err == "timeout" and "连接豆包超时，请稍后重试。" or "无法连接豆包，请检查网络后重试。")
+        end
+        doubao_login_request(s, doubao_passport_origin .. "/passport/safe/csrf_token/?aid=" .. doubao_passport_aid,
+            nil, function(reply2, err2)
+                if not doubao_login_active(s) then return end
+                if not reply2 then
+                    return doubao_login_fail_network(s, err2 == "timeout" and "连接豆包超时，请稍后重试。" or "无法连接豆包，请检查网络后重试。")
+                end
+                local body = doubao_login_json(reply2)
+                local token = body and object(body.data).passport_csrf_token or s.jar.passport_csrf_token
+                if type(token) ~= "string" or #token > 256 or not token:match("^[%w_%-]+$") then
+                    return doubao_login_fail(s, "error", "获取豆包登录参数失败，请稍后重试。")
+                end
+                s.csrf = token
+                doubao_login_request(s,
+                    doubao_passport_origin .. "/passport/web/get_qrcode/?next=https%3A%2F%2Fwww.doubao.com&aid="
+                        .. doubao_passport_aid .. doubao_passport_query(s),
+                    nil, function(reply3, err3)
+                        if not doubao_login_active(s) then return end
+                        if not reply3 then
+                            return doubao_login_fail_network(s, err3 == "timeout" and "获取二维码超时，请重试。" or "获取二维码失败，请检查网络后重试。")
+                        end
+                        local qbody = doubao_login_json(reply3)
+                        local data = qbody and object(qbody.data)
+                        local code = number(data and data.error_code)
+                        local qr_token = data and data.token
+                        if not data or code and code ~= 0 or type(qr_token) ~= "string"
+                            or #qr_token > 256 or not qr_token:match("^[%w_%-]+$") then
+                            return doubao_login_fail(s, "error", "获取二维码失败，请稍后重试。")
+                        end
+                        local png
+                        if type(data.qrcode) == "string" then
+                            local encoded = data.qrcode:match("^data:image/png;base64,(.+)$")
+                            if encoded then
+                                local bytes = doubao_base64_decode(encoded)
+                                if bytes and bytes:sub(1, 4) == "\137PNG" then png = bytes end
+                            end
+                        end
+                        if not png then
+                            return doubao_login_fail(s, "error", "获取二维码失败，请稍后重试。")
+                        end
+                        -- 服务端 copywriting 目前误写为「抖音 APP」，实测必须用豆包 App 扫码；
+                        -- 登录提示统一以豆包 App 为准，不再按文案改成抖音。
+                        local guide, app_hint = nil, "豆包 App"
+                        if type(data.copywriting) == "string" and #data.copywriting <= 4096 then
+                            local ok, copy = pcall(json.decode, data.copywriting)
+                            if ok and type(copy) == "table" then
+                                local title = type(copy.title) == "string" and copy.title or ""
+                                local desc = type(copy.desc) == "string" and copy.desc or ""
+                                desc = desc:gsub("%[color=[^%]]*%]", ""):gsub("%[/%]", ""):gsub("抖音", "豆包")
+                                guide = desc ~= "" and desc or (title ~= "" and title or nil)
+                            end
+                        end
+                        s.guide, s.app_hint = guide, app_hint
+                        local now = os.time()
+                        local expire = epoch(data.expire_time) or (now + 60)
+                        if expire <= now + 2 then expire = now + 60 end
+                        if expire > now + 600 then expire = now + 600 end
+                        s.qr_png, s.token, s.errors = png, qr_token, 0
+                        s.expire_at, s.total = expire, math.max(1, expire - now)
+                        doubao_login_log("qr ready expire_in=" .. tostring(s.total) .. " app=" .. app_hint
+                            .. " guide=" .. doubao_login_brief(s.guide, 120))
+                        s.stage = "wait"
+                        s.timer = island.after(1500, function()
+                            s.timer = nil
+                            if dlogin == s then doubao_login_poll(s) end
+                        end)
+                        s.tick = island.every(1000, function()
+                            if dlogin == s then doubao_login_tick(s) end
+                        end)
+                        doubao_login_update()
+                    end)
+            end)
+    end)
+end
+
+local function doubao_login_start()
+    if not session or not session:is_open() or not doubao_ctx then return end
+    if dlogin then
+        if doubao_web_cancel_helper then doubao_web_cancel_helper(dlogin) end
+        doubao_login_stop_timers(dlogin)
+    end
+    local s = { stage = "loading", jar = {}, trace = doubao_login_trace_id(), message = "正在获取二维码…" }
+    dlogin = s
+    doubao_login_update()
+    doubao_login_fetch(s)
+end
+
+-- ------------------------------------------------ 浏览器授权登录（类似 WorkBuddy 官网授权）
+-- 由 PowerShell 启动一个独立的 Edge/Chrome 授权窗口，通过 DevTools 协议等待用户
+-- 在官网完成登录（豆包 App 扫码、手机号等都可以），拿到 sessionid 后自动写入凭据。
+do
+local auth = {}
+auth.dir = (os.getenv("LOCALAPPDATA") or ((os.getenv("USERPROFILE") or ".") .. "\\AppData\\Local")) .. "\\IslandQuotaAuth"
+auth.script = auth.dir .. "\\doubao-auth.ps1"
+auth.profile = auth.dir .. "\\profile"
+auth.port = 9334
+auth.ps1 = [==[
+param(
+  [int]$Port = 9334,
+  [string]$ProfileDir,
+  [string]$ResultFile,
+  [string]$StatusFile,
+  [string]$CancelFile,
+  [int]$TimeoutSec = 600,
+  [switch]$Headless
+)
+$ErrorActionPreference = 'Stop'
+function Write-Status([string]$state, [string]$message) {
+  try {
+    $json = @{ state = $state; message = $message; at = [DateTimeOffset]::Now.ToUnixTimeSeconds() } | ConvertTo-Json -Compress
+    $tmp = "$StatusFile.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $StatusFile -Force
+  } catch {}
+}
+function Write-Result($obj) {
+  try {
+    $json = $obj | ConvertTo-Json -Compress
+    $tmp = "$ResultFile.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $ResultFile -Force
+  } catch {}
+}
+function Find-Browser {
+  $c = @(
+    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+  )
+  foreach ($p in $c) { if ($p -and (Test-Path -LiteralPath $p)) { return $p } }
+  return $null
+}
+function Receive-Cdp($ws) {
+  $buf = New-Object byte[] 131072
+  $sb = New-Object Text.StringBuilder
+  do {
+    $seg = New-Object 'System.ArraySegment[byte]' -ArgumentList @(,$buf)
+    $res = $ws.ReceiveAsync($seg, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+    if ($res.MessageType -eq [System.Net.WebSockets.WebSocketMessageType]::Close) { return $null }
+    [void]$sb.Append([Text.Encoding]::UTF8.GetString($buf, 0, $res.Count))
+  } while (-not $res.EndOfMessage)
+  return $sb.ToString()
+}
+function Send-Cdp($ws, $id, $method, $params) {
+  $msg = @{ id = $id; method = $method; params = $params } | ConvertTo-Json -Depth 8 -Compress
+  $bytes = [Text.Encoding]::UTF8.GetBytes($msg)
+  $seg = New-Object 'System.ArraySegment[byte]' -ArgumentList @(,$bytes)
+  [void]$ws.SendAsync($seg, [System.Net.WebSockets.WebSocketMessageType]::Text, $true, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+}
+$script:respId = 0
+function Invoke-Cdp($ws, [string]$method, $params) {
+  $script:respId++
+  $want = $script:respId
+  Send-Cdp $ws $want $method $params
+  while ($true) {
+    $raw = Receive-Cdp $ws
+    if ($null -eq $raw) { throw 'CDP 连接已断开' }
+    $obj = $raw | ConvertFrom-Json
+    if ($obj.id -eq $want) { return $obj }
+  }
+}
+$ws = $null
+$final = $false
+try {
+  $browser = Find-Browser
+  if (-not $browser) { Write-Result @{ ok = $false; error = 'no_browser' }; Write-Status 'error' '未找到浏览器'; exit 1 }
+  try {
+    Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like "*$ProfileDir*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 300
+  } catch {}
+  New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
+  $args = @(
+    "--remote-debugging-port=$Port",
+    "--user-data-dir=$ProfileDir",
+    '--no-first-run', '--no-default-browser-check',
+    '--disable-features=msEdgeWelcomePage,msEdgeOnRamp',
+    '--window-size=1100,800'
+  )
+  if ($Headless) { $args += '--headless=new' }
+  $args += 'https://www.doubao.com/'
+  Write-Status 'opening' '正在打开浏览器…'
+  Start-Process -FilePath $browser -ArgumentList $args | Out-Null
+  $wsUrl = $null
+  $deadline = (Get-Date).AddSeconds(25)
+  while ((Get-Date) -lt $deadline) {
+    try {
+      $v = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2
+      if ($v.webSocketDebuggerUrl) { $wsUrl = $v.webSocketDebuggerUrl; break }
+    } catch { Start-Sleep -Milliseconds 300 }
+  }
+  if (-not $wsUrl) { Write-Result @{ ok = $false; error = 'browser_start_failed' }; Write-Status 'error' '浏览器启动失败'; exit 1 }
+  $ws = New-Object System.Net.WebSockets.ClientWebSocket
+  $ws.Options.KeepAliveInterval = [TimeSpan]::FromSeconds(20)
+  [void]$ws.ConnectAsync([Uri]$wsUrl, [Threading.CancellationToken]::None).GetAwaiter().GetResult()
+  Write-Status 'waiting' '等待在浏览器中登录豆包…'
+  $until = (Get-Date).AddSeconds($TimeoutSec)
+  $last = Get-Date
+  $order = @('sessionid','sessionid_ss','sid_tt','uid_tt','uid_tt_ss','sid_guard','ttwid','odin_tt','passport_csrf_token','passport_csrf_token_default','login_time','session_tlb_tag','tea_store','webid','s_v_web_id','sso_uid_tt','sso_uid_tt_ss','tt_scid','doubao_web_id','msToken')
+  while ((Get-Date) -lt $until) {
+    if ($CancelFile -and (Test-Path -LiteralPath $CancelFile)) {
+      Write-Result @{ ok = $false; error = 'cancelled' }
+      Write-Status 'cancelled' '已取消'
+      $final = $true
+      break
+    }
+    try {
+      $r = Invoke-Cdp $ws 'Storage.getCookies' @{}
+      $cookies = @($r.result.cookies)
+      $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+      $sess = @($cookies | Where-Object {
+        $_.name -in @('sessionid', 'sessionid_ss') -and $_.value -and
+        ($_.domain -eq 'doubao.com' -or $_.domain -like '*.doubao.com') -and
+        (($_.expires -le 0) -or ($_.expires -gt $now))
+      })
+      if ($sess.Count -gt 0) {
+        Start-Sleep -Milliseconds 900
+        $r = Invoke-Cdp $ws 'Storage.getCookies' @{}
+        $cookies = @($r.result.cookies)
+        $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+        $use = @($cookies | Where-Object {
+          ($_.domain -eq 'doubao.com' -or $_.domain -eq 'www.doubao.com' -or $_.domain -eq '.doubao.com' -or $_.domain -like '*.doubao.com') -and
+          ($_.name -ne 'biz_trace_id') -and
+          (($_.expires -le 0) -or ($_.expires -gt $now))
+        } | Sort-Object @{Expression = { if ($_.domain -eq 'www.doubao.com') { 0 } elseif ($_.domain -eq '.doubao.com') { 1 } else { 2 } }}, @{Expression = { $_.path.Length }; Descending = $true })
+        $byName = @{}
+        foreach ($c in $use) { if (-not $byName.ContainsKey($c.name)) { $byName[$c.name] = $c.value } }
+        $seen = @{}
+        $parts = New-Object System.Collections.Generic.List[string]
+        $total = 0
+        foreach ($name in $order) {
+          if ($byName.ContainsKey($name)) {
+            $piece = "$name=$($byName[$name])"
+            if ($total + $piece.Length + 2 -le 2400) { $seen[$name] = $true; $parts.Add($piece); $total += $piece.Length + 2 }
+          }
+        }
+        foreach ($name in ($byName.Keys | Sort-Object)) {
+          if (-not $seen.ContainsKey($name)) {
+            $piece = "$name=$($byName[$name])"
+            if ($total + $piece.Length + 2 -le 2400) { $seen[$name] = $true; $parts.Add($piece); $total += $piece.Length + 2 }
+          }
+        }
+        $cookie = [string]::Join('; ', $parts)
+        $names = [string]::Join(',', @($seen.Keys | Sort-Object))
+        Write-Result @{ ok = $true; cookie = $cookie; names = $names; count = $parts.Count }
+        Write-Status 'done' '已获取豆包登录凭据'
+        $final = $true
+        break
+      }
+    } catch {
+      if ($ws.State -ne [System.Net.WebSockets.WebSocketState]::Open) {
+        Write-Result @{ ok = $false; error = 'browser_closed' }
+        Write-Status 'error' '浏览器授权窗口已关闭'
+        $final = $true
+        break
+      }
+    }
+    if (((Get-Date) - $last).TotalSeconds -ge 5) {
+      $last = Get-Date
+      Write-Status 'waiting' '等待在浏览器中登录豆包…'
+    }
+    Start-Sleep -Milliseconds 900
+  }
+  if (-not $final) {
+    Write-Result @{ ok = $false; error = 'timeout' }
+    Write-Status 'timeout' '等待登录超时'
+  }
+  try { if ($ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) { Invoke-Cdp $ws 'Browser.close' @{} | Out-Null } } catch {}
+  try { $ws.Dispose() } catch {}
+  exit 0
+} catch {
+  $msg = $_.Exception.Message
+  if (-not $final) { Write-Result @{ ok = $false; error = $msg } }
+  Write-Status 'error' $msg
+  try { if ($ws -and $ws.State -eq [System.Net.WebSockets.WebSocketState]::Open) { Invoke-Cdp $ws 'Browser.close' @{} | Out-Null } } catch {}
+  try { if ($ws) { $ws.Dispose() } } catch {}
+  exit 1
+}
+]==]
+
+local ffi_ok, ffi = pcall(require, "ffi")
+local shell32, kernel32
+if ffi_ok then
+    pcall(ffi.cdef, [[
+        void* ShellExecuteW(void* hwnd, const wchar_t* op, const wchar_t* file, const wchar_t* params, const wchar_t* dir, int show);
+        int MultiByteToWideChar(unsigned int cp, unsigned long flags, const char* mb, int cchmb, wchar_t* wide, int cchwide);
+        int CreateDirectoryW(const wchar_t* path, void* security);
+    ]])
+    pcall(function() shell32 = ffi.load("shell32") end)
+    pcall(function() kernel32 = ffi.load("kernel32") end)
+end
+local function wide(text)
+    if not (ffi_ok and kernel32) then return nil end
+    local n = kernel32.MultiByteToWideChar(65001, 0, text, #text, nil, 0)
+    if not n or n <= 0 then return nil end
+    local buf = ffi.new("wchar_t[?]", n + 1)
+    kernel32.MultiByteToWideChar(65001, 0, text, #text, buf, n)
+    return buf
+end
+local function read_text(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local data = f:read("*a")
+    f:close()
+    return data
+end
+local function web_launch(s)
+    local ps = (os.getenv("SystemRoot") or "C:\\Windows") .. "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    local probe = io.open(ps, "rb")
+    if not probe then return false, "找不到 Windows PowerShell，无法打开浏览器授权" end
+    probe:close()
+    if not (ffi_ok and shell32 and kernel32) then return false, "浏览器授权组件不可用" end
+    pcall(function() kernel32.CreateDirectoryW(wide(auth.dir), nil) end)
+    local out = io.open(auth.script, "wb")
+    if not out then return false, "无法写入浏览器授权脚本" end
+    out:write("\239\187\191" .. auth.ps1)
+    out:close()
+    os.remove(s.result_file)
+    os.remove(s.status_file)
+    os.remove(s.cancel_file)
+    local params = string.format('-NoLogo -NoProfile -ExecutionPolicy Bypass -File "%s" -Port %d -ProfileDir "%s" -ResultFile "%s" -StatusFile "%s" -CancelFile "%s" -TimeoutSec 600',
+        auth.script, auth.port, auth.profile, s.result_file, s.status_file, s.cancel_file)
+    local ok = pcall(function()
+        shell32.ShellExecuteW(nil, wide("open"), wide(ps), wide(params), wide(auth.dir), 0)
+    end)
+    if not ok then return false, "无法启动浏览器授权" end
+    return true
+end
+doubao_web_cancel_helper = function(s)
+    if type(s) == "table" and s.mode == "web" and (s.stage == "opening" or s.stage == "wait_browser") then
+        if type(s.cancel_file) == "string" and s.cancel_file ~= "" then
+            local f = io.open(s.cancel_file, "wb")
+            if f then f:write("1"); f:close() end
+        end
+    end
+end
+local function web_tick(s)
+    if dlogin ~= s or s.stage ~= "wait_browser" then return end
+    if not session or not session:is_open() or not doubao_ctx then return end
+    local raw = read_text(s.result_file)
+    if not raw or raw == "" then return end
+    local ok, res = pcall(json.decode, raw)
+    if not ok or type(res) ~= "table" then return end
+    if res.ok == true and type(res.cookie) == "string" then
+        local cookie = doubao_cookie(res.cookie)
+        if not cookie then
+            return doubao_login_fail(s, "error", "已读取浏览器登录信息，但凭据不完整，请重新授权。")
+        end
+        local jar = {}
+        for item in cookie:gmatch("[^;]+") do
+            local name, value = item:match("^%s*([%w_%-%.]+)%s*=%s*(.-)%s*$")
+            if name and value and value ~= "" then jar[name] = value end
+        end
+        s.jar, s.qr_png, s.token = jar, nil, nil
+        if s.tick then pcall(s.tick.cancel, s.tick); s.tick = nil end
+        doubao_login_store(s)
+        return
+    end
+    local err = tostring(res.error or "")
+    if err == "timeout" then
+        return doubao_login_fail(s, "error", "等待浏览器登录超时，请重新授权。")
+    elseif err == "browser_closed" then
+        return doubao_login_fail(s, "error", "浏览器授权窗口已关闭，请重新授权。")
+    elseif err == "no_browser" then
+        return doubao_login_fail(s, "error", "未找到 Edge 或 Chrome 浏览器，无法打开授权窗口。")
+    elseif err == "browser_start_failed" then
+        return doubao_login_fail(s, "error", "浏览器授权窗口启动失败，请重试。")
+    elseif err == "cancelled" then
+        return doubao_login_cancel()
+    end
+    return doubao_login_fail(s, "error", "浏览器授权失败，请重新授权。")
+end
+doubao_web_start = function()
+    if not session or not session:is_open() or not doubao_ctx then return end
+    if dlogin then
+        if doubao_web_cancel_helper then doubao_web_cancel_helper(dlogin) end
+        doubao_login_stop_timers(dlogin)
+    end
+    local auth_id = tostring(os.time()) .. "-" .. tostring(math.random(100000, 999999))
+    local s = { stage = "opening", mode = "web", jar = {}, message = "正在打开浏览器…",
+        auth_id = auth_id,
+        result_file = auth.dir .. "\\result-" .. auth_id .. ".json",
+        status_file = auth.dir .. "\\status-" .. auth_id .. ".json",
+        cancel_file = auth.dir .. "\\cancel-" .. auth_id .. ".flag",
+    }
+    dlogin = s
+    doubao_login_update()
+    local ok, err = web_launch(s)
+    if not ok then return doubao_login_fail(s, "error", err or "无法启动浏览器授权") end
+    s.stage = "wait_browser"
+    doubao_login_update()
+    s.tick = island.every(1000, function()
+        if dlogin == s then web_tick(s) end
+    end)
+end
+end
+
+local function doubao_login_count()
+    local count = 0
+    for _, a in ipairs(object(island.settings.wallets)) do
+        if a.platform == "doubao" then count = count + 1 end
+    end
+    return count
+end
+
+local function doubao_login_panel()
+    local count = doubao_login_count()
+    local children = {}
+    local description, s = nil, dlogin
+    if not s then
+        description = count > 0 and "点「浏览器授权登录」在浏览器中登录豆包，可更新当前豆包账号的登录凭据。"
+            or "点「浏览器授权登录」在浏览器中登录豆包，登录成功后自动保存凭据，凭据仅加密保存在本机。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = count > 0 and "浏览器授权更新" or "浏览器授权登录", style = "primary", on_click = doubao_web_start },
+            prefs.action { label = "扫码登录", style = "secondary", on_click = doubao_login_start },
+        } }
+    elseif s.mode == "web" and s.stage == "opening" then
+        description = "正在打开浏览器授权窗口…"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "取消登录", style = "secondary", on_click = doubao_login_cancel },
+        } }
+    elseif s.mode == "web" and s.stage == "wait_browser" then
+        description = "请在已打开的浏览器窗口中登录豆包（豆包 App 扫码或手机号登录都可以），登录成功后会自动保存凭据。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "重新打开浏览器", style = "secondary", on_click = doubao_web_start },
+            prefs.action { label = "取消登录", style = "secondary", on_click = doubao_login_cancel },
+        } }
+    elseif s.mode == "web" and s.stage == "done" then
+        description = s.message or "已登录豆包，凭据加密保存在本机。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "重新授权", style = "primary", on_click = doubao_web_start },
+            prefs.action { label = "扫码登录", style = "secondary", on_click = doubao_login_start },
+        } }
+    elseif s.mode == "web" and s.stage == "error" then
+        description = s.message or "浏览器授权失败，请重新授权。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "重新授权", style = "primary", on_click = doubao_web_start },
+            prefs.action { label = "扫码登录", style = "secondary", on_click = doubao_login_start },
+        } }
+    elseif s.stage == "loading" then
+        description = "正在获取二维码…"
+        children[#children + 1] = prefs.progress { value = 1, max = 1, text = "正在获取二维码…" }
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "取消", style = "secondary", on_click = doubao_login_cancel },
+        } }
+    elseif s.stage == "wait" or s.stage == "scanned" or s.stage == "confirming" then
+        local left = math.max(0, (s.expire_at or os.time()) - os.time())
+        local total = math.max(1, s.total or 60)
+        description = s.guide and (s.guide .. " · 二维码 1 分钟内有效，过期后可刷新。")
+            or "二维码 1 分钟内有效，过期后可刷新。"
+        if s.stage ~= "confirming" and s.qr_png then
+            children[#children + 1] = prefs.image { bytes = s.qr_png, alt = "豆包扫码登录二维码" }
+        end
+        local minutes, seconds = math.floor(left / 60), math.floor(left % 60)
+        local text
+        if s.stage == "scanned" then
+            text = "已扫码，请在手机上确认登录 · 剩余 " .. string.format("%02d:%02d", minutes, seconds)
+        elseif s.stage == "confirming" then
+            text = "正在完成登录…"
+        else
+            text = "请用" .. (s.app_hint or "豆包 App") .. "扫码登录 · 剩余 " .. string.format("%02d:%02d", minutes, seconds)
+        end
+        children[#children + 1] = prefs.progress { value = math.min(left, total), max = total, text = text }
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "刷新二维码", style = "secondary", on_click = doubao_login_start },
+            prefs.action { label = "取消", style = "secondary", on_click = doubao_login_cancel },
+        } }
+    elseif s.stage == "expired" then
+        description = s.message or "二维码已过期，请刷新二维码。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "重新获取二维码", style = "primary", on_click = doubao_login_start },
+            prefs.action { label = "取消", style = "secondary", on_click = doubao_login_cancel },
+        } }
+    elseif s.stage == "done" then
+        description = s.message or "已登录豆包，凭据加密保存在本机。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = count > 0 and "重新扫码" or "扫码登录", style = "primary", on_click = doubao_login_start },
+        } }
+    else
+        description = s.message or "扫码登录失败，请重试。"
+        children[#children + 1] = prefs.action_group { actions = {
+            prefs.action { label = "重新获取二维码", style = "primary", on_click = doubao_login_start },
+        } }
+    end
+    return prefs.detail { title = "豆包登录", description = description, children = children }
 end
 
 -- 发现结果只在设置会话内有效。只提交用户选中的账号，页面没有原始 pin。
@@ -2132,6 +3413,7 @@ end
 local mount = f.page {
     close = function()
         signin_stop()
+        doubao_login_close()
         clear_discovery()
         panel, editing, feedback = nil, nil, nil
         session = nil
@@ -2155,6 +3437,7 @@ local mount = f.page {
                 children = items }
         end,
         accounts,
+        function() return doubao_login_panel() end,
         function()
             local list = { prefs.setting { key = "environment" } }
             for _, id in ipairs(wallets) do
@@ -2176,7 +3459,7 @@ local mount = f.page {
 
 island.preferences { mount = function(ctx)
     -- 从托盘直接打开设置时可能还没有呈现过胶囊。
-    session = ctx.session
+    session, doubao_ctx = ctx.session, ctx
     signed = workbuddy_parts(secret(workbuddy_slot)) ~= nil
     schedule()
     first_discovery()
@@ -2250,4 +3533,4 @@ island.on("settings", function(settings)
     end
     act:set {}
 end)
-island.on("unload", function() signin_stop(); clear_discovery(); stop() end)
+island.on("unload", function() signin_stop(); doubao_login_close(); clear_discovery(); stop() end)
