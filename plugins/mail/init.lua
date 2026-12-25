@@ -3,7 +3,7 @@
 @id          mail
 @name        邮箱
 @description 合并多个 IMAP 邮箱，支持 Gmail 分类收信、未读与验证码过滤、一键复制验证码、同步已读及 SMTP 发信、回复与转发
-@version     0.1.19
+@version     0.1.20
 @author      NodeLane
 @api         1
 @min_host    0.4.7

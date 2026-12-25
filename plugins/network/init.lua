@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.9
+@version     0.2.10
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -43,7 +43,7 @@ local network = require "island.network"
 local p = require "island.presentation"
 local ui, color, gap = island.ui, p.color, p.gap
 local blue, mint = "#50AEFF", "#44E3AB"
-local act, pending
+local act, pending, presentation, latest
 local expanded = false
 local serial = 0
 
@@ -364,8 +364,21 @@ local function history(old, latest)
     return values
 end
 
+-- 计量和发布分开：未发布的最新样本仍是下一次差分的基线。
+local function publish()
+    act:set(latest or {})
+    latest = nil
+end
+
+local function rate_changed(a, b)
+    if a == b then return false end
+    local digits, unit = measure_rate(a)
+    local other, suffix = measure_rate(b)
+    return digits ~= other or unit ~= suffix
+end
+
 local function sample()
-    local s, row = act.state, network.sample() or false
+    local s, row = latest or act.state, network.sample() or false
     local minute = math.floor(os.time() / 60)
     -- 断网也要让过期流量移出 24 小时窗口。
     if not row and not s.row and minute == s.minute then return end
@@ -379,12 +392,18 @@ local function sample()
         up, down = tx / dt, rx / dt
     end
     if not same then cancel() end
-    act:set {
+    latest = {
         row = row, wan = query(row, same and s.wan),
         up = up, down = down, traffic = network.traffic(tx, rx), minute = minute,
         uploads = history(dt and s.uploads, up), downloads = history(dt and s.downloads, down),
         durations = history(dt and s.durations, dt or 0),
     }
+    -- 精简态只有连接图标；紧凑态以屏幕上的单位和精度判重，展开后仍逐次更新趋势图。
+    local shown = act.state
+    if expanded or (presentation and ((not row) ~= (not shown.row)
+        or presentation == "compact" and (rate_changed(up, shown.up) or rate_changed(down, shown.down)))) then
+        publish()
+    end
 end
 
 island.preview(function(request)
@@ -421,11 +440,19 @@ act = island.activity {
 -- 即使暂时不可见也按秒计量，避免把隐藏期间的切网误算成流量。
 local tick = island.every(1000, sample)
 island.on("presentation", function(id, mode)
-    if id ~= "speed" or expanded == (mode == "expanded") then return end
-    expanded = mode == "expanded"
-    act:set { wan = query(act.state.row) }
+    if id ~= "speed" or presentation == mode then return end
+    local was_expanded = expanded
+    presentation, expanded = mode, mode == "expanded"
+    if expanded or was_expanded then
+        local row = (latest or act.state).row
+        latest = latest or {}
+        latest.wan = query(row)
+        publish()
+    elseif mode and latest then
+        publish()
+    end
 end)
-island.on("settings", function() act:set {} end)
+island.on("settings", publish)
 island.on("unload", function()
     tick:cancel()
     cancel()

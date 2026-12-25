@@ -41,6 +41,12 @@ impl Drop for Runtime {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Poll {
+    Interactive,
+    IdleRead,
+}
+
 pub struct Budget<'a> {
     stop: &'a AtomicBool,
     deadline: Cell<Instant>,
@@ -66,25 +72,39 @@ impl<'a> Budget<'a> {
         Instant::now() >= self.deadline.get()
     }
 
-    fn wait(&self, operation: &impl Interface) -> io::Result<()> {
+    fn next_poll(&self, mode: Poll, start: Instant, now: Instant) -> Option<Duration> {
+        let deadline = self.deadline.get();
+        if self.stop.load(Ordering::Acquire) || now >= deadline {
+            return None;
+        }
+        let fast = Duration::from_millis(10);
+        let interval = match mode {
+            Poll::Interactive => fast,
+            // 每次读取先快速检查几次，只有持续等待服务器推送才逐步放宽间隔。
+            Poll::IdleRead => ((now - start) / 4).clamp(fast, Duration::from_millis(200)),
+        };
+        Some(interval.min(deadline - now))
+    }
+
+    fn wait(&self, operation: &impl Interface, mode: Poll) -> io::Result<()> {
         // 不注册 Completed：系统异步回调可能在宿主卸载 DLL 之后才执行。
         let info = operation.cast::<IAsyncInfo>()?;
-        loop {
-            if self.stop.load(Ordering::Relaxed) || self.expired() {
-                let _ = info.Cancel();
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+        let start = Instant::now();
+        while let Some(delay) = self.next_poll(mode, start, Instant::now()) {
             if info.Status()? != AsyncStatus::Started {
                 return Ok(());
             }
-            thread::park_timeout(Duration::from_millis(10));
+            thread::park_timeout(delay);
         }
+        let _ = info.Cancel();
+        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
 pub struct Socket<'a> {
     socket: StreamSocket,
     input: DataReader,
+    read_poll: Poll,
     output: DataWriter,
     pending: VecDeque<u8>,
     budget: &'a Budget<'a>,
@@ -124,7 +144,7 @@ impl<'a> Socket<'a> {
         };
         let uri = Uri::CreateUri(&HSTRING::from(format!("https://{target}/")))?;
         let query = NetworkInformation::GetProxyConfigurationAsync(&uri)?;
-        budget.wait(&query)?;
+        budget.wait(&query, Poll::Interactive)?;
         let config = query.GetResults()?;
         let proxies = config.ProxyUris()?;
         for i in 0..proxies.Size()? {
@@ -182,7 +202,7 @@ impl<'a> Socket<'a> {
                 &HSTRING::from(port.to_string()),
             )?,
         };
-        budget.wait(&connect)?;
+        budget.wait(&connect, Poll::Interactive)?;
         connect.GetResults()?;
         let input = DataReader::CreateDataReader(&socket.InputStream()?)?;
         input.SetInputStreamOptions(InputStreamOptions::Partial)?;
@@ -190,6 +210,7 @@ impl<'a> Socket<'a> {
         Ok(Self {
             socket,
             input,
+            read_poll: Poll::Interactive,
             output,
             pending: VecDeque::new(),
             budget,
@@ -248,7 +269,7 @@ impl Read for Socket<'_> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let load = self.input.LoadAsync(left.min(buf.len()) as u32)?;
-        self.budget.wait(&load)?;
+        self.budget.wait(&load, self.read_poll)?;
         let n = load.GetResults()? as usize;
         self.input.ReadBytes(&mut buf[..n])?;
         self.budget.remaining.set(left - n);
@@ -260,7 +281,7 @@ impl Write for Socket<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.output.WriteBytes(buf)?;
         let store = self.output.StoreAsync()?;
-        self.budget.wait(&store)?;
+        self.budget.wait(&store, Poll::Interactive)?;
         Ok(store.GetResults()? as usize)
     }
 
@@ -290,7 +311,13 @@ impl Write for IdleStream<'_> {
 impl imap::extensions::idle::SetReadTimeout for IdleStream<'_> {
     fn set_read_timeout(&mut self, timeout: Option<Duration>) -> imap::Result<()> {
         // imap 在发 DONE 前清除 IDLE 超时；恢复账号时限，避免断网时一直等不到应答。
-        self.0.get_mut().budget.reset(timeout.unwrap_or(self.1));
+        let socket = self.0.get_mut();
+        socket.read_poll = if timeout.is_some() {
+            Poll::IdleRead
+        } else {
+            Poll::Interactive
+        };
+        socket.budget.reset(timeout.unwrap_or(self.1));
         Ok(())
     }
 }
@@ -299,6 +326,39 @@ impl Drop for Socket<'_> {
     fn drop(&mut self) {
         let _ = self.socket.Close();
     }
+}
+
+#[test]
+fn idle_reads_slow_down_without_delaying_commands_or_exceeding_the_budget() {
+    let stop = AtomicBool::new(false);
+    let budget = Budget::new(&stop);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(60);
+    budget.deadline.set(deadline);
+    let tick = Duration::from_millis(10);
+    let mut now = start;
+    let mut polls = 0;
+    while let Some(delay) = budget.next_poll(Poll::IdleRead, start, now) {
+        if polls < 4 {
+            assert_eq!(delay, tick);
+        }
+        assert!(delay > Duration::ZERO && delay <= Duration::from_millis(200));
+        now += delay;
+        polls += 1;
+    }
+    assert_eq!(now, deadline);
+    assert!((300..=320).contains(&polls));
+    let late = start + Duration::from_secs(30);
+    assert_eq!(budget.next_poll(Poll::Interactive, start, late), Some(tick));
+    assert_eq!(budget.next_poll(Poll::IdleRead, late, late), Some(tick));
+    let tail = Duration::from_millis(2);
+    assert_eq!(
+        budget.next_poll(Poll::IdleRead, start, deadline - tail),
+        Some(tail)
+    );
+    stop.store(true, Ordering::Release);
+    assert_eq!(budget.next_poll(Poll::IdleRead, start, late), None);
+    assert_eq!(budget.next_poll(Poll::Interactive, start, late), None);
 }
 
 #[test]

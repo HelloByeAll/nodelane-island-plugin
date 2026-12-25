@@ -3,7 +3,7 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.6
+@version     0.2.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -46,7 +46,7 @@ default = true
 ==Channels==
 [usage]
 label = "资源占用"
-description = "每秒刷新已开启的读数。关闭全部项目后停止采样。"
+description = "可见时每秒刷新已开启的读数。隐藏或关闭全部项目后停止采样。"
 kind = "activity"
 resident = "always"
 ==/Channels==
@@ -55,7 +55,7 @@ local resources = require "island.resources"
 local p = require "island.presentation"
 local ui, cfg, color = island.ui, island.settings, p.color
 local act, sampler, tick
-local expanded, idle_pages = false, nil
+local visible, expanded, idle_pages = false, false, nil
 local order = { "cpu", "gpu", "memory", "disk" }
 local labels = { cpu = "CPU", gpu = "GPU", memory = "内存", disk = "磁盘" }
 local letters = { cpu = "C", gpu = "G", memory = "M", disk = "D" }
@@ -115,6 +115,7 @@ local function meters(s)
 end
 
 local function elapsed(seconds)
+    if not seconds then return end
     local days, hours = math.floor(seconds / 86400), math.floor(seconds / 3600) % 24
     local minutes = math.floor(seconds / 60) % 60
     if days > 0 then return string.format("%d天 %02d:%02d", days, hours, minutes) end
@@ -395,6 +396,17 @@ local function sample()
     act:set(patch)
 end
 
+-- 首次发布只提供布局，让宿主决定是否呈现。每次重新可见都建新基线，
+-- 避免把隐藏期间的平均负载当成当前一秒的读数。
+local function start()
+    if not visible then return {} end
+    sampler = resources.open { cpu = cfg.cpu, gpu = cfg.gpu, memory = cfg.memory,
+        disk = cfg.disk, defer_details = true }
+    local data = sampler:sample(false)
+    tick = island.every(1000, sample)
+    return data
+end
+
 local function configure(settings)
     cfg = settings
     idle_pages = nil
@@ -406,12 +418,9 @@ local function configure(settings)
     stop()
     if #items == 0 then
         if act then act:finish(); act = nil end
-        expanded = false
         return
     end
-    sampler = resources.open { cpu = cfg.cpu, gpu = cfg.gpu, memory = cfg.memory,
-        disk = cfg.disk, defer_details = true }
-    local state = { items = items, style = cfg.style, data = sampler:sample(expanded),
+    local state = { items = items, style = cfg.style, data = start(),
         group = 0, gpu = false, disk_read = false, disk_write = false }
     if act then
         act:set(state)
@@ -421,19 +430,26 @@ local function configure(settings)
             state = state, view = view,
         }
     end
-    tick = island.every(1000, sample)
 end
 
 island.on("presentation", function(id, mode)
-    if id ~= "usage" or not act then return end
-    if expanded == (mode == "expanded") then return end
+    if id ~= "usage" then return end
+    local was_expanded = expanded
     expanded = mode == "expanded"
-    -- 先用最近一次总览和历史填入目标页；按原一秒节拍预热详情，不插入短间隔的差分。
-    if expanded then act:set {} else act:set { group = 0 } end
+    if visible ~= (mode ~= nil) then
+        visible = mode ~= nil
+        -- 关闭全部读数期间仍记录宿主的呈现，快速重开可能合并 End 与下一次发布。
+        if not act then return end
+        stop()
+        idle_pages = nil
+        act:set { data = start(), group = 0, gpu = false, disk_read = false, disk_write = false }
+    elseif act and expanded ~= was_expanded then
+        -- 先用最近一次总览和历史填入目标页；按原一秒节拍预热详情，不插入短间隔的差分。
+        if expanded then act:set {} else act:set { group = 0 } end
+    end
 end)
 island.on("settings", configure)
 island.on("unload", stop)
--- PDH 冷启动可能超过宿主的预览时限，首帧采集完成后再通知偏好窗口可以预览。
 configure(cfg)
 island.preview(function(request)
     if request.kind ~= "activity" or request.channel ~= "usage" then return end

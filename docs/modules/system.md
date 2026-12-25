@@ -63,6 +63,8 @@ island.on("unload", function() watch:cancel() end)
 
 ## 资源采样
 
+「资源占用」仅在活动可见时每秒采样。隐藏或关闭全部读数时取消计时器并释放采样器。重新显示后重新建立差分基线，需要两次采样的读数在预热时显示为「—」。
+
 `island.resources` 对应 `island/resources.dll`。`open(options?)` 创建独立采样器，`cpu`、`gpu`、`memory`、`disk` 默认全开。
 
 - 约每秒调用一次 `:sample(details?)`。预热、关闭或不可用的计数器省略对应字段。`:close()` 释放查询，可重复调用。
@@ -84,6 +86,8 @@ island.on("unload", function() watch:cancel() end)
 新请求替换旧请求。`lookup(nil)` 取消并回收线程。先取消旧事件订阅，避免接收已入队的旧结果。
 
 ### 滚动流量
+
+「网络速度」在隐藏时仍每秒计量，以识别切网和计数器重置。隐藏时不逐秒发布视图，精简态只在连接状态改变时刷新，紧凑态按显示的数值和单位判重，展开后逐秒更新趋势图。
 
 `network.traffic(tx, rx, flush?)` 接受本次上传、下载的**增量字节**（非负整数）。同一接口和地址的连续样本才做差分。首次、重连、计数回退和离线时传 `0, 0`，正常卸载时调用 `network.traffic(0, 0, true)` 补写。
 
