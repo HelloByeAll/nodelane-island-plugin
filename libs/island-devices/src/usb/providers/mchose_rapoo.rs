@@ -8,10 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_VALUE_CAPS, HidP_Feature,
-    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+    HIDP_BUTTON_CAPS, HIDP_REPORT_TYPE, HidP_Feature, HidP_GetButtonCaps, HidP_Input, HidP_Output,
 };
 
+use super::compx_atk::{
+    compx_kb_request as by_request, keyboard_13_transport, read_compx_keyboard,
+};
 use crate::{
     battery::Batch,
     model::Kind,
@@ -96,16 +98,20 @@ pub(crate) fn query(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    // 拓扑层已经按 USB 物理父节点分组；HID 属性若与父节点冲突，拒绝整组。
-    if !supports_vid(receiver.vid)
-        || receiver
-            .collections
-            .iter()
-            .any(|c| (c.vid, c.pid) != (receiver.vid, receiver.pid))
-    {
+    let id = (receiver.vid, receiver.pid);
+    if matches!(
+        id,
+        (VID_MCHOSE_KB, 0x2001 | 0x2004)
+            | (VID_MCHOSE_NEW, 0x201B)
+            | (0x05AC, 0x024F)
+            | (0x3554, 0xFA09)
+    ) {
+        return query_by_keyboard(receiver, activity, batch).map(|r| vec![r]);
+    }
+    if !supports_vid(receiver.vid) || receiver.collections.iter().any(|c| (c.vid, c.pid) != id) {
         return None;
     }
-    let reading = match (receiver.vid, receiver.pid) {
+    let reading = match id {
         (VID_MCHOSE_RTK, 0x1020 | 0x1021 | 0x100A | 0x100B | 0x0031)
         | (VID_MCHOSE_NEW, 0x100A | 0x100B | 0x1020 | 0x4015 | 0x4018 | 0x4019 | 0x4021..=0x4023) => {
             query_m7(receiver, batch, false)
@@ -120,10 +126,6 @@ pub(crate) fn query(
         (VID_MCHOSE_V9_PRO, 0x385D)
         | (VID_MCHOSE_NEW, 0x600A | 0x600D | 0x6045)
         | (0x10D6, 0xB011) => query_blk_headset(receiver, activity, batch),
-        (VID_MCHOSE_KB, 0x2001 | 0x2004)
-        | (VID_MCHOSE_NEW, 0x201B)
-        | (0x05AC, 0x024F)
-        | (0x3554, 0xFA09) => query_by_keyboard(receiver, activity, batch),
         (VID_MCHOSE_NEW, _) => query_mchose_3837(receiver, activity, batch),
         (VID_RAPOO, _) => query_rapoo(receiver, activity, batch),
         _ => None,
@@ -198,30 +200,10 @@ fn report_bytes(c: &Collection, direction: HIDP_REPORT_TYPE, id: u8) -> Option<u
     if id == 0 || supports(c, 0) {
         return None;
     }
-    let data = c.preparsed();
-    let mut caps = HIDP_CAPS::default();
-    // SAFETY: c 在整个读取期间持有预解析数据，以下数组按返回的条目数分配。
-    if unsafe { HidP_GetCaps(data, &mut caps) }.0 != HIDP_STATUS_SUCCESS {
-        return None;
-    }
-    let (values, buttons) = if direction == HidP_Input {
-        (caps.NumberInputValueCaps, caps.NumberInputButtonCaps)
-    } else if direction == HidP_Output {
-        (caps.NumberOutputValueCaps, caps.NumberOutputButtonCaps)
-    } else {
-        (caps.NumberFeatureValueCaps, caps.NumberFeatureButtonCaps)
-    };
+    let (values, buttons) = super::reports::counts(c, direction)?;
     match (values, buttons) {
         (1..=64, 0) => {
-            let mut fields = vec![HIDP_VALUE_CAPS::default(); usize::from(values)];
-            let mut n = values;
-            // SAFETY: n 不超过 fields 容量。
-            if unsafe { HidP_GetValueCaps(direction, fields.as_mut_ptr(), &mut n, data) }.0
-                != HIDP_STATUS_SUCCESS
-                || n != values
-            {
-                return None;
-            }
+            let fields = super::reports::values(c, direction, values)?;
             if fields.iter().any(|v| v.IsAlias || v.BitSize != 8) {
                 return None;
             }
@@ -232,7 +214,8 @@ fn report_bytes(c: &Collection, direction: HIDP_REPORT_TYPE, id: u8) -> Option<u
             let mut fields = vec![HIDP_BUTTON_CAPS::default(); usize::from(buttons)];
             let mut n = buttons;
             // SAFETY: n 不超过 fields 容量。
-            if unsafe { HidP_GetButtonCaps(direction, fields.as_mut_ptr(), &mut n, data) }.0
+            if unsafe { HidP_GetButtonCaps(direction, fields.as_mut_ptr(), &mut n, c.preparsed()) }
+                .0
                 != HIDP_STATUS_SUCCESS
                 || n != buttons
             {
@@ -1321,15 +1304,6 @@ fn query_mchose_v9_pro_2(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbRea
 // 6. MCHOSE Keyboards: BY (0x13 / 0x4A) & GLW (0x55 / 0x04 / 0x05)
 // ---------------------------------------------------------------------------
 
-fn by_request(command: u8) -> [u8; KB_41E4_REPORT_LEN] {
-    let mut frame = [0u8; KB_41E4_REPORT_LEN];
-    frame[0] = KB_41E4_REPORT_ID;
-    frame[1] = command;
-    frame[2] = 0x01;
-    frame[KB_41E4_REPORT_LEN - 1] = sum_u8(&frame[..KB_41E4_REPORT_LEN - 1]);
-    frame
-}
-
 fn by_payload(resp: &[u8], command: u8) -> Option<&[u8]> {
     // 05 识别回复的尾字节含义未定；4A 保留旧机型的和校验，允许共享接收器的零尾字节。
     if resp.len() != KB_41E4_REPORT_LEN
@@ -1388,47 +1362,17 @@ fn parse_by_battery(resp: &[u8], generic: bool) -> Option<(u8, Option<bool>)> {
     if generic {
         return Some((level, None));
     }
-    // 低半字节表示满电，高半字节表示供电；休眠的 0% 不参与展示。
+    // 旧 41E4 的充电标志可能未知。完整且校验通过的 4A 仍可取电量，通知帧不放宽。
     let flags = data[1];
-    (flags & !0x11 == 0).then_some((level, Some(flags & 0x10 != 0 && level < 100)))
-}
-
-fn by_transport(col: &Collection) -> bool {
-    (col.input_len, col.output_len) == (KB_41E4_REPORT_LEN, KB_41E4_REPORT_LEN)
-        && col.unique_input_id() == Some(KB_41E4_REPORT_ID)
-        && !col.supports_output(0)
-        && col.unique_output_id() == Some(KB_41E4_REPORT_ID)
+    if flags & !0x11 != 0 {
+        return (resp[1] == KB_41E4_CMD_BATTERY && resp[4] == 2 && resp[19] == sum_u8(&resp[..19]))
+            .then_some((level, None));
+    }
+    Some((level, Some(flags & 0x10 != 0 && level < 100)))
 }
 
 fn by_receiver_product(product: &str) -> bool {
     matches!(product, "2.4g wireless receiver" | "mchose 2.4g wireless")
-}
-
-fn by_collection(receiver: &UsbReceiver) -> Option<&Collection> {
-    let known = |c: &Collection| by_receiver_product(&c.product_lower());
-    let cols = &receiver.collections;
-    // 2004、201B 的 FF00 仅作标记，绝不打开这些 Feature 集合。
-    if matches!(receiver.pid, 0x2004 | 0x201B) {
-        let mut markers = cols
-            .iter()
-            .filter(|c| (c.usage_page, c.usage) == (0xFF00, 1))
-            .peekable();
-        markers.peek()?;
-        if !markers.all(known) {
-            return None;
-        }
-        let col = unique_collection(cols, |c| (c.usage_page, c.usage) == (0xFF02, 2))?;
-        return (known(col) && by_transport(col)).then_some(col);
-    }
-    // 共享 FA09 / 024F 必须有唯一 FF04，13/20 可能实际位于同父的 FF02。
-    let marker = unique_collection(cols, |c| (c.usage_page, c.usage) == (0xFF04, 2))?;
-    if !known(marker) {
-        return None;
-    }
-    let col = unique_collection(cols, |c| {
-        matches!((c.usage_page, c.usage), (0xFF04 | 0xFF02, 2)) && by_transport(c)
-    })?;
-    known(col).then_some(col)
 }
 
 #[derive(Default)]
@@ -1448,6 +1392,75 @@ fn by_identity(pid: u16, code: [u8; 6]) -> Option<(&'static str, bool)> {
     }
 }
 
+fn identify_by_keyboard(
+    handle: &mut HidHandle,
+    state: &mut ByState,
+    pid: u16,
+    batch: &Batch,
+) -> Option<(&'static str, bool)> {
+    if state.retry_at.is_some_and(|at| at > Instant::now()) {
+        return None;
+    }
+    if state.code.is_none() {
+        state.code =
+            handle.write_read_until(batch, &by_request(5), Duration::from_millis(550), |raw| {
+                let code: [u8; 6] = by_payload(raw, 5)?[..6].try_into().ok()?;
+                (code != [0; 6] && code != [0xFF; 6]).then_some(code)
+            });
+        if state.code.is_none() {
+            // 仅退避 05 型号查询，旧固件的在线和电量查询不依赖它。
+            batch.remaining()?;
+            if state.failures > 0 {
+                let seconds = (60u64 << (state.failures - 1).min(5)).min(1800);
+                state.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+            }
+            state.failures = state.failures.saturating_add(1);
+            return None;
+        }
+    }
+    by_identity(pid, state.code?)
+}
+
+#[derive(Debug, PartialEq)]
+enum KeyboardQuery {
+    Online { try_identity: bool },
+    Battery { name: &'static str, generic: bool },
+}
+
+fn keyboard_query(
+    pid: u16,
+    page: u16,
+    interface: Option<u8>,
+    product: &str,
+    has_marker: bool,
+    identify: impl FnOnce() -> Option<(&'static str, bool)>,
+) -> Option<KeyboardQuery> {
+    let by = has_marker && by_receiver_product(product);
+    if by && let Some((name, generic)) = identify() {
+        return Some(KeyboardQuery::Battery { name, generic });
+    }
+    // 只有 FF02 有旧协议。05 静默或退避时仍可查 07，但不能再查一遍 05。
+    if page != 0xFF02 {
+        return None;
+    }
+    let name = match (pid, product.trim_end_matches(" 2.4g")) {
+        (0xFA09, _) => return Some(KeyboardQuery::Online { try_identity: !by }),
+        // 旧 41E4 接收器使用同一条 4A，型号只影响显示名。
+        (0x2001, _) if interface != Some(1) => return None,
+        (0x2001, "mchose k87") => "迈从 K87",
+        (0x2001, "mchose g87 v2") => "迈从 G87 V2",
+        (0x2001, _) => "迈从 2.4G 键盘",
+        (0x2004, "mchose g98 v2") => "迈从 G98 V2",
+        (0x2004, "mchose g98 pro") => "迈从 G98 Pro",
+        (0x2004, _) => "迈从 G98 Pro / G98 V2",
+        _ => return None,
+    };
+    Some(KeyboardQuery::Battery {
+        name,
+        generic: false,
+    })
+}
+
 fn query_by_keyboard(
     receiver: &UsbReceiver,
     activity: &mut ActivityTracker,
@@ -1456,64 +1469,40 @@ fn query_by_keyboard(
     if any_keyboard_key_pressed() {
         return None;
     }
-    // 保留有完整产品名的旧 41E4 接收器直读；通用产品名必须先识别型号。
-    let product = receiver.product_lower();
-    let named = match (
-        receiver.vid,
-        receiver.pid,
-        product.strip_suffix(" 2.4g").unwrap_or(&product),
-    ) {
-        (VID_MCHOSE_KB, 0x2001, "mchose k87") => Some("迈从 K87"),
-        (VID_MCHOSE_KB, 0x2001, "mchose g87 v2") => Some("迈从 G87 V2"),
-        (VID_MCHOSE_KB, 0x2004, "mchose g98 v2") => Some("迈从 G98 V2"),
-        (VID_MCHOSE_KB, 0x2004, "mchose g98 pro") => Some("迈从 G98 Pro"),
-        _ => None,
-    };
-    let col = if named.is_some() {
-        let col = unique_collection(&receiver.collections, |c| {
-            (c.usage_page, c.usage) == (0xFF02, 2)
-        })?;
-        if !by_transport(col)
-            || collection_product_lower(col, receiver) != product
-            || (receiver.pid == 0x2001 && col.interface != Some(1))
-        {
-            return None;
-        }
-        col
+    // FF04/FF00 可能只有 Feature。先筛出双向 13/20 通道，两个通道都能通信时不猜。
+    let marker = if matches!(receiver.pid, 0x2004 | 0x201B) {
+        (0xFF00, 1)
     } else {
-        by_collection(receiver)?
+        (0xFF04, 2)
     };
-    let state = activity.state_mut::<ByState>(&format!("{}#by#{}", receiver.instance, col.path));
-    if state.retry_at.is_some_and(|at| at > Instant::now())
-        || (named.is_none()
-            && state
-                .code
-                .is_some_and(|code| by_identity(receiver.pid, code).is_none()))
-    {
-        return None;
-    }
+    let col = super::unique_collection(receiver, |c| {
+        c.usage == 2
+            && (c.usage_page == 0xFF02 || (c.usage_page == 0xFF04 && marker.0 == 0xFF04))
+            && keyboard_13_transport(c)
+    })?;
+    let has_marker = receiver.collections.iter().any(|c| {
+        (c.vid, c.pid) == (receiver.vid, receiver.pid)
+            && (c.usage_page, c.usage) == marker
+            && by_receiver_product(&c.product_lower())
+    });
     let mut handle = col.open_read_write()?;
-    let (name, generic) = if let Some(name) = named {
-        (name, false)
-    } else {
-        if state.code.is_none() {
-            state.code =
-                handle.write_read_until(batch, &by_request(5), Duration::from_millis(550), |raw| {
-                    let code: [u8; 6] = by_payload(raw, 5)?[..6].try_into().ok()?;
-                    (code != [0; 6] && code != [0xFF; 6]).then_some(code)
-                });
-            if state.code.is_none() {
-                // 静默不等同于未知型号；首次允许下轮重试，此后最多退避半小时。
-                batch.remaining()?;
-                if state.failures > 0 {
-                    let seconds = (60u64 << (state.failures - 1).min(5)).min(1800);
-                    state.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
-                }
-                state.failures = state.failures.saturating_add(1);
-                return None;
-            }
+    let query = keyboard_query(
+        col.pid,
+        col.usage_page,
+        col.interface,
+        &collection_product_lower(col, receiver),
+        has_marker,
+        || {
+            let state =
+                activity.state_mut::<ByState>(&format!("{}#by#{}", receiver.instance, col.path));
+            identify_by_keyboard(&mut handle, state, col.pid, batch)
+        },
+    )?;
+    let (name, generic) = match query {
+        KeyboardQuery::Online { try_identity } => {
+            return read_compx_keyboard(&mut handle, batch, try_identity);
         }
-        by_identity(receiver.pid, state.code?)?
+        KeyboardQuery::Battery { name, generic } => (name, generic),
     };
     if any_keyboard_key_pressed() {
         return None;
@@ -1521,8 +1510,15 @@ fn query_by_keyboard(
     let (level, charging) = handle.write_read_until(
         batch,
         &by_request(KB_41E4_CMD_BATTERY),
-        Duration::from_millis(600),
-        |raw| parse_by_battery(raw, generic),
+        Duration::from_millis(800),
+        |raw| {
+            // FA09 识别后也可能收到命令高位置位的旧应答，复用同一帧，不再发一次查询。
+            if col.pid == 0xFA09 && col.usage_page == 0xFF02 && raw.get(1) == Some(&0xCA) {
+                return super::compx_atk::parse_compx_kb_battery(raw)
+                    .map(|(level, _)| (level, None));
+            }
+            parse_by_battery(raw, generic)
+        },
     )?;
     Some(UsbReading::named(name, Kind::Keyboard, level, charging))
 }
@@ -2443,12 +2439,14 @@ mod tests {
         charging[19] = sum_u8(&charging[..19]);
         assert_eq!(parse_by_battery(&charging, false), Some((50, Some(true))));
 
-        // 未知标志只允许不解析充电状态的通用 FA09 路径。
+        // 充电标志未知不能丢掉有效的百分比，损坏的 4A 仍要拒绝。
         let mut unknown_charge = charging.clone();
         unknown_charge[6] = 0x20;
         unknown_charge[19] = sum_u8(&unknown_charge[..19]);
-        assert_eq!(parse_by_battery(&unknown_charge, false), None);
+        assert_eq!(parse_by_battery(&unknown_charge, false), Some((50, None)));
         assert_eq!(parse_by_battery(&unknown_charge, true), Some((50, None)));
+        unknown_charge[19] = 0;
+        assert_eq!(parse_by_battery(&unknown_charge, false), None);
 
         // Corrupt checksum / bad length / >100% rejected.
         let mut bad_crc = g98_v2.clone();
@@ -2460,6 +2458,65 @@ mod tests {
         bad_level[5] = 101;
         bad_level[19] = sum_u8(&bad_level[..19]);
         assert_eq!(parse_by_battery(&bad_level, false), None);
+    }
+
+    #[test]
+    fn fa09_uses_the_online_query_when_by_cannot_identify_the_keyboard() {
+        use KeyboardQuery::*;
+        let product = "2.4g wireless receiver";
+        let legacy = Some(Online { try_identity: true });
+        for name in ["", "other keyboard"] {
+            assert_eq!(
+                keyboard_query(0xFA09, 0xFF02, Some(1), name, true, || panic!()),
+                legacy
+            );
+        }
+        assert_eq!(
+            keyboard_query(0xFA09, 0xFF02, None, product, false, || panic!()),
+            legacy
+        );
+        assert_eq!(
+            keyboard_query(0xFA09, 0xFF02, None, product, true, || None),
+            Some(Online {
+                try_identity: false
+            })
+        );
+        for page in [0xFF02, 0xFF04] {
+            assert_eq!(
+                keyboard_query(0xFA09, page, None, product, true, || by_identity(
+                    0xFA09,
+                    [3, 0, 0, 0, 1, 0xDF]
+                )),
+                Some(Battery {
+                    name: "迈从 K99 V2",
+                    generic: false
+                })
+            );
+        }
+        assert_eq!(
+            keyboard_query(0xFA09, 0xFF04, None, product, true, || None),
+            None
+        );
+        assert_eq!(
+            keyboard_query(0x024F, 0xFF02, None, product, true, || None),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_41e4_reads_battery_without_a_model_reply() {
+        for pid in [0x2001, 0x2004] {
+            assert!(matches!(
+                keyboard_query(pid, 0xFF02, Some(1), "2.4g wireless receiver", true, || {
+                    None
+                }),
+                Some(KeyboardQuery::Battery { generic: false, .. })
+            ));
+        }
+        assert_eq!(
+            keyboard_query(0x2001, 0xFF02, Some(2), "", false, || panic!()),
+            None
+        );
     }
 
     #[test]

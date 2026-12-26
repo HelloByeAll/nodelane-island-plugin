@@ -232,6 +232,11 @@ fn requires_live_reading(vid: u16, pid: u16) -> bool {
     (vid, pid) == (0x37D7, 0x2502) || providers::audio_brands::push_only(vid, pid)
 }
 
+fn allows_standard_battery(vid: u16, pid: u16) -> bool {
+    // FA60/FA65 只监听状态推送；共享键盘 ID 仍可使用描述符声明的标准电池用途。
+    !requires_live_reading(vid, pid) && !matches!((vid, pid), (0x1D57, 0xFA60 | 0xFA65))
+}
+
 fn probe_usb_receiver(
     instance: &str,
     vid: u16,
@@ -285,14 +290,7 @@ fn probe_usb_receiver(
     let mut readings = providers::query_receiver(&receiver, activity, batch).unwrap_or_default();
     readings.retain(|r| r.battery.is_none_or(|b| b <= 100));
     if readings.is_empty()
-        && !requires_live_reading(vid, pid)
-        && !matches!(
-            (vid, pid),
-            (0x05AC, 0x024F)
-                | (0x1D57, 0xFA60 | 0xFA65)
-                | (0x054C, 0x0E53 | 0x0EBF | 0x0FA8)
-                | (0x3554, 0xFA09)
-        )
+        && allows_standard_battery(vid, pid)
         && let Some(std_reading) = read_standard_from_collections(&receiver.collections, batch)
     {
         readings.push(std_reading);
@@ -424,7 +422,7 @@ fn probe_standalone_hid(path: &str, batch: &Batch) -> Option<Device> {
     }
     let col = Collection::from_path(path, None)?;
     // 插拔时父节点查询可能失败；这些设备仍必须通过各自的厂商回包校验。
-    if col.standard.is_empty() || requires_live_reading(col.vid, col.pid) {
+    if col.standard.is_empty() || !allows_standard_battery(col.vid, col.pid) {
         return None;
     }
     let mut handle = col.open_metadata()?;
@@ -740,6 +738,26 @@ fn emit_receiver_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_keyboards_keep_standard_hid_without_probing_push_only_receivers() {
+        for (vid, pid) in [
+            (0x3554, 0xFA09),
+            (0x3554, 0xFA0A),
+            (0x05AC, 0x024F),
+            (0x37D7, 0x2501),
+        ] {
+            assert!(allows_standard_battery(vid, pid));
+        }
+        for (vid, pid) in [
+            (0x37D7, 0x2502),
+            (0x1D57, 0xFA60),
+            (0x1D57, 0xFA65),
+            (0x1532, 0x0550),
+        ] {
+            assert!(!allows_standard_battery(vid, pid));
+        }
+    }
 
     #[test]
     fn group_key_collapses_interfaces_and_collections() {

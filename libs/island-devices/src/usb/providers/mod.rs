@@ -83,15 +83,6 @@ pub(crate) fn query_receiver(
     {
         return compx_atk::query(receiver, activity, batch);
     }
-    // BY 的 FF04 标记也见于 FA09 和 024F。协议识别、键盘忙或退避失败时不能转查 CompX。
-    if matches!(id, (0x3554, 0xFA09) | (0x05AC, 0x024F))
-        && receiver
-            .collections
-            .iter()
-            .any(|c| (c.usage_page, c.usage) == (0xFF04, 2))
-    {
-        return mchose_rapoo::query(receiver, activity, batch);
-    }
     // 专用协议包含在线检查。离线或驱动占用时也要阻止通用协议重复查询。
     if hid_models::handles(receiver.vid, receiver.pid) {
         return hid_models::query(receiver, activity, batch);
@@ -130,6 +121,7 @@ pub(crate) fn query_receiver(
     {
         return targeted::query(receiver, activity, batch);
     }
+    // 共享键盘的 FF04 可能只是附加集合，交给读取器按实际通信接口识别。
     for (_, provider) in PROVIDERS {
         batch.remaining()?;
         if let Some(readings) = provider(receiver, activity, batch)

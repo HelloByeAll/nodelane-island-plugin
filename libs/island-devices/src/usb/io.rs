@@ -610,6 +610,14 @@ impl HidHandle {
         collection: &Collection,
     ) -> Option<(u8, bool)> {
         for field in &collection.standard {
+            // FA09 的 FF04 厂商报告 06/8 在多款键盘恒报满电，只跳过该报告。
+            if (collection.vid, collection.pid) == (0x3554, 0xFA09)
+                && (collection.usage_page, collection.usage) == (0xFF04, 2)
+                && (field.report, field.report_id, collection.feature_len)
+                    == (BatteryReport::Feature, 6, 8)
+            {
+                continue;
+            }
             let report = match field.report {
                 BatteryReport::Input => {
                     self.get_input_report(batch, field.report_id, Duration::from_millis(300))
