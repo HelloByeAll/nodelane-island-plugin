@@ -4,22 +4,28 @@
 //! - CompX 17-byte report `0x08` (`0xFF02:0x0002` / `0xFF04:0x0002` interrupt & `0xFF04:0x0001` feature),
 //!   including ATK 8K Nano-L (`373B:11FE`), ATK 8K Nano-M (`373B:12E9`), VGN F1 MOBA (`3554:F503`),
 //!   IPI Qi Pro (`3554:FB4F`), IO Aurora (`3554:FB08`/`FB09`), and Pulsar XS-1 `ReadCIDMID` (`0x10`)
-//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:01BB`, X98 `258A:0233`)
+//! - CompX 20-byte report `0x13` keyboards (`3554:FA09`/`FA0A`, `258A:0150`/`01BB`, X98 `258A:0233`)
 //! - VGN Beiying N75 V2 / V108 / V87 V2 / V98 Pro V3: `0x13` receiver, `0x09` wired feature
-//! - ATK BitMouse 64-byte report `0x08` (`0xFF05:0x0001`) for `373B:1216` and all 69 ATK Hub BitMouse PIDs
-//! - ATK X1 NearLink 64-byte report `0x05`/`0x04` (`373B:108C` on `0xFFB3:0x0001`, `373B:108B` on `0xFFB2:0x0001`)
-//! - ATK N9 V2 大师版（Ultimate，`373B:1261/1262`）和 Ultra（`373B:12D6`）耳机：`0xFF90:0x0001` 报告 `0x55`
+//! - ATK BitMouse / Nano (`0xFF05:0x0001`), NearLink X1 / F1 / A9, HECHI、Holtek 和 HFD 键盘
+//! - ATK N9 V2 Ultimate / Pro / Ultra 耳机：`0xFF90:0x0001` 报告 `0x55`；初代在 special_io
+//! - ATK Mercury、VGN Siren V2 和 ZHOU 耳机
 //! - Evision `0x04`/`0x1A` keyboards on `0xFF1C:0x0092`: ATK Z87 Pro / ATK Keyboards (`0x373B`),
 //!   ATK V75X & VGN V98 Pro V2 (`320F:5088` / `320F:5055`), VGN N75 PRO / S99 & VXE V87 (`320F:5088`)
 //! - VGN Neon75 feature report `0x00` (`3151:5038` on `0xFFFF:0x0002`)
 //! - VGN Falcon 3 report `0xA0` (`391D:1A2A` on `0xFFA0:0x0002`, 33B & 64B variants)
-//! - VGN Dragonfly 3 Pro (`391D:1A03`) & Dragonfly 3 SE (`391D:1A01`) YJX `0x30` unnumbered 65B reports
-//! - VGN Dragonfly 3 Turbo+ (`391D:1A21`) & F1 V5 Turbo+ (`391D:1A23`) KC2 `0xB3`->`0xB4` reports (`0xFFC1:0x0001`)
+//! - VGN Dragonfly YJX `0x30`, ryMs `0xF7`/`0x8A`, KC2 `0xB3`->`0xB4`, F1 `25A7:FA7C` 双集合
 //! - VGN Dragonfly F2 Turbo+ (`391D:1A31`) Y2 `col05` online + battery reports
-//! - VGN Bytech V3 keyboards (`0xFF60:0x0061` `0x87`): V87 Pro V2 (`391D:2A06`) & V98 Pro V4 (`391D:2A03`/`2A04`/`2A0A`)
+//! - Bytech 键盘：V87 Pro V2、V98 Pro V4、ATK BYKB 与 GravaStar Mercury K98 Pro
 //! - EWEADN X98 8K: Bytech `0x87` (`258A:02D7`) and Wireless8K `0x66` (`372E:106C`)
 
 use std::time::{Duration, Instant};
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_VALUE_CAPS, HidP_Feature,
+    HidP_GetButtonCaps, HidP_GetCaps, HidP_GetValueCaps, HidP_Input, HidP_Output,
+};
+
+mod dedicated;
+mod zhou;
 
 use crate::{
     battery::Batch,
@@ -32,9 +38,10 @@ use crate::{
             vgn_beiying_receiver, x98_receiver_name,
         },
         io::{
-            Collection, HidHandle, any_keyboard_key_pressed, compx_checksum, strip_zero_report_id,
-            sum_u8,
+            Collection, HIDP_STATUS_SUCCESS, HidHandle, any_keyboard_key_pressed, compx_checksum,
+            strip_zero_report_id, sum_u8,
         },
+        topology::parse_root_usb_instance,
     },
 };
 
@@ -82,14 +89,18 @@ const ATK_KEYBOARDS: [u16; 9] = [
     0x1023, 0x1029, 0x10DA, 0x118D, 0x118F, 0x11FB, 0x305F, 0x3060, 0x4288,
 ];
 
-/// ATK Hub BitMouse PIDs (sorted). `0x1216` uses its own reply layout (`query_atk_bitmouse_1216`).
+// Nano 只查接收器，按描述符选择输入 ID；即使失败也不能退到通用 BitMouse 或 CompX。
+const ATK_NANO: &[u16] = &[
+    0x1155, 0x11DC, 0x1216, 0x124F, 0x1290, 0x1291, 0x12CD, 0x12D1, 0x12EA, 0x12F5, 0x1302, 0x1315,
+    0x1332, 0x133E, 0x133F, 0x1346, 0x1347, 0x1348, 0x134B, 0x1375,
+];
+
 const BIT_MOUSE: &[u16] = &[
-    0x1154, 0x1155, 0x11DB, 0x11DC, 0x1211, 0x1213, 0x1214, 0x1215, 0x1222, 0x1223, 0x1224, 0x123A,
-    0x124C, 0x124D, 0x124F, 0x1251, 0x1263, 0x1264, 0x1268, 0x1273, 0x127B, 0x1287, 0x1288, 0x128F,
-    0x1290, 0x1291, 0x1299, 0x129A, 0x129E, 0x12AF, 0x12B1, 0x12CD, 0x12CE, 0x12D0, 0x12D1, 0x12D2,
-    0x12D9, 0x12DC, 0x12DE, 0x12E1, 0x12E3, 0x12EA, 0x12EC, 0x12F1, 0x12F5, 0x1300, 0x1301, 0x1302,
-    0x1304, 0x1305, 0x1306, 0x1307, 0x1308, 0x130E, 0x130F, 0x1310, 0x1311, 0x1312, 0x1314, 0x1315,
-    0x1319, 0x1332, 0x1337, 0x1338, 0x133E, 0x133F, 0x1346, 0x1347, 0x1348, 0x134B,
+    0x1154, 0x11DB, 0x1211, 0x1213, 0x1214, 0x1215, 0x1222, 0x1223, 0x1224, 0x123A, 0x124C, 0x124D,
+    0x1251, 0x1263, 0x1264, 0x1268, 0x1273, 0x127B, 0x1287, 0x1288, 0x128F, 0x1299, 0x129A, 0x129E,
+    0x12AF, 0x12B1, 0x12CE, 0x12D0, 0x12D2, 0x12D9, 0x12DC, 0x12DE, 0x12E1, 0x12E3, 0x12EC, 0x12F1,
+    0x1300, 0x1301, 0x1304, 0x1305, 0x1306, 0x1307, 0x1308, 0x130E, 0x130F, 0x1310, 0x1311, 0x1312,
+    0x1314, 0x1319, 0x1337, 0x1338,
 ];
 
 /// Hardware-verified CompX 17-byte `0xFF02:0x0002` models (never fall through to other vendor frames).
@@ -476,12 +487,23 @@ const COMPX_OFFICIAL: &[(u16, u16)] = &[
     (0x391D, 0x1A33),
 ];
 
-/// Additional measured CompX `0xFF02:0x0002` report-8 receivers from HaloBattery `pulsar.py`.
+/// 额外确认使用 FF02:0002 双向 17 字节报告 08 的设备，含有线型号。
 const COMPX_EXTRA: &[(u16, u16)] = &[
     (0x33E4, 0x3854),
+    (0x3554, 0xF500),
     (0x3554, 0xF520),
+    (0x3554, 0xF522),
     (0x3554, 0xF527),
     (0x3554, 0xF55D),
+    (0x3554, 0xF5A2),
+    (0x3554, 0xF5A9),
+    (0x3554, 0xF5AC),
+    (0x3554, 0xF5BB),
+    (0x3554, 0xF5E1),
+    (0x3554, 0xFB29),
+    (0x3554, 0xFB2A),
+    (0x3554, 0xFB63),
+    (0x35BB, 0xD017),
     (0x3770, 0x0300),
 ];
 
@@ -489,11 +511,6 @@ const COMPX_EXTRA: &[(u16, u16)] = &[
 struct MousePollState {
     asleep: bool,
     last_probe: Option<Instant>,
-}
-
-#[derive(Default)]
-struct NearlinkState {
-    request_code: u16,
 }
 
 #[derive(Default)]
@@ -516,6 +533,7 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
     matches!(
         vid,
         0x1B1C
+            | 0x25A7
             | SINOWEALTH_VID
             | 0x260D
             | YICHIP_VID
@@ -540,6 +558,10 @@ pub(crate) fn query(
         return None;
     }
     let (vid, pid) = (receiver.vid, receiver.pid);
+    let (_, parent_vid, parent_pid) = parse_root_usb_instance(&receiver.instance)?;
+    if (parent_vid, parent_pid) != (vid, pid) {
+        return None;
+    }
     if let Some((_, name)) = atk_n9_v2_receiver(vid, pid) {
         return query_atk_n9_v2(receiver, batch, name);
     }
@@ -549,6 +571,35 @@ pub(crate) fn query(
 
     match (vid, pid) {
         // Dedicated descriptor-verified ATK / VGN / VXE / CompX receivers
+        (ATK_VID, 0x107C) => return dedicated::mercury(receiver, activity, batch),
+        (ATK_VID, 0x111F | 0x114E) => return dedicated::hfd(receiver, batch),
+        (ATK_VID, 0x1196 | 0x1148) => {
+            return with_mouse_sleep_gate(receiver, activity, batch, "hechi", |r, _, b| {
+                dedicated::hechi(r, b)
+            });
+        }
+        (ATK_VID, 0x100F | 0x10D8 | 0x10F0 | 0x10F1 | 0x1178) => {
+            return with_mouse_sleep_gate(receiver, activity, batch, "holtek", |r, _, b| {
+                dedicated::holtek(r, b)
+            });
+        }
+        (0x25A7, 0xFA7C)
+            if receiver
+                .collections
+                .iter()
+                .any(|c| vgn_f1_identity(&c.manufacturer, &c.product)) =>
+        {
+            return with_mouse_sleep_gate(receiver, activity, batch, "vgn_f1", |r, _, b| {
+                dedicated::vgn_f1(r, b)
+            });
+        }
+        (0x372E, 0x10BB) => return zhou::query(receiver, batch),
+        (VGN_NEW_VID, 0x0010 | 0x0003) => return dedicated::siren(receiver, batch),
+        (VGN_NEW_VID, _) if dedicated::ry_ms_model(pid).is_some() => {
+            return with_mouse_sleep_gate(receiver, activity, batch, "ry_ms", |r, _, b| {
+                dedicated::ry_ms(r, b)
+            });
+        }
         (ATK_VID, 0x11FE) => {
             return with_mouse_sleep_gate(receiver, activity, batch, "atk_nano_l", |r, _, b| {
                 query_atk_nano_receiver(r, b)
@@ -559,19 +610,23 @@ pub(crate) fn query(
                 query_atk_nano_m(r, b)
             });
         }
-        (ATK_VID, 0x108C | 0x108B) => {
-            return with_mouse_sleep_gate(receiver, activity, batch, "atk_nearlink", |r, a, b| {
-                query_atk_nearlink(r, a, b)
-            });
+        (ATK_VID, 0x108C | 0x108B | 0x1179 | 0x1156 | 0x11B5) => {
+            return with_mouse_sleep_gate(
+                receiver,
+                activity,
+                batch,
+                "atk_nearlink",
+                query_atk_nearlink,
+            );
         }
         (ATK_VID, 0x1119 | 0x111A) => {
             return with_mouse_sleep_gate(receiver, activity, batch, "compx_feat", |r, _, b| {
                 query_compx_feature(r, b)
             });
         }
-        (ATK_VID, 0x1216) => {
-            return with_mouse_sleep_gate(receiver, activity, batch, "bitmouse_1216", |r, _, b| {
-                query_atk_bitmouse_1216(r, b)
+        (ATK_VID, _) if ATK_NANO.contains(&pid) => {
+            return with_mouse_sleep_gate(receiver, activity, batch, "bitmouse_nano", |r, _, b| {
+                query_atk_nano_bitmouse(r, b)
             });
         }
         (ATK_VID, _) if is_atk_evision_keyboard_pid(pid) => {
@@ -581,7 +636,7 @@ pub(crate) fn query(
         (EVISION_VID, 0x5088 | 0x5055) => {
             return query_shared_320f_keyboard(receiver, activity, batch);
         }
-        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x01BB | 0x0233) => {
+        (COMPX_VID, 0xFA09 | 0xFA0A) | (SINOWEALTH_VID, 0x0150 | 0x01BB | 0x0233) => {
             return query_compx_keyboard_13(receiver, batch);
         }
         (SINOWEALTH_VID, 0x02D7) | (0x372E, 0x106C) => {
@@ -597,17 +652,12 @@ pub(crate) fn query(
                 query_io_aurora(r, b)
             });
         }
-        (VGN_NEW_VID, 0x1A01) => {
-            return with_mouse_sleep_gate(receiver, activity, batch, "vgn_df3_se", |r, _, b| {
-                query_vgn_dragonfly_3_se(r, b)
+        (VGN_NEW_VID, 0x1A01 | 0x1A03 | 0x1A09) => {
+            return with_mouse_sleep_gate(receiver, activity, batch, "vgn_yjx", |r, _, b| {
+                query_vgn_dragonfly_3(r, b)
             });
         }
-        (VGN_NEW_VID, 0x1A03) => {
-            return with_mouse_sleep_gate(receiver, activity, batch, "vgn_df3_pro", |r, _, b| {
-                query_vgn_dragonfly_3_pro(r, b)
-            });
-        }
-        (VGN_NEW_VID, 0x1A21 | 0x1A23) => {
+        (VGN_NEW_VID, _) if kc2_model(pid).is_some() => {
             return with_mouse_sleep_gate(receiver, activity, batch, "vgn_kc2", |r, _, b| {
                 query_vgn_turbo_plus_kc2(r, b)
             });
@@ -617,13 +667,20 @@ pub(crate) fn query(
                 query_vgn_falcon3(r, b)
             });
         }
-        (VGN_NEW_VID, 0x1A31) => {
+        (VGN_NEW_VID, 0x1A31)
+            if receiver
+                .collections
+                .iter()
+                .any(is_vgn_f2_turbo_plus_collection) =>
+        {
             return with_mouse_sleep_gate(receiver, activity, batch, "vgn_f2_tp", |r, _, b| {
                 query_vgn_f2_turbo_plus(r, b)
             });
         }
         (VGN_NEW_VID, 0x2A06) => return query_vgn_v87_pro_v2(receiver, batch),
-        (VGN_NEW_VID, 0x2A03 | 0x2A04 | 0x2A0A) => return query_vgn_v98_pro_v4(receiver, batch),
+        (VGN_NEW_VID, 0x2A03 | 0x2A04 | 0x2A0A | 0x200B | 0x200C | 0x201C)
+        | (ATK_VID, 0x1242 | 0x1244 | 0x124B | 0x1255)
+        | (0x372E, 0x10E5 | 0x10FE) => return query_bytech_v4(receiver, activity, batch),
         _ => {}
     }
 
@@ -678,6 +735,10 @@ fn is_atk_evision_keyboard_pid(pid: u16) -> bool {
     ATK_Z87_PRO.contains(&pid) || ATK_KEYBOARDS.contains(&pid)
 }
 
+pub(crate) fn vgn_f1_identity(manufacturer: &str, product: &str) -> bool {
+    manufacturer == "Compx" && product == "VGN F1"
+}
+
 fn unique_collection(
     collections: &[Collection],
     mut pred: impl FnMut(&Collection) -> bool,
@@ -685,6 +746,172 @@ fn unique_collection(
     let mut iter = collections.iter().filter(|c| pred(c));
     let first = iter.next()?;
     iter.next().is_none().then_some(first)
+}
+
+// 先按物理设备、厂商用途检查唯一性，不能靠报告长度筛掉同用途的歧义集合。
+fn endpoint(receiver: &UsbReceiver, usage: (u16, u16)) -> Option<&Collection> {
+    unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (receiver.vid, receiver.pid) && (c.usage_page, c.usage) == usage
+    })
+}
+
+// 只在 HID 路径的硬件 ID 段核对接口；序列号里的 MI、Col 字样不能用来选择集合。
+fn hid_path_suffix(path: &str, vid: u16, pid: u16) -> Option<String> {
+    let (kind, rest) = path.split_once('#')?;
+    let (hardware, instance) = rest.split_once('#')?;
+    if !kind.eq_ignore_ascii_case(r"\\?\hid")
+        || instance.is_empty()
+        || instance.contains(['\\', '/', '\0'])
+        || instance.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let hardware = hardware.to_ascii_uppercase();
+    let mut suffix = hardware.strip_prefix(&format!("VID_{vid:04X}&PID_{pid:04X}"))?;
+    if let Some(rev) = suffix.strip_prefix("&REV_") {
+        if !rev.get(..4)?.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        suffix = &rev[4..];
+    }
+    (suffix.is_empty()
+        || (suffix.starts_with('&')
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'&' | b'_'))))
+    .then(|| suffix.to_owned())
+}
+
+// 集合长度只是各报告的最大值。每个 ID 必须能独立证明为一个完整的字节数组。
+fn byte_layout(values: &[HIDP_VALUE_CAPS], id: u8, max: usize) -> Option<usize> {
+    let mut lengths = [0usize; 256];
+    let mut longest = 0;
+    for v in values {
+        let len = &mut lengths[usize::from(v.ReportID)];
+        if v.IsAlias || v.BitSize != 8 || v.ReportCount == 0 || *len != 0 {
+            return None;
+        }
+        *len = usize::from(v.ReportCount) + 1;
+        longest = longest.max(*len);
+    }
+    let len = lengths[usize::from(id)];
+    (len > 0 && longest == max && (lengths[0] == 0 || values.len() == 1)).then_some(len)
+}
+
+// Windows 会将部分厂商 Data,Array 归为按钮。仅允许单个 0..255 选择器数组或计数吻合的固定用法。
+fn button_array(field: &HIDP_BUTTON_CAPS, id: u8, max: usize) -> bool {
+    if field.IsAlias || field.ReportID != id || field.BitField & 3 != 0 {
+        return false;
+    }
+    if field.IsRange {
+        // SAFETY: IsRange 决定联合体的有效成员。
+        let usage = unsafe { field.Anonymous.Range };
+        (usage.UsageMin, usage.UsageMax) == (0, 255)
+    } else {
+        // SAFETY: 固定用法用 NotRange 视图，两个用法槽位应相同。
+        let usage = unsafe { field.Anonymous.NotRange };
+        usage.Usage == usage.Reserved1 && usize::from(field.ReportCount) + 1 == max
+    }
+}
+
+fn report_len(c: &Collection, kind: HIDP_REPORT_TYPE, id: u8) -> Option<usize> {
+    let data = c.preparsed();
+    let (max, values, buttons) = if kind == HidP_Input {
+        let mut caps = HIDP_CAPS::default();
+        // SAFETY: Collection 只缓存了输出和 Feature 计数，输入计数从其持有的预解析数据读取。
+        if unsafe { HidP_GetCaps(data, &mut caps) }.0 != HIDP_STATUS_SUCCESS {
+            return None;
+        }
+        (
+            c.input_len,
+            caps.NumberInputValueCaps,
+            caps.NumberInputButtonCaps,
+        )
+    } else if kind == HidP_Output {
+        (
+            c.output_len,
+            c.number_output_value_caps,
+            c.number_output_button_caps,
+        )
+    } else if kind == HidP_Feature {
+        (
+            c.feature_len,
+            c.number_feature_value_caps,
+            c.number_feature_button_caps,
+        )
+    } else {
+        return None;
+    };
+    if !(2..=4096).contains(&max) {
+        return None;
+    }
+    if (values, buttons) == (0, 1) {
+        let mut field = HIDP_BUTTON_CAPS::default();
+        let mut n = 1;
+        // SAFETY: 缓冲区只容纳一个按钮数组，成功后还要核对返回数量。
+        let status = unsafe { HidP_GetButtonCaps(kind, &mut field, &mut n, data) };
+        return (status.0 == HIDP_STATUS_SUCCESS && n == 1 && button_array(&field, id, max))
+            .then_some(max);
+    }
+    if buttons != 0 || !(1..=64).contains(&values) {
+        return None;
+    }
+    let mut fields = vec![HIDP_VALUE_CAPS::default(); usize::from(values)];
+    let mut n = values;
+    // SAFETY: n 为已分配的条目数，调用后检查实际数量。
+    if unsafe { HidP_GetValueCaps(kind, fields.as_mut_ptr(), &mut n, data) }.0
+        != HIDP_STATUS_SUCCESS
+        || n != values
+    {
+        return None;
+    }
+    // 两款 Nano 将同一段 63 字节输入声明两次，限 Windows 确认唯一 08/64 的情况。
+    if kind == HidP_Input
+        && c.vid == ATK_VID
+        && matches!(c.pid, 0x1216 | 0x11DC)
+        && id == 8
+        && max == 64
+        && fields.len() == 2
+        && fields
+            .iter()
+            .all(|v| !v.IsAlias && v.ReportID == 8 && v.BitSize == 8 && v.ReportCount == 63)
+        && c.unique_input_id() == Some(8)
+    {
+        return Some(64);
+    }
+    byte_layout(&fields, id, max)
+}
+
+fn report_pair(c: &Collection, input: u8, output: u8, len: usize) -> bool {
+    report_len(c, HidP_Input, input) == Some(len)
+        && report_len(c, HidP_Output, output) == Some(len)
+        && c.supports_pair(input, output)
+}
+
+// 同集合有更长的报告时，Windows 可能把短报告补到集合最大长度。只接受完整报告或完整补零。
+fn report_data(raw: &[u8], len: usize, max: usize) -> Option<&[u8]> {
+    let data = raw.get(..len)?;
+    (raw.len() == len || (raw.len() == max && raw[len..].iter().all(|&b| b == 0))).then_some(data)
+}
+
+fn sole_pair(c: &Collection, id: u8, len: usize) -> bool {
+    (c.input_len, c.output_len) == (len, len)
+        && report_pair(c, id, id, len)
+        && c.unique_input_id() == Some(id)
+        && c.unique_output_id() == Some(id)
+}
+
+fn bolutek_input_len(c: &Collection, min_input: usize) -> Option<usize> {
+    // 部分 C-Media 固件将 64 字节输出全标为 Constant；输入仍须独立证明为报告 55。
+    if !(min_input..=64).contains(&c.input_len) || c.output_len != 64 || !c.supports_input(0x55) {
+        return None;
+    }
+    if !c.has_constant_only_output()
+        && !(c.supports_output(0x55) && report_len(c, HidP_Output, 0x55) == Some(64))
+    {
+        return None;
+    }
+    report_len(c, HidP_Input, 0x55).filter(|n| *n >= min_input)
 }
 
 fn unique_mapped_collection<'a, T>(
@@ -787,7 +1014,7 @@ fn parse_compx_general(report: &[u8], vendor: u16) -> Option<(u8, Option<bool>)>
     {
         return None;
     }
-    if vendor == PULSAR_VID && report[2] != 0 {
+    if report[2] == 0xFF || (vendor == PULSAR_VID && report[2] != 0) {
         return None;
     }
     if report[16] != compx_checksum(&report[..16]) {
@@ -798,6 +1025,94 @@ fn parse_compx_general(report: &[u8], vendor: u16) -> Option<(u8, Option<bool>)>
         return None;
     }
     Some((report[6], Some(report[7] != 0)))
+}
+
+fn compx_mi01(vid: u16, pid: u16) -> bool {
+    matches!(
+        (vid, pid),
+        (
+            COMPX_VID,
+            0xF502
+                | 0xF54F
+                | 0xF5A2
+                | 0xF5A9
+                | 0xF5AC
+                | 0xF5D5
+                | 0xF5E1
+                | 0xFB29
+                | 0xFB2A
+                | 0xFB3E
+                | 0xFB49..=0xFB4B | 0xFB50 | 0xFB52 | 0xFB54 | 0xFB58 | 0xFB63
+        ) | (
+            VGN_NEW_VID,
+            0x1005 | 0x102D | 0x1039 | 0x1A05 | 0x1A1A | 0x1A2F..=0x1A32
+        ) | (0x35BB, 0xD017 | 0xD3FB)
+    )
+}
+
+// VGN HUB 和前行者 8K 的电压曲线。相邻等斜率的 5% 区间合并后插值，最低档和 3540mV 有单独修正。
+fn voltage_percent(mv: u16, charging: bool) -> Option<u8> {
+    let (base, pct, step) = match mv {
+        2500..=3050 => return Some(1),
+        3051..=3419 => (3050, 0, 370),
+        3540 => return Some(16),
+        3420..=3719 => (3420, 5, 60),
+        3720..=3919 => (3720, 30, 40),
+        3920..=4079 => (3920, 55, 20),
+        4080..=4109 => (4080, 95, 30),
+        4110..=4500 => return Some(if charging { 99 } else { 100 }),
+        _ => return None,
+    };
+    Some((pct + ((mv - base) * 5 + step / 2) / step).max(1) as u8)
+}
+
+fn parse_compx_device(raw: &[u8], vid: u16, pid: u16, product: &str) -> Option<(u8, Option<bool>)> {
+    let (mut level, mut charging) = parse_compx_general(raw, vid)?;
+    let mv = u16::from_be_bytes([raw[8], raw[9]]);
+    if compx_mi01(vid, pid) {
+        if raw[2..5] != [0; 3] || !matches!(raw[5], 2 | 4) {
+            return None;
+        }
+        // 只有下列三条链路有插拔充电对照；其他固件的同一字节不能推断充电。
+        let known = matches!(
+            (vid, pid),
+            (COMPX_VID, 0xF5AC | 0xFB50) | (VGN_NEW_VID, 0x1005)
+        );
+        if (known
+            || matches!(
+                (vid, pid),
+                (COMPX_VID, 0xFB3E | 0xFB2A | 0xF5E1) | (VGN_NEW_VID, 0x1A1A) | (0x35BB, _)
+            ))
+            && raw[5] != 2
+        {
+            return None;
+        }
+        if (known && raw[7] > 1) || (level == 0 && !(known && raw[7] == 1)) {
+            return None;
+        }
+        charging = known.then_some(raw[7] == 1);
+    }
+    match (vid, pid) {
+        // A9 Air+ 原生接收器的充电字段是布尔值，不能沿用非零即充电的通用规则。
+        (ATK_VID, 0x1278) if raw[7] > 1 => return None,
+        (PULSAR_VID, 0x5501) => charging = Some(raw[7] == 1),
+        // Noir、Teevolution 和 GravaStar 的电量查询相同，充电位没有对应型号的插拔对照。
+        (COMPX_VID, 0xF500 | 0xF522 | 0xF54B | 0xF5BB) => {
+            if raw[2] != 0 {
+                return None;
+            }
+            charging = None;
+        }
+        (VGN_NEW_VID, 0x1005 | 0x1A05) if !(raw[7] == 1 && level == 100) => {
+            level = voltage_percent(mv, raw[7] == 1).unwrap_or(level);
+        }
+        // F517 还用于 Scyrox，不能仅凭 PID 换算。
+        (COMPX_VID, 0xF517) if product.trim() == "EWEADN 8K" => {
+            level = voltage_percent(mv, false).unwrap_or(level);
+        }
+        _ => {}
+    }
+    Some((level, charging))
 }
 
 fn parse_compx_strict_01(report: &[u8]) -> Option<(u8, Option<bool>)> {
@@ -893,8 +1208,25 @@ fn has_compx_framed_collection(collections: &[Collection]) -> bool {
     unique_collection(collections, is_compx_framed_collection).is_some()
 }
 
+pub(in crate::usb) const R1_SE_PLUS: &str = "ATK VXE R1 SE+";
+
 fn compx_dynamic_name(receiver: &UsbReceiver) -> Option<String> {
     match (receiver.vid, receiver.pid) {
+        // F58F 和 1085 都有多个型号，只认明确标出 SE+ 的产品名；通用 1K 接收器保留独立读数。
+        (COMPX_VID, 0xF58F) | (ATK_VID, 0x1085) => {
+            let product = receiver.product_lower();
+            let model = product.strip_prefix("atk ").unwrap_or(&product);
+            matches!(model, "vxe r1 se+" | "vxe r1 se+ 2.4g dongle").then(|| R1_SE_PLUS.to_owned())
+        }
+        (ATK_VID, 0x101A) if receiver.product_lower() == "atk mouse 1k dongle" => {
+            Some("ATK 1K 接收器".to_owned())
+        }
+        (COMPX_VID, 0xFB29 | 0xFB2A) => Some("Akko Pulse01".to_owned()),
+        (COMPX_VID, 0xF5A2 | 0xF5A9) => Some("玄熊猫 P1".to_owned()),
+        (COMPX_VID, 0xF5AC) => Some("玄熊猫 Ultra 4K".to_owned()),
+        (COMPX_VID, 0xF5E1) => Some("IROK HE3".to_owned()),
+        (COMPX_VID, 0xFB5F | 0xFB63) => Some("EXX Alpha 6".to_owned()),
+        (VGN_NEW_VID, 0x1005 | 0x1A05) => Some("VGN 蜻蜓 3 Master+".to_owned()),
         (COMPX_VID, 0xF510) => {
             for col in &receiver.collections {
                 let trimmed = col.product.trim();
@@ -930,7 +1262,19 @@ fn query_compx_framed_mouse(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, is_compx_framed_collection)?;
+    let col = endpoint(receiver, (0xFF02, 2))?;
+    let mi01 = compx_mi01(receiver.vid, receiver.pid);
+    let strict = mi01
+        || matches!(
+            (receiver.vid, receiver.pid),
+            (PULSAR_VID, 0x5501) | (COMPX_VID, 0xF500 | 0xF522 | 0xF54B | 0xF5BB)
+        );
+    if (mi01 && col.interface != Some(1))
+        || !is_compx_framed_collection(col)
+        || (strict && !sole_pair(col, 8, COMPX_LEN))
+    {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let req = compx_request();
     let (level, charging) = read_interrupt_battery(
@@ -941,7 +1285,7 @@ fn query_compx_framed_mouse(
         4,
         6,
         Duration::from_millis(650),
-        |reply| parse_compx_general(reply, receiver.vid),
+        |reply| parse_compx_device(reply, receiver.vid, receiver.pid, &col.product),
     )?;
 
     let mut reading = UsbReading::single(level, charging).with_kind(Kind::Mouse);
@@ -984,13 +1328,14 @@ fn query_compx_framed_mouse(
 
 /// `CompxFeature`: `373B:1119` and `373B:111A` on `0xFF04:0x0001` (`feat == 17, in == 17`).
 fn query_compx_feature(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.usage_page, c.usage) == (0xFF04, 0x0001)
-            && c.feature_len == COMPX_LEN
-            && c.input_len == COMPX_LEN
-            && c.supports_feature(COMPX_REPORT_ID)
-            && c.supports_input(COMPX_REPORT_ID)
-    })?;
+    let col = endpoint(receiver, (0xFF04, 1))?;
+    if col.feature_len != COMPX_LEN
+        || col.input_len != COMPX_LEN
+        || !col.supports_feature(COMPX_REPORT_ID)
+        || !col.supports_input(COMPX_REPORT_ID)
+    {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let _ = handle.flush_queue();
     let req = compx_request();
@@ -1316,17 +1661,35 @@ fn is_compx_keyboard_13(c: &Collection) -> bool {
 }
 
 fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    // 带 FF04 标记的 FA09 由前序迈从读取器消歧；休眠或识别失败都不能再发一轮通用查询。
+    if (receiver.vid, receiver.pid) == (COMPX_VID, 0xFA09)
+        && receiver
+            .collections
+            .iter()
+            .any(|c| (c.usage_page, c.usage) == (0xFF04, 2))
+    {
+        return None;
+    }
     if any_keyboard_key_pressed() {
         return None;
     }
-    let col = unique_collection(&receiver.collections, is_compx_keyboard_13)?;
-    let x98 = if (receiver.vid, receiver.pid) == (SINOWEALTH_VID, 0x0233) {
-        if col.interface != Some(1) || (col.vid, col.pid) != (receiver.vid, receiver.pid) {
-            return None;
+    let col = endpoint(receiver, (0xFF02, 2))?;
+    if !is_compx_keyboard_13(col) {
+        return None;
+    }
+    if receiver.vid == SINOWEALTH_VID && !sole_pair(col, 0x13, COMPX_KB_LEN) {
+        return None;
+    }
+    let name = match (receiver.vid, receiver.pid) {
+        (SINOWEALTH_VID, 0x0150) => Some("2.4G 无线键盘（258A:0150）"),
+        (SINOWEALTH_VID, 0x01BB) => Some("2.4G 无线键盘（258A:01BB）"),
+        (SINOWEALTH_VID, 0x0233) => {
+            if col.interface != Some(1) {
+                return None;
+            }
+            Some(x98_receiver_name(col.vid, col.pid, &col.product_lower())?)
         }
-        Some(x98_receiver_name(col.vid, col.pid, &col.product_lower())?)
-    } else {
-        None
+        _ => None,
     };
     let mut handle = col.open_read_write()?;
     let mut charging_verified = receiver.vid == COMPX_VID;
@@ -1362,12 +1725,22 @@ fn query_compx_keyboard_13(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
         &mut handle,
         batch,
         COMPX_KB_CMD_BATTERY,
-        Duration::from_millis(800),
-        parse_compx_kb_battery,
+        Duration::from_millis(if receiver.vid == SINOWEALTH_VID {
+            2500
+        } else {
+            800
+        }),
+        |raw| {
+            if receiver.vid == SINOWEALTH_VID {
+                parse_vgn_dongle_battery(raw, receiver.pid)
+            } else {
+                parse_compx_kb_battery(raw)
+            }
+        },
     )?;
     let mut reading =
         UsbReading::single(level, charging.filter(|_| charging_verified)).with_kind(Kind::Keyboard);
-    reading.name = x98.map(str::to_owned);
+    reading.name = name.map(str::to_owned);
     Some(vec![reading])
 }
 
@@ -1387,17 +1760,23 @@ fn parse_vgn_wired_battery(report: &[u8]) -> Option<(u8, Option<bool>)> {
 }
 
 fn parse_vgn_dongle_battery(report: &[u8], pid: u16) -> Option<(u8, Option<bool>)> {
-    let frame = valid_compx_kb_frame(report, COMPX_KB_CMD_BATTERY)?;
-    if frame[1..5] != [COMPX_KB_CMD_BATTERY, 1, 0, 2] || !(1..=100).contains(&frame[5]) {
+    // 只有 0150 的 1K 固件允许尾校验和为零，也只有它要求第 4 字节必须是 02。
+    if report.len() != COMPX_KB_LEN
+        || !report.starts_with(&[COMPX_KB_REPORT_ID, COMPX_KB_CMD_BATTERY, 1, 0])
+        || (pid == 0x0150 && report[4] != 2)
+        || !(1..=100).contains(&report[5])
+        || (report[19] != sum_u8(&report[..19]) && !(pid == 0x0150 && report[19] == 0))
+    {
         return None;
     }
     // 只有 V98 Pro V3 (024F) 和 V108 有同电量插拔充电线的对照抓包。
-    let charging = match (pid, frame[6]) {
-        (0x024F | 0x2A02, 0 | 1) => Some(false),
-        (0x024F | 0x2A02, 0x10) => Some(true),
+    let charging = match (pid, report[6]) {
+        (0x024F, flags) => Some(flags & 0x10 != 0),
+        (0x2A02, 0 | 1) => Some(false),
+        (0x2A02, 0x10) => Some(true),
         _ => None,
     };
-    Some((frame[5], charging))
+    Some((report[5], charging))
 }
 
 fn query_vgn_beiying(
@@ -1406,19 +1785,22 @@ fn query_vgn_beiying(
     name: &str,
     wired: bool,
 ) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        if (c.vid, c.pid) != (receiver.vid, receiver.pid) || c.interface != Some(1) {
-            return false;
-        }
-        if wired {
-            // Windows 下 N75 V2 的 Feature 09 在 FF02:0002；不能误用同接口的 6/1032 字节报告。
-            matches!((c.usage_page, c.usage), (0xFF02, 1 | 2) | (0xFF00, 1))
+    let col = if wired {
+        // Windows 下 N75 V2 的 Feature 09 在 FF02:0002；不能误用同接口的 6/1032 字节报告。
+        unique_collection(&receiver.collections, |c| {
+            (c.vid, c.pid) == (receiver.vid, receiver.pid)
+                && c.interface == Some(1)
+                && matches!((c.usage_page, c.usage), (0xFF02, 1 | 2) | (0xFF00, 1))
                 && c.feature_len == VGN_WIRED_LEN
                 && c.supports_feature(VGN_WIRED_BATTERY[0])
-        } else {
-            is_compx_keyboard_13(c)
+        })?
+    } else {
+        let c = endpoint(receiver, (0xFF02, 2))?;
+        if c.interface != Some(1) || !sole_pair(c, COMPX_KB_REPORT_ID, COMPX_KB_LEN) {
+            return None;
         }
-    })?;
+        c
+    };
     let product = if col.product.is_empty() {
         receiver.product_lower()
     } else {
@@ -1445,7 +1827,7 @@ fn query_vgn_beiying(
             &mut handle,
             batch,
             COMPX_KB_CMD_BATTERY,
-            Duration::from_millis(800),
+            Duration::from_millis(2500),
             |report| parse_vgn_dongle_battery(report, receiver.pid),
         )?
     };
@@ -1490,17 +1872,20 @@ fn parse_bit_mouse_standard(reply: &[u8]) -> Option<u8> {
     Some(percent)
 }
 
-fn parse_bit_mouse_1216_reply(reply: &[u8], command: u8) -> Option<u8> {
-    if reply.len() < 8
-        || reply[0] != BITMOUSE_REPORT_ID
-        || reply[1] != BITMOUSE_MARKER
-        || reply[2] == 0xFF
+fn parse_nano_value(reply: &[u8], input_id: u8, command: u8) -> Option<u8> {
+    // Nano 的首个载荷字节随固件而变；必须核对成功状态、命令和声明的数据长度。
+    if !(8..=64).contains(&reply.len())
+        || reply[0] != input_id
+        || reply[2] != 0
         || reply[5] != command
-        || reply[6] < 1
+        || !(1..=reply.len() - 7).contains(&usize::from(reply[6]))
     {
         return None;
     }
-    Some(reply[7])
+    match (command, reply[7]) {
+        (BITMOUSE_CMD_BATTERY, 0..=100) | (BITMOUSE_CMD_CHARGING, 0 | 1) => Some(reply[7]),
+        _ => None,
+    }
 }
 
 fn is_bitmouse_collection(col: &Collection) -> bool {
@@ -1509,39 +1894,35 @@ fn is_bitmouse_collection(col: &Collection) -> bool {
         && col.supports_pair(BITMOUSE_REPORT_ID, BITMOUSE_REPORT_ID)
 }
 
-fn query_atk_bitmouse_1216(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, is_bitmouse_collection)?;
-    let mut handle = col.open_read_write()?;
-    let batt_req = bit_mouse_request(BITMOUSE_CMD_BATTERY, 1);
-    let level = read_interrupt_battery(
-        &mut handle,
-        batch,
-        &batt_req,
-        BITMOUSE_LEN,
-        4,
-        8,
-        Duration::from_millis(700),
-        |r| parse_bit_mouse_1216_reply(r, BITMOUSE_CMD_BATTERY),
-    )?;
-    if !(1..=100).contains(&level) {
+fn query_atk_nano_bitmouse(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = endpoint(receiver, (0xFF05, 1))?;
+    if !(8..=BITMOUSE_LEN).contains(&col.input_len)
+        || col.output_len != BITMOUSE_LEN
+        || col.unique_output_id() != Some(BITMOUSE_REPORT_ID)
+    {
         return None;
     }
-    let chg_req = bit_mouse_request(BITMOUSE_CMD_CHARGING, 1);
-    let charging = read_interrupt_battery(
-        &mut handle,
-        batch,
-        &chg_req,
-        BITMOUSE_LEN,
-        0,
-        8,
-        Duration::from_millis(400),
-        |r| parse_bit_mouse_1216_reply(r, BITMOUSE_CMD_CHARGING),
-    )
-    .and_then(|v| match v {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    });
+    let id = col.unique_input_id()?;
+    if report_len(col, HidP_Output, 8) != Some(BITMOUSE_LEN)
+        || report_len(col, HidP_Input, id) != Some(col.input_len)
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    let mut read = |cmd, ms| {
+        handle.write_read_until(
+            batch,
+            &bit_mouse_request(cmd, 1),
+            Duration::from_millis(ms),
+            |r| {
+                (r.len() == col.input_len)
+                    .then(|| parse_nano_value(r, id, cmd))
+                    .flatten()
+            },
+        )
+    };
+    let level = read(BITMOUSE_CMD_BATTERY, 700)?;
+    let charging = read(BITMOUSE_CMD_CHARGING, 250).map(|v| v == 1);
     Some(vec![
         UsbReading::single(level, charging).with_kind(Kind::Mouse),
     ])
@@ -1561,13 +1942,12 @@ fn query_atk_bitmouse_standard(receiver: &UsbReceiver, batch: &Batch) -> Option<
             let chg_req = bit_mouse_request(BITMOUSE_CMD_CHARGING, target);
             let charging = handle
                 .write_read_until(batch, &chg_req, Duration::from_millis(250), |r| {
-                    parse_bit_mouse_1216_reply(r, BITMOUSE_CMD_CHARGING)
+                    if r.len() != BITMOUSE_LEN || r[1] != BITMOUSE_MARKER {
+                        return None;
+                    }
+                    parse_nano_value(r, BITMOUSE_REPORT_ID, BITMOUSE_CMD_CHARGING)
                 })
-                .and_then(|v| match v {
-                    0 => Some(false),
-                    1 => Some(true),
-                    _ => None,
-                });
+                .map(|v| v == 1);
             return Some(vec![
                 UsbReading::single(percent, charging).with_kind(Kind::Mouse),
             ]);
@@ -1577,20 +1957,29 @@ fn query_atk_bitmouse_standard(receiver: &UsbReceiver, batch: &Batch) -> Option<
 }
 
 // =============================================================================
-// 4. ATK X1 NearLink Mice (`atk_nearlink.py` — `373B:108C` & `373B:108B`)
+// 4. ATK NearLink X1 / F1 / A9 Ultimate
 // =============================================================================
 
-fn atk_nearlink_request(request_code: u16, report_id: u8) -> [u8; 64] {
+fn atk_nearlink_request(request_code: u8, report_id: u8) -> [u8; 64] {
     let mut frame = [0u8; 64];
     frame[0] = report_id;
-    frame[1] = (request_code & 0xFF) as u8;
-    frame[2] = (request_code >> 8) as u8;
+    frame[1] = request_code;
     frame[3] = 0x1A;
     frame
 }
 
-fn parse_atk_nearlink_power(reply: &[u8], report_id: u8) -> Option<(u8, Option<bool>)> {
-    if reply.len() < 64 || reply[0] != report_id || reply[3] != 0x1A || reply[8] > 100 {
+fn parse_atk_nearlink_power(
+    reply: &[u8],
+    report_id: u8,
+    sequence: u8,
+) -> Option<(u8, Option<bool>)> {
+    // 部分固件成功时把命令清零。只接受本次序号，拒绝回显、断联和 FF 错误帧。
+    if reply.len() != 64
+        || reply[..3] != [report_id, sequence, 0]
+        || !matches!(reply[3], 0 | 0x1A)
+        || !(1..=100).contains(&reply[8])
+        || reply[9] > 1
+    {
         return None;
     }
     Some((reply[8], Some(reply[9] != 0)))
@@ -1601,50 +1990,36 @@ fn query_atk_nearlink(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    let (report_id, usage_page) = match receiver.pid {
-        0x108C => (0x05u8, 0xFFB3u16),
-        0x108B => (0x04u8, 0xFFB2u16),
+    let (report_id, usage_page, label) = match receiver.pid {
+        0x108C => (0x05, 0xFFB3, "ATK X1 NearLink"),
+        0x1179 => (0x05, 0xFFB3, "ATK F1 NearLink"),
+        0x108B => (0x04, 0xFFB0, "ATK X1 NearLink"),
+        0x1156 => (0x04, 0xFFB0, "ATK F1 NearLink"),
+        0x11B5 => (0x04, 0xFFB0, "ATK A9 Ultimate NearLink"),
         _ => return None,
     };
     let col = unique_collection(&receiver.collections, |c| {
-        (c.usage_page, c.usage) == (usage_page, 0x0001)
-            && (c.input_len, c.output_len) == (64, 64)
-            && c.supports_pair(report_id, report_id)
+        (c.vid, c.pid) == (ATK_VID, receiver.pid)
+            && c.usage == 1
+            && (c.usage_page == usage_page || c.usage_page == 0xFFB2)
+            && report_pair(c, report_id, report_id, 64)
     })?;
 
     let state_key = format!("{}#nearlink", receiver.instance);
-    let request_code = {
-        let state = activity.state_mut::<NearlinkState>(&state_key);
-        state.request_code = state.request_code.wrapping_add(1);
-        if state.request_code == 0 {
-            state.request_code = 1;
-        }
-        state.request_code
-    };
+    let seq = activity.state_mut::<u8>(&state_key);
+    *seq = (*seq % 254) + 1;
 
     let mut handle = col.open_read_write()?;
-    let _ = handle.flush_queue();
-    handle.drain_inputs(batch, 4);
-    let req = atk_nearlink_request(request_code, report_id);
-    if !handle.write(batch, &req, Duration::from_millis(500)) {
-        return None;
-    }
-    for attempt in 0..4 {
-        let Some(reply) = handle.read_hidapi(batch, 64, Duration::from_millis(250)) else {
-            break;
-        };
-        if reply.as_slice() != req.as_slice()
-            && let Some((level, charging)) = parse_atk_nearlink_power(&reply, report_id)
-        {
-            return Some(vec![
-                UsbReading::single(level, charging).with_kind(Kind::Mouse),
-            ]);
-        }
-        if attempt < 3 && !batch.sleep(Duration::from_millis(20)) {
-            break;
-        }
-    }
-    None
+    let req = atk_nearlink_request(*seq, report_id);
+    let (level, charging) =
+        handle.write_read_until(batch, &req, Duration::from_millis(350), |r| {
+            let r = report_data(r, 64, col.input_len)?;
+            if r[..3] == req[..3] && (r[3] == 0xFF || r[3..].iter().all(|&b| b == 0)) {
+                return Some(None);
+            }
+            parse_atk_nearlink_power(r, report_id, *seq).map(Some)
+        })??;
+    Some(vec![UsbReading::named(label, Kind::Mouse, level, charging)])
 }
 
 // =============================================================================
@@ -1659,32 +2034,30 @@ fn atk_n9_v2_request() -> [u8; 64] {
     frame
 }
 
-fn parse_atk_n9_v2(reply: &[u8], expected_len: usize) -> Option<(u8, Option<bool>)> {
-    // 02 放电、03 充电、04 已满；1A 表示离线，不能采用帧里的占位电量。
-    if reply.len() != expected_len
-        || !(22..=64).contains(&reply.len())
-        || !reply.starts_with(&[0x55, 0x65])
-        || reply[2] > 100
-        || !matches!(reply[3], 2..=4)
-    {
+fn parse_atk_n9_v2(reply: &[u8], expected_len: usize) -> Option<Option<(u8, bool)>> {
+    if reply.len() != expected_len || !(22..=64).contains(&reply.len()) {
         return None;
     }
-    Some((reply[2], Some(reply[3] == 3)))
+    match reply {
+        // 断开事件和离线状态都要终止等待，避免继续采信队列中的旧电量。
+        [0x55, 0x0A, 1, ..] | [0x55, 0x65, _, 0x1A, ..] => Some(None),
+        // 02 放电、03 充电、04 已满。
+        [0x55, 0x65, level @ 0..=100, state @ 2..=4, ..] => Some(Some((*level, *state == 3))),
+        _ => None,
+    }
 }
 
 fn query_atk_n9_v2(receiver: &UsbReceiver, batch: &Batch, name: &str) -> Option<Vec<UsbReading>> {
-    // 只查 FF90 电量接口，避开 FF82 升级接口。部分固件将 64 字节输出全标为 Constant。
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.vid, c.pid) == (receiver.vid, receiver.pid)
-            && (c.usage_page, c.usage) == (0xFF90, 0x0001)
-            && (22..=64).contains(&c.input_len)
-            && c.output_len == 64
-            && c.supports_input(0x55)
-            && (c.supports_output(0x55) || c.has_constant_only_output())
-    })?;
+    // 只查 FF90 电量接口，避开 FF82 升级接口。
+    let col = endpoint(receiver, (0xFF90, 1))?;
+    let expected_len = bolutek_input_len(col, 22)?;
+    if expected_len != col.input_len
+        || (col.has_constant_only_output() && col.unique_input_id() != Some(0x55))
+    {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let req = atk_n9_v2_request();
-    let expected_len = col.input_len;
     let (level, charging) = read_interrupt_battery(
         &mut handle,
         batch,
@@ -1694,12 +2067,12 @@ fn query_atk_n9_v2(receiver: &UsbReceiver, batch: &Batch, name: &str) -> Option<
         8,
         Duration::from_millis(300),
         |r| parse_atk_n9_v2(r, expected_len),
-    )?;
+    )??;
     Some(vec![UsbReading::named(
         name,
         Kind::Headphones,
         level,
-        charging,
+        Some(charging),
     )])
 }
 
@@ -1731,7 +2104,7 @@ fn is_evision_04_collection(col: &Collection) -> bool {
 }
 
 fn parse_atk_v75x_reply(report: &[u8], sequence: u16, label: &str) -> Option<(u8, bool)> {
-    if report.len() < 10
+    if report.len() != 64
         || report[0] != 0x04
         || report[1] != (sequence & 0xFF) as u8
         || report[2] != (sequence >> 8) as u8
@@ -1741,7 +2114,7 @@ fn parse_atk_v75x_reply(report: &[u8], sequence: u16, label: &str) -> Option<(u8
     {
         return None;
     }
-    if report.len() == 64 && report == atk_v75x_request(sequence) {
+    if matches!(report[7], 0xFE | 0xFF) || report == atk_v75x_request(sequence) {
         return None;
     }
     let level = report[8];
@@ -1751,7 +2124,7 @@ fn parse_atk_v75x_reply(report: &[u8], sequence: u16, label: &str) -> Option<(u8
     }
     if label == VGN_V98_PRO_V2 {
         // 接收器错误帧（第 7 字节 FF）带的是占位零；状态 02 表示已充满。
-        return (report.len() == 64 && report[7] == 0).then_some((level, state == 1));
+        return (report[7] == 0).then_some((level, state == 1));
     }
     (state <= 2).then_some((level, state != 0))
 }
@@ -1759,6 +2132,7 @@ fn parse_atk_v75x_reply(report: &[u8], sequence: u16, label: &str) -> Option<(u8
 fn parse_vgn_s99_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
     if reply.len() == 64
         && reply.starts_with(&[0x04, 0x00, 0x00, 0x1A, 0x06])
+        && !matches!(reply[7], 0xFE | 0xFF)
         && (1..=100).contains(&reply[8])
     {
         Some((reply[8], None))
@@ -1848,18 +2222,65 @@ fn query_atk_evision_06_keyboard(
     ])
 }
 
+// 5055 还用于狼蛛鼠标、Rainy75、WOB 等设备，去除空白后必须完整匹配官方键盘名。
+pub(crate) fn wired_320f_keyboard(product: &str) -> Option<&'static str> {
+    let key: String = product.split_whitespace().collect();
+    Some(match key.to_ascii_lowercase().as_str() {
+        "atkv75x" => "ATK V75X",
+        "vxev75x" => "VXE V75X",
+        "vgnvxe75v2" => "VGN VXE75 V2",
+        "vgnvxe75" => "VGN VXE75",
+        "vxev87" => "VXE V87",
+        "vxev87rgb" => "VXE V87 RGB",
+        "kokomikeyboard108" => "Koko Mi Keyboard 108",
+        "acheronkeyboard108" => "Acheron Keyboard 108",
+        "acheronkeyboard87" => "Acheron Keyboard 87",
+        "shenhekeyboard108" => "Shenhe Keyboard 108",
+        "kafka87" => "Kafka 87",
+        "kafka108" => "Kafka 108",
+        "vgnv98prov2" => VGN_V98_PRO_V2,
+        "vgnv98pro" => "VGN V98 Pro",
+        "vxev75pro" => "VXE V75 Pro",
+        "vgns99" | "s99" => "VGN S99",
+        "vgnn75pro" => "VGN N75 PRO",
+        _ => return None,
+    })
+}
+
+fn parse_wired_320f(raw: &[u8], label: &str) -> Option<(u8, bool)> {
+    // V98 Pro V2 有明确的插线、充满对照，保留专属状态解释。
+    if label == VGN_V98_PRO_V2 {
+        return parse_atk_v75x_reply(raw, 1, label);
+    }
+    if raw.len() != 64
+        || !raw.starts_with(&[4, 1, 0, 0x1A])
+        || matches!(raw[7], 0xFE | 0xFF)
+        || raw[8] > 100
+        || (raw[8] == 0 && raw[9] != 2)
+    {
+        return None;
+    }
+    Some((raw[8], raw[9] == 2))
+}
+
 fn query_shared_320f_keyboard(
     receiver: &UsbReceiver,
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
     // 共用 PID 的键盘仅访问唯一的厂商通道，按产品串区分固定帧和带序号的查询。
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.vid, c.pid) == (EVISION_VID, receiver.pid) && is_evision_04_collection(c)
-    })?;
+    let col = endpoint(receiver, (0xFF1C, 0x92))?;
+    if !sole_pair(col, 4, 64) {
+        return None;
+    }
     let product = col.product_lower();
-    let s99 = product == "vgn s99 2.4g dongle";
-    if col.pid == 0x5088 && (s99 || V87_PRODUCTS.contains(&product.as_str())) {
+    let fixed_label = match product.as_str() {
+        "vgn s99 2.4g dongle" => Some("VGN S99"),
+        "vgn v98 pro 2.4g dongle" | "vgn v98pro 2.4g dongle" => Some("VGN V98 Pro"),
+        "vgn vxe75 v2 2.4g dongle" => Some("VGN VXE75 V2"),
+        _ => None,
+    };
+    if col.pid == 0x5088 && (fixed_label.is_some() || V87_PRODUCTS.contains(&product.as_str())) {
         if any_keyboard_key_pressed() {
             return None;
         }
@@ -1871,14 +2292,20 @@ fn query_shared_320f_keyboard(
             64,
             4,
             8,
-            Duration::from_millis(500),
-            if s99 {
-                parse_vgn_s99_reply
-            } else {
-                parse_vxe_v87_reply
+            // 接收器从睡眠恢复后，应答可能迟于一秒。
+            Duration::from_millis(2500),
+            |r| {
+                if r.len() == 64 && r[0] == 4 && r[3] == 0xFF {
+                    return Some(None);
+                }
+                if fixed_label.is_some() {
+                    parse_vgn_s99_reply(r).map(Some)
+                } else {
+                    parse_vxe_v87_reply(r).map(Some)
+                }
             },
-        )?;
-        let label = if s99 { "VGN S99" } else { "VXE V87" };
+        )??;
+        let label = fixed_label.unwrap_or("VXE V87");
         return Some(vec![UsbReading::named(
             label,
             Kind::Keyboard,
@@ -1888,7 +2315,14 @@ fn query_shared_320f_keyboard(
     }
 
     let label = match (col.pid, product.as_str()) {
-        (0x5055, "atk v75x") | (0x5088, "atk v75x 2.4g dongle") => "ATK V75X",
+        (0x5055, name) => {
+            let label = wired_320f_keyboard(name)?;
+            if label == VGN_V98_PRO_V2 && col.interface != Some(1) {
+                return None;
+            }
+            label
+        }
+        (0x5088, "atk v75x 2.4g dongle") => "ATK V75X",
         (0x5088, "vgn n75 pro 2.4g dongle") => "VGN N75 PRO",
         (pid, name) if col.interface == Some(1) && is_vgn_v98_pro_v2(pid, name) => VGN_V98_PRO_V2,
         _ => return None,
@@ -1938,7 +2372,7 @@ fn query_atk_v75x_collection(
             }
         }
         st.tried_at = Some(Instant::now());
-        st.sequence = (st.sequence % 0xFFFF) + 1;
+        st.sequence = if wired { 1 } else { (st.sequence % 0xFFFF) + 1 };
         st.sequence
     };
 
@@ -1952,8 +2386,17 @@ fn query_atk_v75x_collection(
         4,
         10,
         Duration::from_millis(1000),
-        |r| parse_atk_v75x_reply(r, sequence, label),
-    )?;
+        |r| {
+            if r.len() == 64 && r[..3] == req[..3] && r[3] == 0xFF {
+                return Some(None);
+            }
+            if wired {
+                parse_wired_320f(r, label).map(Some)
+            } else {
+                parse_atk_v75x_reply(r, sequence, label).map(Some)
+            }
+        },
+    )??;
 
     let st = activity.state_mut::<AtkKeyboardState>(&state_key);
     st.cached = Some(sample);
@@ -2090,35 +2533,6 @@ fn parse_vgn_dragonfly_3_pro_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
     }
 }
 
-fn query_vgn_dragonfly_3_pro(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.vid, c.pid) == (VGN_NEW_VID, 0x1A03)
-            && c.interface == Some(2)
-            && (c.usage_page, c.usage) == (0xFF01, 0x0010)
-            && (c.input_len, c.output_len, c.feature_len) == (65, 65, 0)
-            && c.manufacturer.trim().eq_ignore_ascii_case("yjx-chip")
-            && c.supports_pair(0x00, 0x00)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = vgn_dragonfly_3_pro_request();
-    let (level, charging) = read_interrupt_battery(
-        &mut handle,
-        batch,
-        &req,
-        65,
-        4,
-        8,
-        Duration::from_millis(300),
-        parse_vgn_dragonfly_3_pro_reply,
-    )?;
-    Some(vec![UsbReading::named(
-        "VGN 蜻蜓 3 Pro",
-        Kind::Mouse,
-        level,
-        charging,
-    )])
-}
-
 /// `VgnDragonfly3SeProvider` (`391D:1A01`, `MI_02`, `0xFF01:0x0010`, `(65, 65)`).
 fn vgn_dragonfly_3_se_request() -> [u8; 65] {
     let mut req = [0u8; 65];
@@ -2132,10 +2546,12 @@ fn parse_vgn_dragonfly_3_se_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
     } else {
         reply
     };
+    // YJX 的首字节因固件而异，按命令和有线标志关联，拒绝原样回显。
     if payload.len() == 64
-        && payload.starts_with(&[0xAA, 0x30])
+        && payload[1] == 0x30
         && payload[9] != 1
         && payload[8] <= 100
+        && payload != &vgn_dragonfly_3_se_request()[1..]
     {
         Some((payload[8], None))
     } else {
@@ -2143,16 +2559,28 @@ fn parse_vgn_dragonfly_3_se_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
     }
 }
 
-fn query_vgn_dragonfly_3_se(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.vid, c.pid) == (VGN_NEW_VID, 0x1A01)
-            && c.interface == Some(2)
-            && (c.usage_page, c.usage) == (0xFF01, 0x0010)
-            && (c.input_len, c.output_len) == (65, 65)
-            && c.supports_pair(0x00, 0x00)
-    })?;
+fn query_vgn_dragonfly_3(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = endpoint(receiver, (0xFF01, 0x10))?;
+    if !report_pair(col, 0, 0, 65) {
+        return None;
+    }
+    let label = match receiver.pid {
+        0x1A01 => "VGN 蜻蜓 3 SE",
+        0x1A03 => "VGN 蜻蜓 3 Pro",
+        0x1A09 => "VGN 蜻蜓 Y2 V2 Pro",
+        _ => return None,
+    };
+    // 仅实测的 YJX-CHIP Pro 固件使用 A5 2E 参数；其他同族设备发送无参数 30，失败不切换协议。
+    let pro = receiver.pid == 0x1A03
+        && col.interface == Some(2)
+        && col.feature_len == 0
+        && col.manufacturer.trim().eq_ignore_ascii_case("yjx-chip");
     let mut handle = col.open_read_write()?;
-    let req = vgn_dragonfly_3_se_request();
+    let req = if pro {
+        vgn_dragonfly_3_pro_request()
+    } else {
+        vgn_dragonfly_3_se_request()
+    };
     let (level, charging) = read_interrupt_battery(
         &mut handle,
         batch,
@@ -2161,17 +2589,16 @@ fn query_vgn_dragonfly_3_se(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec
         4,
         8,
         Duration::from_millis(300),
-        parse_vgn_dragonfly_3_se_reply,
+        if pro {
+            parse_vgn_dragonfly_3_pro_reply
+        } else {
+            parse_vgn_dragonfly_3_se_reply
+        },
     )?;
-    Some(vec![UsbReading::named(
-        "VGN 蜻蜓 3 SE",
-        Kind::Mouse,
-        level,
-        charging,
-    )])
+    Some(vec![UsbReading::named(label, Kind::Mouse, level, charging)])
 }
 
-/// `VgnDragonfly3TurboPlusProvider` (`391D:1A21`) & `VgnF1V5TurboPlusProvider` (`391D:1A23`).
+/// KC2 的设备信息命令，输出 B3，应答 B4。
 fn vgn_turbo_plus_kc2_request() -> [u8; 64] {
     let mut req = [0u8; 64];
     req[0] = 0xB3;
@@ -2187,20 +2614,33 @@ fn parse_vgn_turbo_plus_kc2_reply(reply: &[u8]) -> Option<(u8, Option<bool>)> {
     (1..=100).contains(&level).then_some((level, None))
 }
 
-fn query_vgn_turbo_plus_kc2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let label = match receiver.pid {
+fn kc2_model(pid: u16) -> Option<(&'static str, u8)> {
+    let label = match pid {
+        0x1A20 => "VGN 蜻蜓 3 Turbo",
         0x1A21 => "VGN 蜻蜓 3 Turbo+",
+        0x1A22 => "VGN 蜻蜓 F1 V5 Turbo",
         0x1A23 => "VGN 蜻蜓 F1 V5 Turbo+",
+        0x1A35 => "VGN 蜻蜓 3 MINI Turbo",
+        0x1A36 => "VGN 蜻蜓 3 MINI Turbo+",
+        0x1A3B => "VGN 蜻蜓 F1 V5 Air Turbo",
+        0x1A3C => "VGN 蜻蜓 F1 V5 Air Turbo+",
+        0x1A3E => return Some(("VGN 蜻蜓 3 RT+", 2)),
         _ => return None,
     };
+    Some((label, 1))
+}
+
+fn query_vgn_turbo_plus_kc2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let (label, interface) = kc2_model(receiver.pid)?;
     let col = unique_collection(&receiver.collections, |c| {
         c.vid == VGN_NEW_VID
             && c.pid == receiver.pid
-            && c.interface == Some(1)
+            && c.interface == Some(interface)
             && (c.usage_page, c.usage) == (0xFFC1, 0x0001)
-            && (c.input_len, c.output_len) == (64, 64)
-            && c.supports_pair(0xB4, 0xB3)
     })?;
+    if (col.input_len, col.output_len) != (64, 64) || !report_pair(col, 0xB4, 0xB3, 64) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let req = vgn_turbo_plus_kc2_request();
     let (level, charging) = read_interrupt_battery(
@@ -2210,9 +2650,15 @@ fn query_vgn_turbo_plus_kc2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec
         64,
         4,
         8,
-        Duration::from_millis(300),
-        parse_vgn_turbo_plus_kc2_reply,
-    )?;
+        Duration::from_millis(800),
+        |r| {
+            // 低七位为零表示鼠标休眠；遇到该状态就停止等候本轮电量。
+            if r.len() == 64 && r.starts_with(&[0xB4, 6]) && r[20] & 0x7F == 0 {
+                return Some(None);
+            }
+            parse_vgn_turbo_plus_kc2_reply(r).map(Some)
+        },
+    )??;
     Some(vec![UsbReading::named(label, Kind::Mouse, level, charging)])
 }
 
@@ -2243,7 +2689,10 @@ fn is_vgn_f2_turbo_plus_collection(col: &Collection) -> bool {
 }
 
 fn query_vgn_f2_turbo_plus(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, is_vgn_f2_turbo_plus_collection)?;
+    let col = endpoint(receiver, (0xFF02, 2))?;
+    if !sole_pair(col, COMPX_REPORT_ID, COMPX_LEN) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
 
     let online_req = compx_request_cmd(COMPX_CMD_ONLINE);
@@ -2272,7 +2721,7 @@ fn query_vgn_f2_turbo_plus(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<
         Duration::from_millis(300),
         |r| parse_vgn_f2_turbo_plus_status(r, COMPX_CMD_POWER, &batt_req),
     )?;
-    if level > 100 {
+    if !(1..=100).contains(&level) {
         return None;
     }
     let charging = match flag {
@@ -2303,22 +2752,28 @@ fn parse_bytech_reply(
     report_id: u8,
     report_charging: bool,
 ) -> Option<(u8, Option<bool>)> {
+    let level = bytech_level(reply, report_id)?;
+    let charging = report_charging.then_some((reply[8] & 0xF0) != 0);
+    (level != 0).then_some((level, charging))
+}
+
+// 有效电量帧里的 0 表示休眠，直查收到它后不得再走分片回退。
+fn bytech_level(reply: &[u8], report_id: u8) -> Option<u8> {
     if reply.len() != 64
         || reply[..3] != [report_id, 0x87, 0x00]
         || reply[4..6] != [0x01, 0x00]
         || !(2..=56).contains(&reply[6])
-        || !(1..=100).contains(&reply[7])
+        || reply[7] > 100
     {
         return None;
     }
-    let charging = report_charging.then_some((reply[8] & 0xF0) != 0);
-    Some((reply[7], charging))
+    Some(reply[7])
 }
 
 // Wireless8K 把 64 字节查询分成 5 帧，三个字段的最高位依次携带同步号的三位。
-fn x98_fragment(index: u8, sync: u8, data: &[u8]) -> [u8; 20] {
+fn x98_fragment(id: u8, index: u8, sync: u8, data: &[u8]) -> [u8; 20] {
     let mut frame = [0; 20];
-    frame[0] = 0x09;
+    frame[0] = id;
     frame[1] = 0x66;
     frame[2] = 5 | ((sync & 4) << 5);
     frame[3] = index | ((sync & 2) << 6);
@@ -2331,13 +2786,13 @@ fn x98_fragment(index: u8, sync: u8, data: &[u8]) -> [u8; 20] {
 
 // ACK 只保留同步位，清空长度，否则设备会反复重发首帧。写入时由 HID 层补零。
 fn x98_ack(frame: &[u8]) -> [u8; 6] {
-    let mut ack = [0x09, 0x66, frame[2], frame[3], frame[4] & 0x80, 0];
+    let mut ack = [frame[0], 0x66, frame[2], frame[3], frame[4] & 0x80, 0];
     ack[5] = sum_u8(&ack[1..5]);
     ack
 }
 
-fn append_x98_fragment(frame: &[u8], body: &mut Vec<u8>) -> Option<[u8; 6]> {
-    if frame.len() != 20 || frame[..2] != [0x09, 0x66] || frame[2] & 0x7F != 5 {
+fn append_x98_fragment(frame: &[u8], id: u8, body: &mut Vec<u8>) -> Option<[u8; 6]> {
+    if !matches!(frame.len(), 20 | 64) || frame[..2] != [id, 0x66] || frame[2] & 0x7F != 5 {
         return None;
     }
     let index = frame[3] & 0x7F;
@@ -2358,42 +2813,77 @@ fn append_x98_fragment(frame: &[u8], body: &mut Vec<u8>) -> Option<[u8; 6]> {
     Some(x98_ack(frame))
 }
 
-fn parse_x98_wireless8k(mut body: Vec<u8>) -> Option<(u8, Option<bool>)> {
+fn parse_wireless8k(mut body: Vec<u8>, id: u8, x98: bool) -> Option<(u8, Option<bool>)> {
     // 实测 63 字节回复省略了起始报告 ID，校验时仍计入该字节。
     if body.len() == 63 {
-        body.insert(0, 0x09);
+        body.insert(0, id);
     }
-    if sum_u8(&body) != 0xFF {
+    if x98 && sum_u8(&body) != 0xFF {
         return None;
     }
-    parse_bytech_reply(&body, 0x09, true)
+    parse_bytech_reply(&body, id, x98)
 }
 
-fn read_x98_wireless8k(
+fn read_wireless8k(
     handle: &mut HidHandle,
     batch: &Batch,
     sync: &mut u8,
+    id: u8,
+    x98: bool,
 ) -> Option<(u8, Option<bool>)> {
+    if !handle.flush_queue() {
+        return None;
+    }
     let timeout = Duration::from_millis(200);
-    for (i, chunk) in bytech_request(0x09).chunks(14).enumerate() {
-        *sync = (*sync + 1) & 7;
-        let frame = x98_fragment(i as u8 + 1, *sync, chunk);
-        let ack = x98_ack(&frame);
-        handle.write_read_until(batch, &frame, timeout, |r| {
-            r.starts_with(&ack).then_some(())
-        })?;
-    }
-    let deadline = Instant::now() + Duration::from_millis(600);
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut body = Vec::with_capacity(64);
-    while body.len() < 63 {
-        let r = handle.read_raw(batch, deadline.checked_duration_since(Instant::now())?)?;
-        if let Some(ack) = append_x98_fragment(&r, &mut body)
-            && !handle.write(batch, &ack, timeout)
-        {
-            return None;
+    // 最后一片的 ACK 可能晚于第一片应答；整次收发只清一次队列，同时处理两种帧。
+    'send: for (i, chunk) in bytech_request(id).chunks(14).enumerate() {
+        *sync = (*sync + 1) & 7;
+        let frame = x98_fragment(id, i as u8 + 1, *sync, chunk);
+        let ack = x98_ack(&frame);
+        // V4 未收到确认时用相同同步号重传；X98 保持单发。收到最后一片回复后只读不重发。
+        for _ in 0..if x98 { 1 } else { 3 } {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            if !handle.write(batch, &frame, left.min(timeout)) {
+                return None;
+            }
+            let mut until = deadline.min(Instant::now() + timeout);
+            let mut final_ack = false;
+            while let Some(wait) = until.checked_duration_since(Instant::now()) {
+                let Some(r) = handle.read_raw(batch, wait) else {
+                    break;
+                };
+                if r.len() != handle.input_len() {
+                    continue;
+                }
+                if r.starts_with(&ack) {
+                    if i < 4 {
+                        continue 'send;
+                    }
+                } else if i == 4
+                    && let Some(reply_ack) = append_x98_fragment(&r, id, &mut body)
+                {
+                    let left = deadline.checked_duration_since(Instant::now())?;
+                    if !handle.write(batch, &reply_ack, timeout.min(left)) {
+                        return None;
+                    }
+                    if body.len() >= 63 {
+                        return parse_wireless8k(body, id, x98);
+                    }
+                } else {
+                    continue;
+                }
+                final_ack = true;
+                until = deadline;
+            }
+            if final_ack {
+                return None;
+            }
         }
+        return None;
     }
-    parse_x98_wireless8k(body)
+    None
 }
 
 fn query_x98_8k(
@@ -2424,7 +2914,7 @@ fn query_x98_8k(
     let mut handle = col.open_read_write()?;
     let (level, charging) = if len == 20 {
         let sync = activity.state_mut::<u8>(&format!("{}#x98", receiver.instance));
-        read_x98_wireless8k(&mut handle, batch, sync)?
+        read_wireless8k(&mut handle, batch, sync, 9, true)?
     } else {
         handle.write_read_until(
             batch,
@@ -2484,38 +2974,62 @@ fn query_vgn_v87_pro_v2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Usb
     )])
 }
 
-fn query_vgn_v98_pro_v4(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let label = match receiver.pid {
-        0x2A03 | 0x2A04 => "VGN V98 Pro V4",
-        0x2A0A => "VGN V98 Pro V4 TIMI",
+fn query_bytech_v4(
+    receiver: &UsbReceiver,
+    activity: &mut ActivityTracker,
+    batch: &Batch,
+) -> Option<Vec<UsbReading>> {
+    let label = match (receiver.vid, receiver.pid) {
+        (VGN_NEW_VID, 0x2A03 | 0x2A04 | 0x200B | 0x200C) => "VGN V98 Pro V4",
+        (VGN_NEW_VID, 0x2A0A | 0x201C) => "VGN V98 Pro V4 TIMI",
+        (ATK_VID, 0x1242) => "ATK A87 Ultra",
+        (ATK_VID, 0x1244) => "ATK A98 Ultra",
+        (ATK_VID, 0x124B) => "ATK V75X Ultra",
+        (ATK_VID, 0x1255) => "ATK RS8 Neo",
+        (0x372E, 0x10E5 | 0x10FE) => "GravaStar Mercury K98 Pro",
         _ => return None,
     };
     if any_keyboard_key_pressed() {
         return None;
     }
-    let (col, report_id) = unique_mapped_collection(&receiver.collections, |c| {
-        if c.vid != VGN_NEW_VID
-            || c.pid != receiver.pid
-            || (c.usage_page, c.usage) != (0xFF60, 0x0061)
-            || (c.input_len, c.output_len) != (64, 64)
-        {
+    let col = endpoint(receiver, (0xFF60, 0x61))?;
+    let id = col.unique_output_id()?;
+    let len = if receiver.vid == ATK_VID { 20 } else { 64 };
+    if (col.input_len, col.output_len) != (len, len)
+        || (len == 20 && id != 9)
+        || !report_pair(col, id, id, len)
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    // 有线只直查；V98 的 8K 接收器在直查静默后才回退。20 字节接口从不直发长包。
+    if len == 64 {
+        let wireless = matches!(receiver.pid, 0x2A03 | 0x2A04 | 0x2A0A);
+        if !handle.flush_queue() {
             return None;
         }
-        let out_id = c.unique_output_id()?;
-        c.supports_input(out_id).then_some(out_id)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = bytech_request(report_id);
-    let (level, charging) = read_interrupt_battery(
-        &mut handle,
-        batch,
-        &req,
-        64,
-        64,
-        8,
-        Duration::from_millis(1000),
-        |r| parse_bytech_reply(r, report_id, false),
-    )?;
+        handle.drain_inputs(batch, 64);
+        if !handle.write(batch, &bytech_request(id), Duration::from_millis(500)) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(if wireless { 400 } else { 1000 });
+        for _ in 0..16 {
+            let Some(r) =
+                handle.read_raw(batch, deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            if let Some(level) = bytech_level(&r, id) {
+                return (level != 0)
+                    .then(|| vec![UsbReading::named(label, Kind::Keyboard, level, None)]);
+            }
+        }
+        if !wireless {
+            return None;
+        }
+    }
+    let sync = activity.state_mut::<u8>(&format!("{}#bytech", receiver.instance));
+    let (level, charging) = read_wireless8k(&mut handle, batch, sync, id, false)?;
     Some(vec![UsbReading::named(
         label,
         Kind::Keyboard,
@@ -2538,27 +3052,111 @@ mod tests {
     }
 
     #[test]
+    fn byte_layout_checks_the_requested_id_instead_of_the_collection_maximum() {
+        let report = |id, bits, count| HIDP_VALUE_CAPS {
+            ReportID: id,
+            BitSize: bits,
+            ReportCount: count,
+            ..Default::default()
+        };
+        let caps = [report(0xB4, 8, 63), report(4, 8, 7)];
+        assert_eq!(byte_layout(&caps, 0xB4, 64), Some(64));
+        assert_eq!(byte_layout(&caps, 4, 64), Some(8));
+        assert_eq!(byte_layout(&caps, 0xB3, 64), None);
+        assert_eq!(byte_layout(&[report(0, 8, 64)], 0, 65), Some(65));
+        assert_eq!(byte_layout(&[report(0, 1, 64)], 0, 65), None);
+        assert_eq!(byte_layout(&[report(8, 8, 63); 2], 8, 64), None);
+        assert_eq!(byte_layout(&[report(0, 8, 32); 2], 0, 65), None);
+        let mut alias = report(8, 8, 16);
+        alias.IsAlias = true;
+        assert_eq!(byte_layout(&[alias], 8, 17), None);
+    }
+
+    #[test]
+    fn windows_button_caps_only_prove_full_byte_arrays() {
+        let mut field = HIDP_BUTTON_CAPS {
+            ReportID: 0x13,
+            ReportCount: 19,
+            ..Default::default()
+        };
+        assert!(button_array(&field, 0x13, 20));
+        assert!(!button_array(&field, 0x13, 21));
+        field.ReportID = 4;
+        field.IsRange = true;
+        field.Anonymous.Range.UsageMax = 255;
+        assert!(button_array(&field, 4, 64));
+        assert!(!button_array(&field, 5, 64));
+        field.BitField = 2;
+        assert!(!button_array(&field, 4, 64));
+        field.BitField = 0;
+        field.Anonymous.Range.UsageMin = 1;
+        assert!(!button_array(&field, 4, 64));
+    }
+
+    #[test]
+    fn shorter_reports_accept_only_their_own_bytes_or_windows_padding() {
+        let mut raw = [0; 72];
+        raw[..3].copy_from_slice(&[0x55, 0x65, 60]);
+        assert_eq!(report_data(&raw[..3], 3, 64), Some(&raw[..3]));
+        assert_eq!(report_data(&raw[..64], 3, 64), Some(&raw[..3]));
+        assert_eq!(report_data(&raw[..4], 3, 64), None);
+        assert_eq!(report_data(&raw[..2], 3, 64), None);
+        raw[64] = 2;
+        assert_eq!(report_data(&raw, 64, 72), None);
+    }
+
+    #[test]
     fn pid_tables_preserve_all_entries_and_sort_invariants() {
         assert_eq!(COMPX_FRAMED.len(), 65);
         assert_eq!(COMPX_OFFICIAL.len(), 311);
-        assert_eq!(BIT_MOUSE.len(), 70);
+        assert_eq!(BIT_MOUSE.len() + ATK_NANO.len(), 72);
+        assert_eq!(ATK_NANO.len(), 20);
         assert!(COMPX_OFFICIAL.windows(2).all(|w| w[0] < w[1]));
         assert!(BIT_MOUSE.windows(2).all(|w| w[0] < w[1]));
+        assert!(ATK_NANO.windows(2).all(|w| w[0] < w[1]));
+        assert!(ATK_NANO.iter().all(|pid| !is_bit_mouse_pid(*pid)));
         assert!(is_compx_framed(0x373B, 0x12DA));
+        assert!(is_compx_framed(0x373B, 0x1278));
         assert!(is_compx_framed(0x1B1C, 0x2B2A));
         assert!(is_compx_official_or_extra(0x373B, 0x1014));
         assert!(is_compx_official_or_extra(0x3770, 0x0300));
-        assert!(is_bit_mouse_pid(0x11DC) && !is_bit_mouse_pid(0x1216));
+        assert!(ATK_NANO.contains(&0x11DC) && ATK_NANO.contains(&0x1216));
+        for pid in [
+            0x11CA, 0x11CB, 0x1203, 0x1204, 0x1147, 0x1241, 0x1243, 0x1247, 0x1254, 0x1258,
+        ] {
+            assert!(!is_bit_mouse_pid(pid) && !ATK_NANO.contains(&pid));
+            assert!(!is_compx_framed(ATK_VID, pid) && !is_compx_official_or_extra(ATK_VID, pid));
+        }
         assert!(is_atk_evision_keyboard_pid(0x1012) && is_atk_evision_keyboard_pid(0x4288));
         assert!(!is_atk_evision_keyboard_pid(0x12DA));
 
         for vid in [
-            0x1B1C, 0x258A, 0x260D, 0x3151, 0x320F, 0x33E4, 0x3554, 0x35BB, 0x3710, 0x372E, 0x373B,
-            0x3770, 0x391D,
+            0x1B1C, 0x258A, 0x25A7, 0x260D, 0x3151, 0x320F, 0x33E4, 0x3554, 0x35BB, 0x3710, 0x372E,
+            0x373B, 0x3770, 0x391D,
         ] {
             assert!(supports_vid(vid), "VID {vid:04X} must be supported");
         }
         assert!(!supports_vid(0x046D));
+    }
+
+    #[test]
+    fn native_atk_requires_a_valid_charge_flag_and_checksum() {
+        let mut raw = compx_request();
+        let parse = |r: &[u8]| parse_compx_device(r, ATK_VID, 0x1278, "");
+        assert_eq!(parse(&raw), None);
+        raw[5..7].copy_from_slice(&[2, 64]);
+        for (flag, expected) in [
+            (0, Some((64, Some(false)))),
+            (1, Some((64, Some(true)))),
+            (2, None),
+            (0xFF, None),
+        ] {
+            raw[7] = flag;
+            raw[16] = compx_checksum(&raw[..16]);
+            assert_eq!(parse(&raw), expected);
+            raw[16] ^= 1;
+            assert_eq!(parse(&raw), None);
+        }
     }
 
     #[test]
@@ -2780,12 +3378,18 @@ mod tests {
         );
         // Captured `373B:1216` reply from `atk_bitmouse.py` (`08 72 00 05 00 07 01 5a bc 10 ...`)
         let nk_reply = hex_padded("08 72 00 05 00 07 01 5A BC 10", 64);
-        assert_eq!(parse_bit_mouse_1216_reply(&nk_reply, 0x07), Some(90));
+        assert_eq!(parse_nano_value(&nk_reply, 8, 7), Some(90));
+        assert_eq!(parse_nano_value(&nk_reply, 1, 7), None);
+        assert_eq!(parse_nano_value(&req, 8, 7), None);
+        let mut charging = [0, 0x72, 0, 3, 0, 0x0F, 1, 1];
+        assert_eq!(parse_nano_value(&charging, 0, 0x0F), Some(1));
+        charging[6] = 2;
+        assert_eq!(parse_nano_value(&charging, 0, 0x0F), None);
         assert_eq!(parse_bit_mouse_standard(&nk_reply), Some(90));
 
         let mut nk_err = nk_reply.clone();
         nk_err[2] = 0xFF;
-        assert_eq!(parse_bit_mouse_1216_reply(&nk_err, 0x07), None);
+        assert_eq!(parse_nano_value(&nk_err, 8, 7), None);
         assert_eq!(parse_bit_mouse_standard(&nk_err), None);
 
         let mut zero_dead = hex_padded("08 72 00 00 00 07 01 00 00 00", 64);
@@ -2795,35 +3399,53 @@ mod tests {
         assert_eq!(parse_bit_mouse_standard(&zero_dead), Some(0));
 
         // ATK NearLink 8K (`373B:108C` report 0x05, `373B:108B` report 0x04)
-        let nl_req = atk_nearlink_request(0x0102, 0x05);
-        assert_eq!(nl_req[..4], [0x05, 0x02, 0x01, 0x1A]);
-        let nl_rep = hex_padded("05 02 01 1A 00 00 00 00 58 01", 64);
+        let nl_req = atk_nearlink_request(2, 0x05);
+        assert_eq!(nl_req[..4], [0x05, 0x02, 0, 0x1A]);
+        assert_eq!(parse_atk_nearlink_power(&nl_req, 5, 2), None);
+        let mut nl_rep = hex_padded("05 02 00 1A 00 00 00 00 58 01", 64);
         assert_eq!(
-            parse_atk_nearlink_power(&nl_rep, 0x05),
+            parse_atk_nearlink_power(&nl_rep, 5, 2),
             Some((88, Some(true)))
         );
-        let nl_asleep = hex_padded("05 02 01 FF 00 00 00 00 58 01", 64);
-        assert_eq!(parse_atk_nearlink_power(&nl_asleep, 0x05), None);
+        assert_eq!(parse_atk_nearlink_power(&nl_rep, 5, 3), None);
+        assert_eq!(parse_atk_nearlink_power(&nl_rep, 4, 2), None);
+        for (i, v) in [(2, 1), (3, 0xFF), (8, 0), (8, 101), (9, 2)] {
+            let mut bad = nl_rep.clone();
+            bad[i] = v;
+            assert_eq!(parse_atk_nearlink_power(&bad, 5, 2), None);
+        }
+        nl_rep[0] = 4;
+        nl_rep[3] = 0;
+        assert_eq!(
+            parse_atk_nearlink_power(&nl_rep, 4, 2),
+            Some((88, Some(true)))
+        );
     }
 
     #[test]
     fn atk_n9_v2_checks_length_charge_state_and_offline_reports() {
         assert_eq!(atk_n9_v2_request(), hex_padded("55 65 01", 64).as_slice());
-        assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 64 1A", 22), 22), None);
+        assert_eq!(
+            parse_atk_n9_v2(&hex_padded("55 65 64 1A", 22), 22),
+            Some(None)
+        );
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 0A 01", 64), 64), Some(None));
+        assert_eq!(parse_atk_n9_v2(&hex_padded("55 0A 02", 64), 64), None);
+        assert_eq!(parse_atk_n9_v2(&atk_n9_v2_request(), 64), None);
         assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 4A 03", 64), 22), None);
         assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 4A 03", 21), 21), None);
         assert_eq!(parse_atk_n9_v2(&hex_padded("55 65 65 02", 64), 64), None);
         assert_eq!(
             parse_atk_n9_v2(&hex_padded("55 65 49 03", 22), 22),
-            Some((73, Some(true)))
+            Some(Some((73, true)))
         );
         assert_eq!(
             parse_atk_n9_v2(&hex_padded("55 65 64 02", 64), 64),
-            Some((100, Some(false)))
+            Some(Some((100, false)))
         );
         assert_eq!(
             parse_atk_n9_v2(&hex_padded("55 65 63 04", 64), 64),
-            Some((99, Some(false)))
+            Some(Some((99, false)))
         );
     }
 
@@ -2896,7 +3518,7 @@ mod tests {
     fn x98_wireless8k_replays_fragmented_query_acks_and_81_percent_reply() {
         // 372E:106C 实机记录：请求末片 8 字节，回复末片只有 7 字节。
         let req = bytech_request(0x09);
-        let first = x98_fragment(1, 1, &req[..14]);
+        let first = x98_fragment(9, 1, 1, &req[..14]);
         assert_eq!(
             first,
             [
@@ -2904,7 +3526,7 @@ mod tests {
             ]
         );
         assert_eq!(x98_ack(&first), [9, 0x66, 5, 1, 0x80, 0xEC]);
-        let last = x98_fragment(5, 5, &req[56..]);
+        let last = x98_fragment(9, 5, 5, &req[56..]);
         assert_eq!(
             &last[..14],
             &[9, 0x66, 0x85, 5, 0x88, 0, 0, 0, 0, 0, 0, 0, 0x6E, 0xE6]
@@ -2920,25 +3542,166 @@ mod tests {
             "09 66 05 85 07 00 00 00 00 00 00 1B 12",
         ]
         .map(|s| hex_padded(s, 20));
-        assert_eq!(append_x98_fragment(&frames[1], &mut body), None);
+        assert_eq!(append_x98_fragment(&frames[1], 9, &mut body), None);
         let mut bad = frames[0].clone();
         bad[11] = 0;
-        assert_eq!(append_x98_fragment(&bad, &mut body), None);
+        assert_eq!(append_x98_fragment(&bad, 9, &mut body), None);
         bad[4] = 0xFF;
-        assert_eq!(append_x98_fragment(&bad, &mut body), None);
+        assert_eq!(append_x98_fragment(&bad, 9, &mut body), None);
         assert!(body.is_empty());
         assert_eq!(
-            append_x98_fragment(&frames[0], &mut body),
+            append_x98_fragment(&frames[0], 9, &mut body),
             Some([9, 0x66, 0x85, 0x81, 0, 0x6C])
         );
         for frame in &frames {
-            assert!(append_x98_fragment(frame, &mut body).is_some());
+            assert!(append_x98_fragment(frame, 9, &mut body).is_some());
         }
         assert_eq!(body.len(), 63);
-        assert_eq!(parse_x98_wireless8k(body.clone()), Some((81, Some(false))));
+        assert_eq!(
+            parse_wireless8k(body.clone(), 9, true),
+            Some((81, Some(false)))
+        );
         body[6] = 60;
-        assert_eq!(parse_x98_wireless8k(body), None);
-        assert_eq!(parse_x98_wireless8k(req.to_vec()), None);
+        assert_eq!(parse_wireless8k(body, 9, true), None);
+        assert_eq!(parse_wireless8k(req.to_vec(), 9, true), None);
+    }
+
+    #[test]
+    fn bytech_v4_fragments_use_the_descriptor_id_and_keep_sleep_distinct() {
+        let mut raw = bytech_request(6);
+        assert_eq!(bytech_level(&raw, 6), None);
+        raw[6] = 2;
+        assert_eq!(bytech_level(&raw, 6), Some(0));
+        assert_eq!(parse_wireless8k(raw.to_vec(), 6, false), None);
+        raw[7] = 67;
+        raw[8] = 0x10;
+        for (size, data) in [(20, &raw[1..]), (64, &raw[..])] {
+            let mut body = Vec::new();
+            for (i, chunk) in data.chunks(14).enumerate() {
+                let mut frame = x98_fragment(6, i as u8 + 1, i as u8 + 6, chunk).to_vec();
+                frame.resize(size, 0);
+                assert_eq!(append_x98_fragment(&frame, 9, &mut body), None);
+                assert_eq!(
+                    append_x98_fragment(&frame, 6, &mut body),
+                    Some(x98_ack(&frame))
+                );
+            }
+            assert_eq!(parse_wireless8k(body, 6, false), Some((67, None)));
+        }
+    }
+
+    #[test]
+    fn shared_320f_and_1k_require_their_own_products_and_reply_layouts() {
+        assert_eq!(wired_320f_keyboard("  vXe V87 rgb "), Some("VXE V87 RGB"));
+        assert_eq!(wired_320f_keyboard("S99"), Some("VGN S99"));
+        for other in [
+            "",
+            "WOB",
+            "Rainy75",
+            "VGN S99 2.4G Dongle",
+            "SC900PRO",
+            "VXE V87X",
+        ] {
+            assert_eq!(wired_320f_keyboard(other), None);
+        }
+        let mut raw = atk_v75x_request(1);
+        assert_eq!(parse_wired_320f(&raw, "VGN S99"), None);
+        raw[9] = 2;
+        assert_eq!(parse_wired_320f(&raw, "VGN S99"), Some((0, true)));
+        raw[8] = 90;
+        raw[9] = 1;
+        assert_eq!(parse_wired_320f(&raw, "VGN S99"), Some((90, false)));
+        assert_eq!(parse_wired_320f(&raw, VGN_V98_PRO_V2), Some((90, true)));
+        raw[3] = 0xFF;
+        assert_eq!(parse_wired_320f(&raw, "VGN S99"), None);
+        let mut by = compx_kb_request(0x4A);
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x0150), None);
+        by[4..7].copy_from_slice(&[2, 51, 0x10]);
+        by[19] = 0;
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x0150), Some((51, None)));
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x01BB), None);
+        assert_eq!(parse_compx_kb_battery(&by), None);
+        by[19] = sum_u8(&by[..19]);
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x0150), Some((51, None)));
+        assert_eq!(
+            parse_vgn_dongle_battery(&by, 0x024F),
+            Some((51, Some(true)))
+        );
+        by[5] += 1;
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x0150), None);
+        by[4] = 0;
+        by[19] = sum_u8(&by[..19]);
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x0150), None);
+        assert_eq!(parse_vgn_dongle_battery(&by, 0x01BB), Some((52, None)));
+    }
+
+    #[test]
+    fn strict_compx_checks_status_voltage_and_product_before_interpreting_charge() {
+        let mut r = compx_request();
+        r[5..10].copy_from_slice(&[2, 46, 1, 0x0F, 0xAC]);
+        r[16] = compx_checksum(&r[..16]);
+        assert_eq!(
+            parse_compx_device(&r, 0x3554, 0xF5AC, ""),
+            Some((46, Some(true)))
+        );
+        assert_eq!(parse_compx_device(&r, 0x3554, 0xFB63, ""), Some((46, None)));
+        for pid in [0xF500, 0xF522, 0xF54B, 0xF5BB] {
+            assert!(is_compx_official_or_extra(COMPX_VID, pid) || is_compx_framed(COMPX_VID, pid));
+            assert_eq!(parse_compx_device(&r, COMPX_VID, pid, ""), Some((46, None)));
+            let mut err = r;
+            err[2] = 1;
+            err[16] = compx_checksum(&err[..16]);
+            assert_eq!(parse_compx_device(&err, COMPX_VID, pid, ""), None);
+        }
+        assert_eq!(parse_compx_device(&r, 0x391D, 0x1A05, ""), Some((78, None)));
+        assert_eq!(
+            parse_compx_device(&r, 0x3554, 0xF517, "EWEADN 8K"),
+            Some((78, Some(true)))
+        );
+        for product in ["Scyrox", "EWEADN 8K Receiver", ""] {
+            assert_eq!(
+                parse_compx_device(&r, 0x3554, 0xF517, product),
+                Some((46, Some(true)))
+            );
+        }
+        assert_eq!(voltage_percent(0, false), None);
+        assert_eq!(voltage_percent(3540, false), Some(16));
+        assert_eq!(voltage_percent(4200, true), Some(99));
+        assert_eq!(voltage_percent(4200, false), Some(100));
+        for (pos, value) in [(2, 0xFF), (5, 0), (6, 101), (7, 2)] {
+            let mut damaged = r;
+            damaged[pos] = value;
+            damaged[16] = compx_checksum(&damaged[..16]);
+            assert_eq!(parse_compx_device(&damaged, 0x3554, 0xF5AC, ""), None);
+        }
+        for (vid, pid) in [(0x3554, 0xF5A9), (0x35BB, 0xD017), (0x391D, 0x1005)] {
+            assert!(compx_mi01(vid, pid));
+            assert!(is_compx_official_or_extra(vid, pid) || is_compx_framed(vid, pid));
+        }
+    }
+
+    #[test]
+    fn kc2_and_yjx_reject_asleep_and_unrelated_reports() {
+        assert_eq!(kc2_model(0x1A3E).unwrap().1, 2);
+        assert_eq!(kc2_model(0x1A3B).unwrap().1, 1);
+        assert_eq!(kc2_model(0x1A3D), None);
+        let mut r = [0; 64];
+        r[..2].copy_from_slice(&[0xB4, 6]);
+        for (raw, level) in [(0x80, None), (0xFF, None), (0x9E, Some((30, None)))] {
+            r[20] = raw;
+            assert_eq!(parse_vgn_turbo_plus_kc2_reply(&r), level);
+        }
+        assert_eq!(parse_vgn_turbo_plus_kc2_reply(&r[..63]), None);
+        let mut yjx = [0; 64];
+        yjx[1] = 0x30;
+        yjx[8] = 90;
+        assert_eq!(parse_vgn_dragonfly_3_se_reply(&yjx), Some((90, None)));
+        yjx[9] = 1;
+        assert_eq!(parse_vgn_dragonfly_3_se_reply(&yjx), None);
+        assert_eq!(
+            parse_vgn_dragonfly_3_se_reply(&vgn_dragonfly_3_se_request()),
+            None
+        );
     }
 
     #[test]

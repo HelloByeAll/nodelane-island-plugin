@@ -1,12 +1,19 @@
-//! HyperX (HP `03F0` / Kingston `0951`) and SteelSeries (`1038`) wireless battery protocols.
-//!
-//! Clean-room Rust implementation of verified USB 2.4G receiver & base-station exchanges
-//! ported from MIT-licensed protocol specifications (`xiaotang-daozai`, `HaloBattery`,
-//! `HyperHeadset`).
+//! 无线耳机、基站和同系列外设的电量查询及只读推送。
+//! 原有 HyperX / SteelSeries 协议依据 MIT 授权的 xiaotang-daozai、HaloBattery 和 HyperHeadset 资料。
+
+mod control;
+mod headsets;
+mod passive;
+pub(in crate::usb) use passive::handles as push_only;
+mod zhuaudio;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     time::{Duration, Instant},
+};
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    HIDP_BUTTON_CAPS, HIDP_REPORT_TYPE, HIDP_VALUE_CAPS, HidP_Feature, HidP_GetButtonCaps,
+    HidP_Input, HidP_Output,
 };
 
 use crate::{
@@ -26,7 +33,25 @@ const STEELSERIES_VID: u16 = 0x1038;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 
 pub(crate) fn supports_vid(vid: u16) -> bool {
-    matches!(vid, HP_VID | KINGSTON_VID | STEELSERIES_VID)
+    matches!(
+        vid,
+        HP_VID
+            | KINGSTON_VID
+            | STEELSERIES_VID
+            | 0x054C
+            | 0x0ECB
+            | 0x1532
+            | 0x260D
+            | 0x2D99
+            | 0x3206
+            | 0x3329
+            | 0x35BB
+            | 0x35D8
+            | 0x3654
+            | 0x373B
+            | 0x38B1
+            | 0x39A5
+    )
 }
 
 pub(crate) fn query(
@@ -34,11 +59,113 @@ pub(crate) fn query(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    match receiver.vid {
-        HP_VID | KINGSTON_VID => query_hyperx(receiver, activity, batch),
-        STEELSERIES_VID => query_steelseries(receiver, activity, batch),
-        _ => None,
+    if !supports_vid(receiver.vid) {
+        return None;
     }
+    let (_, vid, pid) = crate::usb::topology::parse_root_usb_instance(&receiver.instance)?;
+    if (vid, pid) != (receiver.vid, receiver.pid) {
+        return None;
+    }
+    let reading = match (vid, pid) {
+        _ if push_only(vid, pid) => passive::query(receiver, activity)?,
+        (HP_VID | KINGSTON_VID, _) => return query_hyperx(receiver, activity, batch),
+        (STEELSERIES_VID, _) => return query_steelseries(receiver, activity, batch),
+        (0x3654, 0x5055) => zhuaudio::query(receiver, activity, batch)?,
+        (0x3206, 0x7015) | (0x39A5, 0x3FF1) => control::misiom(receiver, batch)?,
+        (0x054C, 0x0E53) => control::inzone_h9(receiver, batch)?,
+        (0x373B, 0x11CA | 0x11CB) => control::n9(receiver, batch, "ATK N9 Pro")?,
+        (0x373B, 0x1203 | 0x1204) => control::n9(receiver, batch, "ATK N9 Ultra")?,
+        _ => headsets::query(receiver, activity, batch)?,
+    };
+    Some(vec![reading])
+}
+
+// 先校验同一 USB 父设备下集合的唯一性，再检查报告；不能靠过滤掉描述符异常的副本消除歧义。
+fn unique_collection(receiver: &UsbReceiver, page: u16, usage: u16) -> Option<&Collection> {
+    let col = pick_preferred_collection(&receiver.collections, None, |c| {
+        (c.usage_page, c.usage) == (page, usage)
+    })?;
+    ((col.vid, col.pid) == (receiver.vid, receiver.pid)).then_some(col)
+}
+
+// Windows 的报告长度是集合最大值。仅接受每个 ID 恰好一个完整字节数组，且能解释最大值。
+fn value_lengths(fields: &[HIDP_VALUE_CAPS], max: usize) -> Option<BTreeMap<u8, usize>> {
+    let mut lengths = BTreeMap::new();
+    for field in fields {
+        let len = usize::from(field.ReportCount) + 1;
+        if field.IsAlias
+            || field.BitSize != 8
+            || len < 2
+            || lengths.insert(field.ReportID, len).is_some()
+        {
+            return None;
+        }
+    }
+    // 同一方向不能混用无编号报告和显式 ID。
+    (lengths.values().max() == Some(&max) && (lengths.len() == 1 || !lengths.contains_key(&0)))
+        .then_some(lengths)
+}
+
+fn byte_reports(col: &Collection, kind: HIDP_REPORT_TYPE) -> Option<BTreeMap<u8, usize>> {
+    use crate::usb::io::HIDP_STATUS_SUCCESS;
+    let data = col.preparsed();
+    let (values, buttons) = super::reports::counts(col, kind)?;
+    let max = if kind == HidP_Input {
+        col.input_len
+    } else if kind == HidP_Output {
+        col.output_len
+    } else {
+        col.feature_len
+    };
+    if !(2..=4096).contains(&max) {
+        return None;
+    }
+    if (values, buttons) == (0, 1) {
+        // ZG4 等固定 Usage 的 Data,Array 会被 Windows 列成单个 Button Cap。
+        let mut item = HIDP_BUTTON_CAPS::default();
+        let mut count = 1;
+        // SAFETY: count 限定为一个元素。
+        if unsafe { HidP_GetButtonCaps(kind, &mut item, &mut count, data) }.0 != HIDP_STATUS_SUCCESS
+            || count != 1
+            || item.IsAlias
+            || item.BitField & 3 != 0
+        {
+            return None;
+        }
+        let byte_array = if item.IsRange {
+            // SAFETY: IsRange 为真时可取 Range。
+            let range = unsafe { item.Anonymous.Range };
+            (range.UsageMin, range.UsageMax) == (0, 255)
+        } else {
+            // SAFETY: 固定 Usage 时使用 NotRange 视图，两个 Usage 槽必须相同。
+            let fixed = unsafe { item.Anonymous.NotRange };
+            fixed.Usage == fixed.Reserved1 && usize::from(item.ReportCount) + 1 == max
+        };
+        return byte_array.then(|| BTreeMap::from([(item.ReportID, max)]));
+    }
+    if buttons != 0 || !(1..=32).contains(&values) {
+        return None;
+    }
+    value_lengths(&super::reports::values(col, kind, values)?, max)
+}
+
+fn byte_report_len(col: &Collection, kind: HIDP_REPORT_TYPE, id: u8) -> Option<usize> {
+    let len = *byte_reports(col, kind)?.get(&id)?;
+    let supported = if kind == HidP_Input {
+        col.supports_input(id)
+    } else if kind == HidP_Output {
+        col.supports_output(id)
+    } else {
+        col.supports_feature(id)
+    };
+    supported.then_some(len)
+}
+
+fn sole_pair(col: &Collection, input: u8, output: u8, len: usize) -> bool {
+    (col.input_len, col.output_len) == (len, len)
+        && col.supports_pair(input, output)
+        && byte_reports(col, HidP_Input) == Some(BTreeMap::from([(input, len)]))
+        && byte_reports(col, HidP_Output) == Some(BTreeMap::from([(output, len)]))
 }
 
 fn build_reading(
@@ -103,6 +230,7 @@ fn pick_preferred_collection(
 enum HyperXProto {
     Cloud2Hp,
     Cloud2Kingston,
+    CloudFlightS,
     CloudAlpha2,
     CloudAlphaWireless,
     Cloud3,
@@ -119,6 +247,21 @@ fn hyperx_model(vid: u16, pid: u16) -> Option<(HyperXProto, &'static str, Kind)>
         (HP_VID, 0x0696 | 0x018B) => Some((
             HyperXProto::Cloud2Hp,
             "HyperX Cloud II Wireless",
+            Kind::Headphones,
+        )),
+        (HP_VID, 0x0C8C) => Some((
+            HyperXProto::Cloud2Hp,
+            "HyperX Cloud Flight (PlayStation)",
+            Kind::Headphones,
+        )),
+        (HP_VID, 0x0D93) => Some((
+            HyperXProto::Cloud2Hp,
+            "HyperX Cloud Stinger 2 Wireless",
+            Kind::Headphones,
+        )),
+        (KINGSTON_VID, 0x16EA) => Some((
+            HyperXProto::CloudFlightS,
+            "HyperX Cloud Flight S",
             Kind::Headphones,
         )),
         // Cloud II Wireless (Kingston dongle revision)
@@ -145,7 +288,7 @@ fn hyperx_model(vid: u16, pid: u16) -> Option<(HyperXProto, &'static str, Kind)>
             "HyperX Cloud III Wireless",
             Kind::Headphones,
         )),
-        (HP_VID, 0x0795 | 0x0995) => Some((
+        (HP_VID, 0x069F | 0x0795 | 0x0995) => Some((
             HyperXProto::Cloud3,
             "HyperX Cloud II Core Wireless",
             Kind::Headphones,
@@ -163,13 +306,13 @@ fn hyperx_model(vid: u16, pid: u16) -> Option<(HyperXProto, &'static str, Kind)>
             Kind::Headphones,
         )),
         // Cloud Stinger Core Wireless
-        (HP_VID, 0x0A93) => Some((
+        (HP_VID, 0x0A8E | 0x0A93 | 0x0B93) | (KINGSTON_VID, 0x170B | 0x1713) => Some((
             HyperXProto::StingerCore,
             "HyperX Cloud Stinger Core Wireless",
             Kind::Headphones,
         )),
         // Cloud Flight Wireless
-        (KINGSTON_VID, 0x16C4 | 0x1723) => Some((
+        (KINGSTON_VID, 0x16C4 | 0x1723 | 0x1749) | (HP_VID, 0x0E90) => Some((
             HyperXProto::CloudFlight,
             "HyperX Cloud Flight Wireless",
             Kind::Headphones,
@@ -184,20 +327,78 @@ fn hyperx_model(vid: u16, pid: u16) -> Option<(HyperXProto, &'static str, Kind)>
     }
 }
 
+// 这些接收器在热插拔和高频轮询时会断音。按实例推迟首次查询，失败时延长间隔；
+// 未到时间返回 None，由外层 USB 缓存保留上次读数。
+#[derive(Default)]
+struct AudioGate {
+    next: Option<Instant>,
+    interval: u64,
+}
+
+impl AudioGate {
+    fn ready(&mut self, now: Instant) -> bool {
+        now >= *self.next.get_or_insert(now + Duration::from_secs(15))
+    }
+
+    fn finish(&mut self, now: Instant, success: bool) {
+        self.interval = if success {
+            60
+        } else {
+            (self.interval * 2).clamp(120, 300)
+        };
+        self.next = Some(now + Duration::from_secs(self.interval));
+    }
+}
+
 fn query_hyperx(
     receiver: &UsbReceiver,
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
     let (proto, name, kind) = hyperx_model(receiver.vid, receiver.pid)?;
+    let gated = matches!(proto, HyperXProto::StingerCore | HyperXProto::CloudCore)
+        || matches!(receiver.pid, 0x0C8C | 0x0D93);
+    let key = gated.then(|| format!("{}#hyperx_interval", receiver.instance));
+    if let Some(key) = &key
+        && !activity.state_mut::<AudioGate>(key).ready(Instant::now())
+    {
+        return None;
+    }
+    let reading = read_hyperx(receiver, activity, batch, proto);
+    if let Some(key) = &key {
+        activity
+            .state_mut::<AudioGate>(key)
+            .finish(Instant::now(), reading.is_some());
+    }
+    let (battery, charging, approximate) = reading?;
+    if battery.is_none() && charging != Some(true) {
+        return None;
+    }
+    Some(vec![build_reading(
+        receiver,
+        name,
+        kind,
+        battery,
+        charging,
+        approximate,
+        None,
+    )])
+}
+
+fn read_hyperx(
+    receiver: &UsbReceiver,
+    activity: &mut ActivityTracker,
+    batch: &Batch,
+    proto: HyperXProto,
+) -> Option<(Option<u8>, Option<bool>, bool)> {
     let (battery, charging, approximate) = match proto {
         HyperXProto::Cloud2Hp => {
             let (lvl, chg) = read_hyperx_cloud2_hp(receiver, batch)?;
             (Some(lvl), chg, false)
         }
-        HyperXProto::Cloud2Kingston => {
-            let (lvl, chg) = read_hyperx_cloud2_kingston(receiver, batch)?;
-            (Some(lvl), chg, false)
+        HyperXProto::Cloud2Kingston | HyperXProto::CloudFlightS => {
+            let lvl = read_hyperx_kingston(receiver, batch)?;
+            (Some(lvl), None, false)
         }
         HyperXProto::CloudAlpha2 => {
             let (lvl, chg) = read_hyperx_alpha2(receiver, batch)?;
@@ -225,29 +426,17 @@ fn query_hyperx(
         }
         HyperXProto::CloudFlight => {
             let (lvl, chg) = read_hyperx_cloud_flight(receiver, batch)?;
-            (lvl, Some(chg), false)
+            (lvl, Some(chg), true)
         }
         HyperXProto::Ngenuity => {
             let (lvl, chg) = read_hyperx_ngenuity(receiver, batch)?;
             (Some(lvl), chg, false)
         }
     };
-    if battery.is_none() && charging != Some(true) {
-        return None;
-    }
-    Some(vec![build_reading(
-        receiver,
-        name,
-        kind,
-        battery,
-        charging,
-        approximate,
-        None,
-    )])
+    Some((battery, charging, approximate))
 }
 
-/// HyperX Cloud III / Cloud III S / Cloud II Core / Kingston charging state byte:
-/// `0` = not charging, `1` = charging, `2` = fully charged (charging complete).
+// 沿用本库充电语义：2 表示已充满，只有 1 表示正在充电。
 fn hyperx_charging_state(state: u8) -> Option<bool> {
     match state {
         0 | 2 => Some(false),
@@ -256,7 +445,7 @@ fn hyperx_charging_state(state: u8) -> Option<bool> {
     }
 }
 
-// ---- 1. HyperX Cloud II Wireless (HP 03F0:0696 / 018B) ----------------------
+// ---- 1. Cloud II Wireless、Cloud Flight PS、Cloud Stinger 2 -----------------
 
 const CLOUD2_HP_PACKET_LEN: usize = 52;
 const CLOUD2_HP_REPORT_ID: u8 = 0x06;
@@ -271,14 +460,15 @@ fn parse_cloud2_hp_level(report: &[u8]) -> Option<u8> {
     if report.len() <= 7 || report[..4] != [CLOUD2_HP_REPORT_ID, 0xFF, 0xBB, CLOUD2_CMD_LEVEL] {
         return None;
     }
-    (report[7] <= 100).then_some(report[7])
+    // 请求回显的电压和电量都为零。
+    (report[7] <= 100 && report[5..8] != [0; 3]).then_some(report[7])
 }
 
 fn parse_cloud2_hp_charging(report: &[u8]) -> Option<bool> {
     if report.len() <= 4 || report[..4] != [CLOUD2_HP_REPORT_ID, 0xFF, 0xBB, CLOUD2_CMD_CHARGING] {
         return None;
     }
-    Some(report[4] == 1)
+    hyperx_charging_state(report[4])
 }
 
 fn query_cloud2_hp_cmd<T>(
@@ -288,8 +478,12 @@ fn query_cloud2_hp_cmd<T>(
     parse: fn(&[u8]) -> Option<T>,
 ) -> Option<T> {
     let _ = handle.flush_queue();
-    let req = cloud2_hp_request(cmd);
-    if !handle.write(batch, &req, Duration::from_millis(500)) {
+    // 仅传命令前缀，HidHandle 按已验证的 Windows 输出长度补零。
+    if !handle.write(
+        batch,
+        &cloud2_hp_request(cmd)[..4],
+        Duration::from_millis(500),
+    ) {
         return None;
     }
     if !batch.sleep(Duration::from_millis(100)) {
@@ -306,13 +500,15 @@ fn query_cloud2_hp_cmd<T>(
 }
 
 fn read_hyperx_cloud2_hp(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8, Option<bool>)> {
-    let col = pick_preferred_collection(&receiver.collections, Some(3), |c| {
-        (c.usage_page, c.usage) == (0xFF90, 0x0303)
-            && c.output_len >= CLOUD2_HP_PACKET_LEN
-            && c.input_len >= 8
-            && c.supports_output(CLOUD2_HP_REPORT_ID)
-            && c.supports_input(CLOUD2_HP_REPORT_ID)
-    })?;
+    let col = unique_collection(receiver, 0xFF90, 0x0303)?;
+    let valid_len = if matches!(receiver.pid, 0x0C8C | 0x0D93) {
+        (20..=64).contains(&col.input_len) && (20..=64).contains(&col.output_len)
+    } else {
+        (20..=64).contains(&col.input_len) && (CLOUD2_HP_PACKET_LEN..=64).contains(&col.output_len)
+    };
+    if !valid_len || !col.supports_pair(CLOUD2_HP_REPORT_ID, CLOUD2_HP_REPORT_ID) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let level = query_cloud2_hp_cmd(&mut handle, batch, CLOUD2_CMD_LEVEL, parse_cloud2_hp_level)?;
     let charging = query_cloud2_hp_cmd(
@@ -324,117 +520,88 @@ fn read_hyperx_cloud2_hp(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8, O
     Some((level, charging))
 }
 
-// ---- 2. HyperX Cloud II Wireless (Kingston 0951:1718) -----------------------
+// ---- 2. HyperX Cloud II Wireless / Flight S (Kingston 0951:1718 / 16EA) -----
 
-const CLOUD2_KINGSTON_PACKET_LEN: usize = 62;
-const CLOUD2_KINGSTON_REQ_ID: u8 = 0x06;
-const CLOUD2_KINGSTON_REPLY_ID: u8 = 0x0B;
-const CLOUD2_KINGSTON_MARK: u8 = 0xBB;
-
-fn cloud2_kingston_request(cmd: u8) -> [u8; CLOUD2_KINGSTON_PACKET_LEN] {
-    report_with_prefix::<CLOUD2_KINGSTON_PACKET_LEN>(&[
-        CLOUD2_KINGSTON_REQ_ID,
-        0x00,
-        0x02,
-        0x00,
-        0x9A,
-        0x00,
-        0x00,
-        0x68,
-        0x4A,
-        0x8E,
-        0x0A,
-        0x00,
-        0x00,
-        0x00,
-        CLOUD2_KINGSTON_MARK,
-        cmd,
-        0x00,
-    ])
-}
+// 两款仅确认了 BB 02 电量查询，不额外发 BB 03 猜测充电状态。
+const KINGSTON_LEVEL: [u8; 16] = [
+    0x06, 0, 2, 0, 0x9A, 0, 0, 0x68, 0x4A, 0x8E, 0x0A, 0, 0, 0, 0xBB, 2,
+];
 
 fn parse_cloud2_kingston_level(report: &[u8]) -> Option<u8> {
-    if report.len() < 8
-        || report[0] != CLOUD2_KINGSTON_REPLY_ID
-        || report[2] != CLOUD2_KINGSTON_MARK
-        || report[3] != CLOUD2_CMD_LEVEL
+    match report {
+        &[0x0B, _, 0xBB, 2, _, _, _, level @ 1..=100, ..] => Some(level),
+        _ => None,
+    }
+}
+
+fn parse_flight_s_level(report: &[u8]) -> Option<u8> {
+    let &[0x0B | 0x06, _, _, 0x02, _, high, low, level @ 0..=100, ..] = report else {
+        return None;
+    };
+    // 开机瞬间有电压但百分比尚未就绪；低电压下的真实 0% 仍须保留。
+    let mv = u16::from_be_bytes([high, low]);
+    (mv != 0 && (level != 0 || mv < 3500)).then_some(level)
+}
+
+fn read_hyperx_kingston(receiver: &UsbReceiver, batch: &Batch) -> Option<u8> {
+    let col = unique_collection(receiver, 0xFF13, 1)?;
+    let cloud2 = (col.vid, col.pid) == (KINGSTON_VID, 0x1718);
+    let inputs = byte_reports(col, HidP_Input)?;
+    let input = |id| {
+        inputs
+            .get(&id)
+            .copied()
+            .filter(|&len| len >= 8 && col.supports_input(id))
+    };
+    let (input_b, input_6) = (input(0x0B), input(6));
+    if (input_b.is_none() && (cloud2 || input_6.is_none()))
+        || byte_report_len(col, HidP_Output, 0x06)? < KINGSTON_LEVEL.len()
     {
         return None;
     }
-    (report[7] <= 100).then_some(report[7])
-}
-
-fn parse_cloud2_kingston_charging(report: &[u8]) -> Option<bool> {
-    if report.len() < 8
-        || report[0] != CLOUD2_KINGSTON_REPLY_ID
-        || report[2] != CLOUD2_KINGSTON_MARK
-        || report[3] != CLOUD2_CMD_CHARGING
-    {
-        return None;
-    }
-    hyperx_charging_state(report[4])
-}
-
-fn query_cloud2_kingston_cmd<T>(
-    handle: &mut HidHandle,
-    batch: &Batch,
-    cmd: u8,
-    parse: fn(&[u8]) -> Option<T>,
-) -> Option<T> {
+    let mut handle = col.open_read_write()?;
     let _ = handle.flush_queue();
-    // Best-effort `prepareDevice` input report read before each write, matching HeadsetControl.
-    let _ = handle.get_input_report(batch, CLOUD2_KINGSTON_REQ_ID, Duration::from_millis(200));
-    let req = cloud2_kingston_request(cmd);
-    if !handle.write(batch, &req, Duration::from_millis(500)) {
-        return None;
+    // 只有 1718 需要预读，并允许中断写失败后用同一包走一次控制传输。
+    if cloud2 && inputs.contains_key(&0x06) && col.supports_input(0x06) {
+        let _ = handle.get_input_report(batch, 0x06, Duration::from_millis(200));
     }
-    if !batch.sleep(Duration::from_millis(100)) {
+    if !handle.write(batch, &KINGSTON_LEVEL, Duration::from_millis(500)) {
+        if !cloud2 || !(KINGSTON_LEVEL.len()..=4096).contains(&col.output_len) {
+            return None;
+        }
+        let mut request = vec![0; col.output_len];
+        request[..KINGSTON_LEVEL.len()].copy_from_slice(&KINGSTON_LEVEL);
+        if !handle.set_output_report(batch, &request, Duration::from_millis(400)) {
+            return None;
+        }
+    }
+    if cloud2 && !batch.sleep(Duration::from_millis(100)) {
         return None;
     }
     let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
+    for _ in 0..32 {
         let remaining = deadline.checked_duration_since(Instant::now())?;
-        let reply = handle.read_hidapi(batch, 64, remaining)?;
-        if let Some(val) = parse(&reply) {
-            return Some(val);
+        let reply = handle.read_raw(batch, remaining)?;
+        if matches!(reply.as_slice(), [0x06 | 0x0B, _, _, 1, 3, ..]) {
+            return None; // 关机事件，不能继续采用缓冲区里的旧电量。
+        }
+        let length = match reply.first()? {
+            0x0B => input_b,
+            0x06 if !cloud2 => input_6,
+            _ => None,
+        };
+        if !length.is_some_and(|len| reply.len() == len || reply.len() == col.input_len) {
+            continue;
+        }
+        if let Some(level) = if cloud2 {
+            parse_cloud2_kingston_level(&reply)
+        } else {
+            parse_flight_s_level(&reply)
+        } {
+            return Some(level);
         }
     }
-}
-
-fn read_hyperx_cloud2_kingston(
-    receiver: &UsbReceiver,
-    batch: &Batch,
-) -> Option<(u8, Option<bool>)> {
-    let vendor: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            c.usage_page == 0xFF13
-                && c.output_len >= CLOUD2_KINGSTON_PACKET_LEN
-                && c.input_len >= 8
-                && c.supports_output(CLOUD2_KINGSTON_REQ_ID)
-                && c.supports_input(CLOUD2_KINGSTON_REPLY_ID)
-        })
-        .collect();
-    let col = vendor
-        .iter()
-        .copied()
-        .find(|c| c.usage == 0x0001)
-        .or_else(|| vendor.first().copied())?;
-    let mut handle = col.open_read_write()?;
-    let level = query_cloud2_kingston_cmd(
-        &mut handle,
-        batch,
-        CLOUD2_CMD_LEVEL,
-        parse_cloud2_kingston_level,
-    )?;
-    let charging = query_cloud2_kingston_cmd(
-        &mut handle,
-        batch,
-        CLOUD2_CMD_CHARGING,
-        parse_cloud2_kingston_charging,
-    );
-    Some((level, charging))
+    None
 }
 
 // ---- 3. HyperX Cloud Alpha 2 Wireless Base Station (03F0:08BE) --------------
@@ -473,6 +640,7 @@ fn read_hyperx_alpha2(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8, Opti
     }
     let deadline = Instant::now() + Duration::from_millis(1500);
     loop {
+        batch.remaining()?;
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let step = remaining.min(Duration::from_millis(200));
         if let Some(report) = handle.read_raw(batch, step)
@@ -496,55 +664,49 @@ fn alpha_wireless_request(selector: u8) -> [u8; ALPHA_WL_PACKET_LEN] {
     report_with_prefix::<ALPHA_WL_PACKET_LEN>(&[ALPHA_WL_REPORT_ID, ALPHA_WL_MARKER, selector])
 }
 
-fn parse_alpha_wireless_connected(report: &[u8]) -> Option<bool> {
-    if report.len() <= 3
-        || report[..3] != [ALPHA_WL_REPORT_ID, ALPHA_WL_MARKER, ALPHA_WL_SEL_CONNECTION]
-    {
-        return None;
-    }
-    Some(report[3] != 1)
+#[derive(Default)]
+struct AlphaReading {
+    connected: bool,
+    level: Option<u8>,
+    charging: Option<bool>,
 }
 
-fn parse_alpha_wireless_level(report: &[u8]) -> Option<u8> {
-    if report.len() <= 3 || report[..3] != [ALPHA_WL_REPORT_ID, ALPHA_WL_MARKER, ALPHA_WL_SEL_LEVEL]
-    {
-        return None;
-    }
-    (report[3] <= 100).then_some(report[3])
-}
-
-fn parse_alpha_wireless_charging(report: &[u8]) -> Option<bool> {
-    if report.len() <= 3
-        || report[..3] != [ALPHA_WL_REPORT_ID, ALPHA_WL_MARKER, ALPHA_WL_SEL_CHARGING]
-    {
-        return None;
-    }
-    match report[3] {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
-fn ask_alpha_wireless<T>(
-    handle: &mut HidHandle,
-    batch: &Batch,
-    selector: u8,
-    parse: fn(&[u8]) -> Option<T>,
-) -> Option<T> {
-    let req = alpha_wireless_request(selector);
-    if !handle.write(batch, &req, Duration::from_millis(500)) {
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    loop {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let step = remaining.min(Duration::from_millis(200));
-        if let Some(reply) = handle.read_hidapi(batch, 64, step)
-            && let Some(val) = parse(&reply)
-        {
-            return Some(val);
+impl AlphaReading {
+    // 24/25/26 是同一通道上的异步通知，其余只收当前命令的回答。
+    // 返回 true 表示已得到目标状态或耳机已关机，应停止本次等待。
+    fn receive(&mut self, selector: u8, report: &[u8]) -> bool {
+        let &[ALPHA_WL_REPORT_ID, ALPHA_WL_MARKER, op, value, ..] = report else {
+            return false;
+        };
+        if report.len() != ALPHA_WL_PACKET_LEN {
+            return false;
         }
+        let field = match op {
+            0x24 => ALPHA_WL_SEL_CONNECTION,
+            0x25 => ALPHA_WL_SEL_LEVEL,
+            0x26 => ALPHA_WL_SEL_CHARGING,
+            _ if op == selector => op,
+            _ => return false,
+        };
+        match field {
+            ALPHA_WL_SEL_CONNECTION if value == 1 => {
+                *self = Self::default();
+                return true;
+            }
+            ALPHA_WL_SEL_CONNECTION if value == 2 => self.connected = true,
+            ALPHA_WL_SEL_LEVEL if self.connected && value <= 100 => {
+                // 全零电量回复与请求回显无法区分；仍接收明确的 25 / 0% 通知。
+                if op == ALPHA_WL_SEL_LEVEL && report[3..].iter().all(|&b| b == 0) {
+                    return false;
+                }
+                self.level = Some(value);
+            }
+            ALPHA_WL_SEL_CHARGING if self.connected && value <= 1 => {
+                self.charging = Some(value == 1)
+            }
+            _ => return false,
+        }
+        selector == field
     }
 }
 
@@ -552,39 +714,47 @@ fn read_hyperx_alpha_wireless(
     receiver: &UsbReceiver,
     batch: &Batch,
 ) -> Option<(Option<u8>, Option<bool>)> {
-    let col = pick_preferred_collection(&receiver.collections, Some(3), |c| {
-        (c.usage_page, c.usage) == (0xFF43, 0x0202)
-            && c.output_len >= ALPHA_WL_PACKET_LEN
-            && c.input_len >= 4
-            && c.supports_output(ALPHA_WL_REPORT_ID)
-            && c.supports_input(ALPHA_WL_REPORT_ID)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let _ = handle.flush_queue();
-    if !ask_alpha_wireless(
-        &mut handle,
-        batch,
-        ALPHA_WL_SEL_CONNECTION,
-        parse_alpha_wireless_connected,
-    )? {
+    let col = unique_collection(receiver, 0xFF43, 0x0202)?;
+    if col.interface != Some(3)
+        || col.col != Some(1)
+        || col.feature_len != 0
+        || (col.input_len, col.output_len) != (ALPHA_WL_PACKET_LEN, ALPHA_WL_PACKET_LEN)
+        || !col.supports_pair(ALPHA_WL_REPORT_ID, ALPHA_WL_REPORT_ID)
+    {
         return None;
     }
-    let charging = ask_alpha_wireless(
-        &mut handle,
-        batch,
-        ALPHA_WL_SEL_CHARGING,
-        parse_alpha_wireless_charging,
-    );
-    let level = ask_alpha_wireless(
-        &mut handle,
-        batch,
+    let mut handle = col.open_read_write()?;
+    let _ = handle.flush_queue();
+    let mut state = AlphaReading::default();
+    for selector in [
+        ALPHA_WL_SEL_CONNECTION,
         ALPHA_WL_SEL_LEVEL,
-        parse_alpha_wireless_level,
-    );
-    Some((level, charging))
+        ALPHA_WL_SEL_CHARGING,
+    ] {
+        let deadline = Instant::now() + Duration::from_millis(750);
+        if !handle.write(
+            batch,
+            &alpha_wireless_request(selector),
+            Duration::from_millis(200),
+        ) {
+            break;
+        }
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Some(reply) = handle.read_raw(batch, remaining) else {
+                break;
+            };
+            if state.receive(selector, &reply) {
+                break;
+            }
+        }
+        if !state.connected {
+            return None;
+        }
+    }
+    state.connected.then_some((state.level, state.charging))
 }
 
-// ---- 5. HyperX Cloud III Wireless & Cloud II Core (03F0: 05B7/0FCC/0C9D/0795/0995)
+// ---- 5. HyperX Cloud III Wireless & Cloud II Core (03F0: 05B7/0FCC/0C9D/069F/0795/0995)
 
 const CLOUD3_REPORT_LEN: usize = 62;
 const CLOUD3_REPORT_ID: u8 = 0x66;
@@ -625,9 +795,9 @@ fn parse_cloud3_charge_state(report: &[u8]) -> Option<u8> {
 
 fn send_cloud3_request(col: &Collection, handle: &mut HidHandle, batch: &Batch, cmd: u8) -> bool {
     let req = cloud3_request(cmd);
-    let can_output = col.output_len >= CLOUD3_REPORT_LEN && col.supports_output(CLOUD3_REPORT_ID);
+    let can_output = col.output_len == CLOUD3_REPORT_LEN && col.supports_output(CLOUD3_REPORT_ID);
     let can_feature =
-        col.feature_len >= CLOUD3_REPORT_LEN && col.supports_feature(CLOUD3_REPORT_ID);
+        col.feature_len == CLOUD3_REPORT_LEN && col.supports_feature(CLOUD3_REPORT_ID);
     if can_output {
         match handle.write_with_error(batch, &req, Duration::from_millis(500)) {
             Ok(()) => return true,
@@ -655,6 +825,7 @@ fn query_cloud3_cmd<T>(
     }
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
+        batch.remaining()?;
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let step = remaining.min(Duration::from_millis(200));
         if let Some(reply) = handle.read_hidapi(batch, 64, step)
@@ -666,13 +837,10 @@ fn query_cloud3_cmd<T>(
 }
 
 fn read_hyperx_cloud3(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8, Option<bool>)> {
-    let col = pick_preferred_collection(&receiver.collections, Some(3), |c| {
-        (c.usage_page, c.usage) == (0xFF13, 0x0001)
-            && c.input_len >= 5
-            && c.supports_input(CLOUD3_REPORT_ID)
-            && ((c.output_len >= CLOUD3_REPORT_LEN && c.supports_output(CLOUD3_REPORT_ID))
-                || (c.feature_len >= CLOUD3_REPORT_LEN && c.supports_feature(CLOUD3_REPORT_ID)))
-    })?;
+    let col = unique_collection(receiver, 0xFF13, 1)?;
+    if col.input_len != CLOUD3_REPORT_LEN || !col.supports_input(CLOUD3_REPORT_ID) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let percent = query_cloud3_cmd(
         col,
@@ -717,6 +885,9 @@ fn cloud3s_request(cmd: u8) -> [u8; CLOUD3S_REPORT_LEN] {
 }
 
 fn parse_cloud3s_report(report: &[u8], command: u8) -> Option<u8> {
+    if report.len() < 7 || (command == CLOUD3S_CMD_BATTERY && report == cloud3s_request(command)) {
+        return None;
+    }
     match report {
         [CLOUD3S_REPORT_ID, _, _, _, _, actual, state, ..]
             if *actual == command && (command != CLOUD3S_CMD_BATTERY || *state <= 100) =>
@@ -868,8 +1039,6 @@ fn read_hyperx_cloud3s(
 
 // ---- 7. HyperX Cloud Core Wireless (0951 / 03F0: 173F / 1740) ---------------
 
-const CLOUD_CORE_PACKET_LEN: usize = 64;
-const CLOUD_CORE_REPORT_ID: u8 = 0xFF;
 const CLOUD_CORE_AVG_WINDOW: usize = 20;
 
 const CLOUD_CORE_THRESHOLDS: [u16; 20] = [
@@ -885,23 +1054,6 @@ struct CloudCoreVoltageState {
     samples: VecDeque<u16>,
 }
 
-fn cloud_core_request() -> [u8; CLOUD_CORE_PACKET_LEN] {
-    report_with_prefix::<CLOUD_CORE_PACKET_LEN>(&[
-        CLOUD_CORE_REPORT_ID,
-        0x07,
-        0x00,
-        0xFD,
-        0x04,
-        0x0C,
-        0xF1,
-        0x02,
-        0x01,
-        0x04,
-        0xF0,
-        0x0C,
-    ])
-}
-
 fn cloud_core_voltage_to_percent(voltage: u16) -> u8 {
     if voltage <= CLOUD_CORE_THRESHOLDS[0] {
         return CLOUD_CORE_PERCENTAGES[0];
@@ -911,7 +1063,7 @@ fn cloud_core_voltage_to_percent(voltage: u16) -> u8 {
 }
 
 fn parse_cloud_core_response(reply: &[u8]) -> Option<(u16, Option<bool>)> {
-    if reply.len() < 13 || reply[0] != CLOUD_CORE_REPORT_ID || reply[1] != 0x12 {
+    if reply.len() < 13 || reply[0] != STINGER_REPORT_ID || reply[1] != 0x12 {
         return None;
     }
     let voltage = u16::from_le_bytes([reply[11], reply[12]]);
@@ -926,34 +1078,49 @@ fn parse_cloud_core_response(reply: &[u8]) -> Option<(u16, Option<bool>)> {
     Some((voltage, charging))
 }
 
+// Kingston 的 FF 12 .. FE 回复只证实了电压。零电压明确表示离线，不能再采纳缓存的旧帧。
+fn kingston_core_level(reply: &[u8]) -> Option<Option<u8>> {
+    let [0xFF, 0x12, _, 0xFE, ..] = reply else {
+        return None;
+    };
+    match u16::from_le_bytes(reply.get(11..13)?.try_into().ok()?) {
+        0 => Some(None),
+        mv @ 2500..=5000 => Some(Some(stinger_percent(mv, false))),
+        _ => None,
+    }
+}
+
 fn read_hyperx_cloud_core(
     receiver: &UsbReceiver,
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<(u8, Option<bool>)> {
-    let col = pick_preferred_collection(&receiver.collections, Some(3), |c| {
-        (c.usage_page, c.usage) == (0xFF00, 0x0001)
-            && c.feature_len >= CLOUD_CORE_PACKET_LEN
-            && c.supports_feature(CLOUD_CORE_REPORT_ID)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = cloud_core_request();
-    if !handle.set_feature(batch, &req, Duration::from_millis(300)) {
+    let col = stinger_collection(receiver)?;
+    if receiver.vid == KINGSTON_VID {
+        let mut handle = col.open_read_write()?;
+        let level = query_stinger_feature(
+            &mut handle,
+            batch,
+            col.feature_len,
+            &STINGER_BATTERY_CMD,
+            4,
+            kingston_core_level,
+        )??;
+        return Some((level, None));
+    }
+    // 保留原 HP 版的 64 字节报文、充电位和滑动平均，不对其尝试 Kingston 的短报告。
+    if col.feature_len != 64 {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_millis(250);
-    let mut sample = None;
-    while Instant::now() < deadline {
-        let reply = handle.get_feature(batch, CLOUD_CORE_REPORT_ID, Duration::from_millis(150))?;
-        if let Some(parsed) = parse_cloud_core_response(&reply) {
-            sample = Some(parsed);
-            break;
-        }
-        if !batch.sleep(Duration::from_millis(10)) {
-            return None;
-        }
-    }
-    let (voltage, charging) = sample?;
+    let mut handle = col.open_read_write()?;
+    let (voltage, charging) = query_stinger_feature(
+        &mut handle,
+        batch,
+        col.feature_len,
+        &STINGER_BATTERY_CMD,
+        10,
+        parse_cloud_core_response,
+    )?;
     let key = format!("{}#cloud_core", receiver.instance);
     let state = activity.state_mut::<CloudCoreVoltageState>(&key);
     if state.samples.len() >= CLOUD_CORE_AVG_WINDOW {
@@ -965,7 +1132,7 @@ fn read_hyperx_cloud_core(
     Some((cloud_core_voltage_to_percent(avg), charging))
 }
 
-// ---- 8. HyperX Cloud Stinger Core Wireless (03F0:0A93) ----------------------
+// ---- 8. HyperX Cloud Stinger Core Wireless -----------------------------------
 
 const STINGER_REPORT_ID: u8 = 0xFF;
 const STINGER_CONNECTION_CMD: [u8; 20] = [
@@ -1005,8 +1172,15 @@ fn decode_stinger_connection(reply: &[u8]) -> Option<bool> {
     }
 }
 
-fn decode_stinger_battery(reply: &[u8]) -> Option<(u8, bool)> {
-    if reply.len() < 13 || !reply.starts_with(&[STINGER_REPORT_ID, 0x12, 0x05]) {
+fn decode_stinger_battery(reply: &[u8], original: bool) -> Option<(u8, bool)> {
+    // 170B 老固件没有 12 05 标记，仍须排除忙帧、查询回显和无效电压。
+    if reply.len() < 13
+        || reply[0] != STINGER_REPORT_ID
+        || (!original && reply[1..3] != [0x12, 0x05])
+        || reply[1..3] == [1, 0]
+        || reply.starts_with(&STINGER_BATTERY_CMD)
+        || reply.starts_with(&STINGER_CONNECTION_CMD)
+    {
         return None;
     }
     let state = reply[9];
@@ -1018,6 +1192,10 @@ fn decode_stinger_battery(reply: &[u8]) -> Option<(u8, bool)> {
         return None;
     }
     let charging = state == 5;
+    Some((stinger_percent(mv, charging), charging))
+}
+
+fn stinger_percent(mv: u16, charging: bool) -> u8 {
     let curve = if charging {
         &STINGER_CHARGE_MV
     } else {
@@ -1025,16 +1203,15 @@ fn decode_stinger_battery(reply: &[u8]) -> Option<(u8, bool)> {
     };
     let mv_f = f64::from(mv);
     if mv_f <= curve[0] {
-        return Some((0, charging));
+        return 0;
     }
     for (tier, window) in curve.windows(2).enumerate() {
         let (low, high) = (window[0], window[1]);
         if mv_f <= high {
-            let pct = (10.0 * (tier as f64 + (mv_f - low) / (high - low))).clamp(0.0, 100.0) as u8;
-            return Some((pct, charging));
+            return (10.0 * (tier as f64 + (mv_f - low) / (high - low))).clamp(0.0, 100.0) as u8;
         }
     }
-    Some((100, charging))
+    100
 }
 
 fn query_stinger_feature<T>(
@@ -1042,13 +1219,14 @@ fn query_stinger_feature<T>(
     batch: &Batch,
     feature_len: usize,
     command: &[u8],
-    decode: fn(&[u8]) -> Option<T>,
+    max_reads: usize,
+    decode: impl Fn(&[u8]) -> Option<T>,
 ) -> Option<T> {
     let req = stinger_core_request(command, feature_len);
     if !handle.set_feature(batch, &req, Duration::from_millis(300)) {
         return None;
     }
-    for _ in 0..10 {
+    for _ in 0..max_reads {
         if !batch.sleep(Duration::from_millis(20)) {
             return None;
         }
@@ -1062,25 +1240,24 @@ fn query_stinger_feature<T>(
     None
 }
 
+fn stinger_collection(receiver: &UsbReceiver) -> Option<&Collection> {
+    let col = unique_collection(receiver, 0xFF00, 1)?;
+    ((32..=128).contains(&col.feature_len)
+        && byte_report_len(col, HidP_Feature, STINGER_REPORT_ID) == Some(col.feature_len))
+    .then_some(col)
+}
+
 fn read_hyperx_stinger_core(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8, bool)> {
-    let matches: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            (c.usage_page, c.usage) == (0xFF00, 0x0001)
-                && (32..=128).contains(&c.feature_len)
-                && c.supports_feature(STINGER_REPORT_ID)
-        })
-        .collect();
-    let &[col] = matches.as_slice() else {
-        return None;
-    };
+    let col = stinger_collection(receiver)?;
+    let original = receiver.pid == 0x170B;
+    let max_reads = if original { 6 } else { 10 };
     let mut handle = col.open_read_write()?;
     if query_stinger_feature(
         &mut handle,
         batch,
         col.feature_len,
         &STINGER_CONNECTION_CMD,
+        max_reads,
         decode_stinger_connection,
     ) != Some(true)
     {
@@ -1091,11 +1268,12 @@ fn read_hyperx_stinger_core(receiver: &UsbReceiver, batch: &Batch) -> Option<(u8
         batch,
         col.feature_len,
         &STINGER_BATTERY_CMD,
-        decode_stinger_battery,
+        max_reads,
+        |reply| decode_stinger_battery(reply, original),
     )
 }
 
-// ---- 9. HyperX Cloud Flight Wireless (0951: 16C4 / 1723) --------------------
+// ---- 9. HyperX Cloud Flight Wireless (0951:16C4/1723/1749, 03F0:0E90) ------
 
 const CLOUD_FLIGHT_REQ_LEN: usize = 20;
 const CLOUD_FLIGHT_REPORT_ID: u8 = 0x21;
@@ -1121,11 +1299,12 @@ fn estimate_cloud_flight_level(voltage: u16) -> u8 {
 }
 
 fn parse_cloud_flight_reply(reply: &[u8]) -> Option<(Option<u8>, bool)> {
-    if !matches!(reply.len(), 15 | 20) {
+    if !matches!(reply.len(), 15 | 20) || !reply.starts_with(&[CLOUD_FLIGHT_REPORT_ID, 0xFF, 0x05])
+    {
         return None;
     }
     let voltage = u16::from_be_bytes([reply[3], reply[4]]);
-    if voltage == 0 || voltage == 0xFFFF {
+    if !(2500..=5000).contains(&voltage) {
         return None;
     }
     if voltage > CLOUD_FLIGHT_CHARGING_MV {
@@ -1135,21 +1314,33 @@ fn parse_cloud_flight_reply(reply: &[u8]) -> Option<(Option<u8>, bool)> {
 }
 
 fn read_hyperx_cloud_flight(receiver: &UsbReceiver, batch: &Batch) -> Option<(Option<u8>, bool)> {
-    let col = pick_preferred_collection(&receiver.collections, Some(3), |c| {
-        c.usage == 0x0303
-            && matches!(c.usage_page, 0xFF53 | 0xFF90)
-            && c.output_len >= CLOUD_FLIGHT_REQ_LEN
-            && c.input_len >= 15
-            && c.supports_output(CLOUD_FLIGHT_REPORT_ID)
+    let col = pick_preferred_collection(&receiver.collections, None, |c| {
+        c.usage == 0x0303 && matches!(c.usage_page, 0xFF53 | 0xFF90)
     })?;
+    if (col.vid, col.pid) != (receiver.vid, receiver.pid)
+        || !sole_pair(
+            col,
+            CLOUD_FLIGHT_REPORT_ID,
+            CLOUD_FLIGHT_REPORT_ID,
+            CLOUD_FLIGHT_REQ_LEN,
+        )
+    {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let _ = handle.flush_queue();
     let req = cloud_flight_request();
     if !handle.write(batch, &req, Duration::from_millis(500)) {
         return None;
     }
-    let reply = handle.read_hidapi(batch, 20, Duration::from_millis(2000))?;
-    parse_cloud_flight_reply(&reply)
+    let until = Instant::now() + Duration::from_secs(2);
+    for _ in 0..32 {
+        let reply = handle.read_raw(batch, until.checked_duration_since(Instant::now())?)?;
+        if let Some(value) = parse_cloud_flight_reply(&reply) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 // ---- 10. HyperX NGENUITY Universal Wireless (Pulsefire Haste 2: 03F0:0D97/0F98)
@@ -1272,6 +1463,8 @@ enum B0Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MouseVariant {
     Rival3,
+    Rival650,
+    RivalPro,
     Aerox,
 }
 
@@ -1298,7 +1491,7 @@ fn steelseries_model(pid: u16) -> Option<(SteelSeriesProto, &'static str, Kind)>
     use ClassicVariant::{
         Arctis1, Arctis7, Arctis7_2018, Arctis9, ArctisProWireless, NovaProWireless,
     };
-    use MouseVariant::{Aerox, Rival3};
+    use MouseVariant::{Aerox, Rival3, Rival650, RivalPro};
     use SteelSeriesProto::{B0Headset, Classic, Mouse, NovaElite};
 
     match pid {
@@ -1326,6 +1519,11 @@ fn steelseries_model(pid: u16) -> Option<(SteelSeriesProto, &'static str, Kind)>
         0x22A9 => Some((
             B0Headset(Nova7),
             "SteelSeries Arctis Nova 7 Diablo IV",
+            Kind::Headphones,
+        )),
+        0x22AB => Some((
+            B0Headset(Nova7),
+            "SteelSeries Arctis Nova 7 WoW Edition",
             Kind::Headphones,
         )),
         0x22A7 | 0x2298 => Some((
@@ -1425,7 +1623,17 @@ fn steelseries_model(pid: u16) -> Option<(SteelSeriesProto, &'static str, Kind)>
         // ---- Arctis Nova Elite Base Station ----
         0x2244 => Some((NovaElite, "SteelSeries Arctis Nova Elite", Kind::Headphones)),
 
-        // ---- Wireless Mice (Rival 3 & Aerox 3 / 5 / 9 Wireless) ----
+        // ---- Wireless Mice ----
+        0x1726 | 0x172B => Some((
+            Mouse(Rival650),
+            "SteelSeries Rival 650 Wireless",
+            Kind::Mouse,
+        )),
+        0x1880 => Some((
+            Mouse(RivalPro),
+            "SteelSeries Sensei Pro / Rival Pro",
+            Kind::Mouse,
+        )),
         0x1830 => Some((Mouse(Rival3), "SteelSeries Rival 3 Wireless", Kind::Mouse)),
         0x1872 => Some((
             Mouse(Rival3),
@@ -1551,12 +1759,17 @@ fn parse_ss_nova7(report: &[u8]) -> Option<(u8, Option<bool>)> {
 
 fn parse_ss_nova7_discrete(report: &[u8]) -> Option<(u8, Option<bool>)> {
     let (steps, charging) = parse_ss_nova7(report)?;
-    (steps <= 4).then_some((steps * 25, charging))
+    (steps <= 4).then(|| (steps * 25, charging))
 }
 
 fn parse_ss_nova5(report: &[u8]) -> Option<(u8, Option<bool>)> {
     let payload = strip_zero_report_id(report);
-    if payload.len() < 5 || payload[0] != SS_CMD_B0 || payload[1] == 0x02 || payload[3] > 100 {
+    if payload.len() < 5
+        || payload[0] != SS_CMD_B0
+        || payload[1] == 0x02
+        || payload[3] > 100
+        || payload[1..].iter().all(|&b| b == 0)
+    {
         return None;
     }
     Some((payload[3], Some(payload[4] == 0x01)))
@@ -1564,7 +1777,12 @@ fn parse_ss_nova5(report: &[u8]) -> Option<(u8, Option<bool>)> {
 
 fn parse_ss_arctis7_plus(report: &[u8]) -> Option<(u8, Option<bool>)> {
     let payload = strip_zero_report_id(report);
-    if payload.len() < 4 || payload[0] != SS_CMD_B0 || payload[1] == 0x01 || payload[2] > 4 {
+    if payload.len() < 4
+        || payload[0] != SS_CMD_B0
+        || payload[1] == 0x01
+        || payload[2] > 4
+        || payload[1..].iter().all(|&b| b == 0)
+    {
         return None;
     }
     Some((payload[2] * 25, Some(payload[3] == 0x01)))
@@ -1656,7 +1874,11 @@ fn read_steelseries_b0(
         B0Variant::Nova5 => 5,
         B0Variant::GameBuds => 7,
     };
-    let col = pick_ss_ffc0_collection(&receiver.collections, min_reply, 2)?;
+    let col = if receiver.pid == 0x22AB {
+        ss_unnumbered(receiver, Some(3))?
+    } else {
+        pick_ss_ffc0_collection(&receiver.collections, min_reply, 2)?
+    };
     let mut handle = col.open_read_write()?;
     let _ = handle.flush_queue();
     if !handle.write(batch, &[0x00, SS_CMD_B0], Duration::from_millis(500)) {
@@ -1667,6 +1889,7 @@ fn read_steelseries_b0(
     let mut raw_reply = None;
     let mut first_other = None;
     while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        batch.remaining()?;
         let step = rem.min(Duration::from_millis(120));
         let Some(report) = handle.read_raw(batch, step) else {
             continue;
@@ -1913,7 +2136,23 @@ fn read_steelseries_nova_elite(
     None
 }
 
-// ---- 13. SteelSeries Wireless Mice (Rival 3 & Aerox 3 / 5 / 9 Wireless) -----
+// ---- 13. SteelSeries Wireless Mice ------------------------------------------
+
+fn ss_unnumbered(receiver: &UsbReceiver, interface: Option<u8>) -> Option<&Collection> {
+    let col = unique_collection(receiver, SS_VENDOR_USAGE_PAGE, 1)?;
+    (interface.is_none_or(|i| col.interface == Some(i))
+        && (col.input_len, col.output_len) == (65, 65)
+        && col.supports_pair(0, 0))
+    .then_some(col)
+}
+
+fn parse_rival_pro(raw: &[u8]) -> Option<(u8, Option<bool>)> {
+    // 基站只在第二字节为 0 时报告鼠标电量；后面的备用电池字段不能替代休眠鼠标。
+    match strip_zero_report_id(raw) {
+        &[0x92, 0, percent @ 1..=100, ..] => Some((percent, None)),
+        _ => None,
+    }
+}
 
 const SS_MOUSE_RIVAL_REQ: [u8; 3] = [0x00, 0xAA, 0x01];
 const SS_MOUSE_RIVAL_ECHO: u8 = 0xAA;
@@ -1933,11 +2172,13 @@ fn parse_ss_rival3(report: &[u8]) -> Option<(u8, Option<bool>)> {
     };
     if s.len() >= 4 && s[0] == SS_MOUSE_RIVAL_ECHO {
         let level = s[1];
-        return (level <= 100).then_some((level, Some(s[3] != 0)));
+        return (1..=100)
+            .contains(&level)
+            .then_some((level, Some(s[3] != 0)));
     }
     if s.len() >= 3 {
         let (level, chg) = (s[0], s[2]);
-        if level <= 100 && matches!(chg, 0 | 1) {
+        if (1..=100).contains(&level) && matches!(chg, 0 | 1) {
             return Some((level, Some(chg == 1)));
         }
     }
@@ -1972,9 +2213,34 @@ fn read_steelseries_mouse(
     batch: &Batch,
     variant: MouseVariant,
 ) -> Option<(u8, Option<bool>)> {
+    if matches!(variant, MouseVariant::Rival650 | MouseVariant::RivalPro) {
+        let pro = variant == MouseVariant::RivalPro;
+        let interface = if pro {
+            Some(2)
+        } else {
+            (receiver.pid == 0x1726).then_some(0)
+        };
+        let col = ss_unnumbered(receiver, interface)?;
+        let mut handle = col.open_read_write()?;
+        let request: &[u8] = if pro { &[0, 0x92] } else { &SS_MOUSE_RIVAL_REQ };
+        return handle.write_read_until(batch, request, Duration::from_millis(600), |raw| {
+            if raw.len() != 65
+                || raw[0] != 0
+                || (raw.starts_with(request) && raw[request.len()..].iter().all(|&b| b == 0))
+            {
+                return None;
+            }
+            if pro {
+                parse_rival_pro(raw)
+            } else {
+                parse_ss_rival3(raw)
+            }
+        });
+    }
     let (request, echo, min_in, parse): (&[u8], u8, usize, MouseParser) = match variant {
         MouseVariant::Rival3 => (&SS_MOUSE_RIVAL_REQ, SS_MOUSE_RIVAL_ECHO, 3, parse_ss_rival3),
         MouseVariant::Aerox => (&SS_MOUSE_AEROX_REQ, SS_MOUSE_AEROX_ECHO, 2, parse_ss_aerox3),
+        MouseVariant::Rival650 | MouseVariant::RivalPro => unreachable!(),
     };
     let candidates: Vec<&Collection> = receiver
         .collections
@@ -2040,7 +2306,7 @@ fn parse_ss_arctis7_2018_level(reply: &[u8]) -> Option<u8> {
     if reply.len() < 3 || reply[0] != 0x06 || reply[1] != 0x18 {
         return None;
     }
-    Some(reply[2].min(100))
+    (reply[2] <= 100).then_some(reply[2])
 }
 
 fn parse_ss_arctis7_level(reply: &[u8]) -> Option<u8> {
@@ -2064,7 +2330,11 @@ fn parse_ss_arctis9(reply: &[u8]) -> Option<ClassicReply> {
     if s[0] != 0xAA || s[1] != 0x01 {
         return Some(ClassicReply::Offline); // Headset switched off (e.g. 0x55 no-status frame).
     }
-    let raw = u16::from(s[3].clamp(0x64, 0x9A));
+    // 超出原始量程的占位值不能被截成空电或满电。
+    if !(0x64..=0x9A).contains(&s[3]) {
+        return None;
+    }
+    let raw = u16::from(s[3]);
     let level = ((raw - 0x64) * 100 / (0x9A - 0x64)) as u8;
     Some(ClassicReply::Online(level, Some(s[4] == 0x01)))
 }
@@ -2081,7 +2351,7 @@ fn parse_ss_pro_wireless_state(reply: &[u8]) -> Option<bool> {
 fn parse_ss_pro_wireless_level(reply: &[u8]) -> Option<u8> {
     let s = strip_zero_report_id(reply);
     let steps = *s.first()?;
-    (steps <= 4).then_some(steps * 25)
+    (steps <= 4).then(|| steps * 25)
 }
 
 fn parse_ss_nova_pro(reply: &[u8]) -> Option<ClassicReply> {
@@ -2106,6 +2376,7 @@ fn ask_ss_classic(
     }
     let deadline = Instant::now() + Duration::from_millis(800);
     loop {
+        batch.remaining()?;
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let step = remaining.min(Duration::from_millis(100));
         if let Some(reply) = handle.read_hidapi(batch, 64, step)
@@ -2332,14 +2603,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supports_vid_covers_hyperx_hp_kingston_and_steelseries_only() {
+    fn supports_audio_vids() {
         assert!(supports_vid(0x03F0));
         assert!(supports_vid(0x0951));
         assert!(supports_vid(0x1038));
+        for vid in [
+            0x054C, 0x0ECB, 0x260D, 0x2D99, 0x3206, 0x3329, 0x35BB, 0x35D8, 0x3654, 0x38B1, 0x39A5,
+        ] {
+            assert!(supports_vid(vid));
+        }
         assert!(!supports_vid(0x0000));
         assert!(!supports_vid(0x046D));
-        assert!(!supports_vid(0x1532));
+        assert!(supports_vid(0x1532));
         assert!(!supports_vid(0x0B05));
+    }
+
+    #[test]
+    fn per_id_lengths_reject_split_alias_bits_and_unexplained_padding() {
+        let mut battery = HIDP_VALUE_CAPS {
+            ReportID: 11,
+            BitSize: 8,
+            ReportCount: 11,
+            ..Default::default()
+        };
+        let other = HIDP_VALUE_CAPS {
+            ReportID: 6,
+            ReportCount: 61,
+            ..battery
+        };
+        let lengths = value_lengths(&[battery, other], 62).unwrap();
+        assert_eq!(lengths[&11], 12);
+        assert_eq!(lengths[&6], 62);
+        assert!(value_lengths(&[battery], 62).is_none());
+        assert!(value_lengths(&[battery, battery], 12).is_none());
+        let zero = HIDP_VALUE_CAPS {
+            ReportID: 0,
+            ..battery
+        };
+        assert_eq!(value_lengths(&[zero], 12).unwrap()[&0], 12);
+        assert!(value_lengths(&[zero, other], 62).is_none());
+        battery.IsAlias = true;
+        assert!(value_lengths(&[battery, other], 62).is_none());
+        battery.IsAlias = false;
+        battery.BitSize = 1;
+        assert!(value_lengths(&[battery, other], 62).is_none());
+    }
+
+    #[test]
+    fn sensitive_headsets_settle_back_off_and_recover() {
+        let mut gate = AudioGate::default();
+        let now = Instant::now();
+        assert!(!gate.ready(now));
+        assert!(gate.ready(now + Duration::from_secs(15)));
+        for delay in [120, 240, 300, 300, 60] {
+            gate.finish(now, delay == 60);
+            assert!(!gate.ready(now + Duration::from_secs(delay - 1)));
+            assert!(gate.ready(now + Duration::from_secs(delay)));
+        }
     }
 
     #[test]
@@ -2348,6 +2668,16 @@ mod tests {
         for (vid, pid, expected_proto, expected_kind) in [
             (0x03F0, 0x0696, HyperXProto::Cloud2Hp, Kind::Headphones),
             (0x03F0, 0x018B, HyperXProto::Cloud2Hp, Kind::Headphones),
+            (0x03F0, 0x0C8C, HyperXProto::Cloud2Hp, Kind::Headphones),
+            (0x03F0, 0x0D93, HyperXProto::Cloud2Hp, Kind::Headphones),
+            (0x0951, 0x16EA, HyperXProto::CloudFlightS, Kind::Headphones),
+            (0x03F0, 0x069F, HyperXProto::Cloud3, Kind::Headphones),
+            (0x03F0, 0x0A8E, HyperXProto::StingerCore, Kind::Headphones),
+            (0x03F0, 0x0B93, HyperXProto::StingerCore, Kind::Headphones),
+            (0x0951, 0x170B, HyperXProto::StingerCore, Kind::Headphones),
+            (0x0951, 0x1713, HyperXProto::StingerCore, Kind::Headphones),
+            (0x0951, 0x1749, HyperXProto::CloudFlight, Kind::Headphones),
+            (0x03F0, 0x0E90, HyperXProto::CloudFlight, Kind::Headphones),
             (
                 0x0951,
                 0x1718,
@@ -2386,7 +2716,23 @@ mod tests {
         // Alpha 2 Chat audio-only USB function (03F0:0ABE) must not be probed.
         assert!(hyperx_model(0x03F0, 0x0ABE).is_none());
 
-        // SteelSeries 46 verified PIDs; wired GameDAC 1038:1280 & Xbox Nova Elite 2247 excluded.
+        assert!(hyperx_model(0x03F0, 0x16EA).is_none());
+        assert!(hyperx_model(0x0951, 0x0E90).is_none());
+        assert_eq!(
+            steelseries_model(0x22AB).unwrap().0,
+            SteelSeriesProto::B0Headset(B0Variant::Nova7)
+        );
+        for pid in [0x1726, 0x172B] {
+            assert_eq!(
+                steelseries_model(pid).unwrap().0,
+                SteelSeriesProto::Mouse(MouseVariant::Rival650)
+            );
+        }
+        assert_eq!(
+            steelseries_model(0x1880).unwrap().0,
+            SteelSeriesProto::Mouse(MouseVariant::RivalPro)
+        );
+        // Wired GameDAC 1038:1280 & Xbox Nova Elite 2247 excluded.
         assert!(steelseries_model(0x22A1).is_some());
         assert!(steelseries_model(0x2244).is_some());
         assert!(steelseries_model(0x230A).is_some());
@@ -2428,8 +2774,9 @@ mod tests {
             parse_cloud2_hp_charging(&[0x06, 0xFF, 0xBB, 0x03, 0, 0]),
             Some(false)
         );
+        assert_eq!(parse_cloud2_hp_charging(&[6, 0xFF, 0xBB, 3, 0xFF]), None);
 
-        let k_req = cloud2_kingston_request(CLOUD2_CMD_LEVEL);
+        let k_req = report_with_prefix::<62>(&KINGSTON_LEVEL);
         assert_eq!(k_req.len(), 62);
         assert_eq!(
             &k_req[..17],
@@ -2447,21 +2794,26 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_cloud2_kingston_charging(&[0x0B, 0x00, 0xBB, 0x03, 1, 0, 0, 0]),
-            Some(true)
-        );
-        assert_eq!(
-            parse_cloud2_kingston_charging(&[0x0B, 0x00, 0xBB, 0x03, 0, 0, 0, 0]),
-            Some(false)
-        );
-        assert_eq!(
-            parse_cloud2_kingston_charging(&[0x0B, 0x00, 0xBB, 0x03, 2, 0, 0, 0]),
-            Some(false)
-        );
-        assert_eq!(
-            parse_cloud2_kingston_charging(&[0x0B, 0x00, 0xBB, 0x03, 0xFF, 0, 0, 0]),
+            parse_cloud2_kingston_level(&[11, 0, 0xBB, 2, 0, 0, 0, 0]),
             None
         );
+        assert_eq!(parse_cloud2_hp_level(&hp_lvl_req[..20]), None);
+    }
+
+    #[test]
+    fn flight_s_rejects_boot_glitch_off_event_and_echo() {
+        let mut r = report_with_prefix::<62>(&[0x0B, 1, 0, 2, 0, 0x0E, 0xD8, 62]);
+        assert_eq!(parse_flight_s_level(&r), Some(62));
+        r[0] = 6;
+        assert_eq!(parse_flight_s_level(&r[..12]), Some(62));
+        r[7] = 0;
+        assert_eq!(parse_flight_s_level(&r), None);
+        r[5..7].copy_from_slice(&3200u16.to_be_bytes());
+        assert_eq!(parse_flight_s_level(&r), Some(0));
+        r[3..5].copy_from_slice(&[1, 3]);
+        assert_eq!(parse_flight_s_level(&r), None);
+        assert_eq!(parse_flight_s_level(&KINGSTON_LEVEL), None);
+        assert_eq!(parse_flight_s_level(&[6, 0, 0, 2, 0, 0, 0, 99]), None);
     }
 
     #[test]
@@ -2489,33 +2841,27 @@ mod tests {
         assert_eq!(req.len(), 31);
         assert_eq!(&req[..4], &[0x21, 0xBB, 0x0B, 0x00]);
 
-        assert_eq!(
-            parse_alpha_wireless_connected(&[0x21, 0xBB, 0x03, 0x02]),
-            Some(true)
-        );
-        assert_eq!(
-            parse_alpha_wireless_connected(&[0x21, 0xBB, 0x03, 0x01]),
-            Some(false)
-        );
-        assert_eq!(
-            parse_alpha_wireless_level(&[0x21, 0xBB, 0x0B, 92]),
-            Some(92)
-        );
-        assert_eq!(parse_alpha_wireless_level(&[0x21, 0xBB, 0x0B, 101]), None);
-        // Unsolicited 0x25 battery push does not match 0x21 BB 0B command echo.
-        assert_eq!(parse_alpha_wireless_level(&[0x25, 0xBB, 0x0B, 92]), None);
-        assert_eq!(
-            parse_alpha_wireless_charging(&[0x21, 0xBB, 0x0C, 0x01]),
-            Some(true)
-        );
-        assert_eq!(
-            parse_alpha_wireless_charging(&[0x21, 0xBB, 0x0C, 0x00]),
-            Some(false)
-        );
-        assert_eq!(
-            parse_alpha_wireless_charging(&[0x21, 0xBB, 0x0C, 0x02]),
-            None
-        );
+        let frame = |op, val| report_with_prefix::<31>(&[0x21, 0xBB, op, val]);
+        let mut state = AlphaReading::default();
+        assert!(!state.receive(3, &frame(0x25, 83)));
+        assert!(!state.receive(3, &frame(3, 2)[..30]));
+        assert!(!state.receive(3, &frame(3, 0xFF)));
+        assert!(!state.receive(3, &alpha_wireless_request(3)));
+        assert!(state.receive(3, &frame(3, 2)));
+        assert!(!state.receive(11, &req));
+        assert!(!state.receive(11, &frame(11, 101)));
+        assert!(!state.receive(11, &frame(12, 1)));
+        assert_eq!((state.level, state.charging), (None, None));
+        assert!(state.receive(11, &frame(11, 92)));
+        assert!(!state.receive(12, &frame(12, 2)));
+        assert!(state.receive(12, &frame(12, 0)));
+        assert_eq!((state.level, state.charging), (Some(92), Some(false)));
+        assert!(!state.receive(12, &frame(0x25, 71)));
+        assert!(state.receive(12, &frame(0x26, 1)));
+        assert_eq!((state.level, state.charging), (Some(71), Some(true)));
+        assert!(state.receive(12, &frame(0x24, 1)));
+        assert!(!state.connected);
+        assert_eq!((state.level, state.charging), (None, None));
     }
 
     #[test]
@@ -2568,11 +2914,13 @@ mod tests {
             Some(false)
         );
         assert_eq!(parse_cloud3s_report(&percent[..6], 0x06), None);
+        assert_eq!(parse_cloud3s_report(&cloud3s_request(6), 6), None);
 
         // Input report 0x0D asynchronous push notifications.
         let note_bat = [0x0D, 0, 0, 0, 1, 77, 0];
         let note_chg = [0x0D, 0, 0, 0, 10, 1, 0];
         assert_eq!(parse_cloud3s_report(&note_bat, 0x06), Some(77));
+        assert_eq!(parse_cloud3s_report(&note_bat[..6], 0x06), None);
         assert_eq!(
             parse_cloud3s_report(&note_chg, 0x48).and_then(hyperx_charging_state),
             Some(true)
@@ -2581,7 +2929,7 @@ mod tests {
 
     #[test]
     fn hyperx_cloud_core_feature_decoding_and_voltage_curve() {
-        let req = cloud_core_request();
+        let req = stinger_core_request(&STINGER_BATTERY_CMD, 64);
         assert_eq!(req.len(), 64);
         assert_eq!(
             &req[..12],
@@ -2598,6 +2946,15 @@ mod tests {
         reply[11] = mv_bytes[0];
         reply[12] = mv_bytes[1];
         assert_eq!(parse_cloud_core_response(&reply), Some((3850, Some(false))));
+        assert_eq!(kingston_core_level(&reply), None);
+        reply[3] = 0xFE;
+        assert_eq!(kingston_core_level(&reply[..32]), Some(Some(61)));
+        assert_eq!(kingston_core_level(&reply[..12]), None);
+        let mut offline = reply;
+        offline[11..13].fill(0);
+        assert_eq!(kingston_core_level(&offline), Some(None));
+        offline[11..13].fill(0xFF);
+        assert_eq!(kingston_core_level(&offline), None);
         assert_eq!(cloud_core_voltage_to_percent(3850), 70);
         assert_eq!(cloud_core_voltage_to_percent(3328), 5);
         assert_eq!(cloud_core_voltage_to_percent(3200), 5);
@@ -2633,19 +2990,30 @@ mod tests {
 
         let invalid_mv =
             report_with_prefix::<32>(&[0xFF, 0x12, 0x05, 0, 0, 0, 0, 0, 0, 0x03, 0, 0xFF, 0xFF]);
-        assert_eq!(decode_stinger_battery(&invalid_mv), None);
+        assert_eq!(decode_stinger_battery(&invalid_mv, false), None);
 
         let valid_discharge =
             report_with_prefix::<32>(&[0xFF, 0x12, 0x05, 0, 0, 0, 0, 0, 0, 0x03, 0, 0x42, 0x0F]);
-        assert_eq!(decode_stinger_battery(&valid_discharge), Some((70, false)));
+        assert_eq!(
+            decode_stinger_battery(&valid_discharge, false),
+            Some((70, false))
+        );
+        let mut original = valid_discharge;
+        original[1..3].fill(0);
+        assert_eq!(decode_stinger_battery(&original, true), Some((70, false)));
+        assert_eq!(decode_stinger_battery(&original, false), None);
+        assert_eq!(decode_stinger_battery(&conn_req, true), None);
 
         let full_state = report_with_prefix::<32>(&[0xFF, 0x12, 0x05, 0, 0, 0, 0, 0, 0, 0x06]);
-        assert_eq!(decode_stinger_battery(&full_state), Some((100, false)));
+        assert_eq!(
+            decode_stinger_battery(&full_state, false),
+            Some((100, false))
+        );
 
         let charging = report_with_prefix::<32>(&[
             0xFF, 0x12, 0x05, 0, 0, 0, 0, 0, 0, 0x05, 0, 0xA0, 0x0F, // 4000 mV -> 70%
         ]);
-        assert_eq!(decode_stinger_battery(&charging), Some((70, true)));
+        assert_eq!(decode_stinger_battery(&charging, false), Some((70, true)));
     }
 
     #[test]
@@ -2654,11 +3022,11 @@ mod tests {
         assert_eq!(req.len(), 20);
         assert_eq!(&req[..4], &[0x21, 0xFF, 0x05, 0x00]);
 
-        let mut reply15 = [0u8; 15];
+        let mut reply15 = report_with_prefix::<15>(&req[..3]);
         reply15[3..5].copy_from_slice(&3800u16.to_be_bytes());
         assert_eq!(parse_cloud_flight_reply(&reply15), Some((Some(55), false)));
 
-        let mut reply20_chg = [0u8; 20];
+        let mut reply20_chg = req;
         reply20_chg[3..5].copy_from_slice(&0x100Fu16.to_be_bytes());
         assert_eq!(parse_cloud_flight_reply(&reply20_chg), Some((None, true)));
 
@@ -2672,6 +3040,10 @@ mod tests {
         assert_eq!(parse_cloud_flight_reply(&[0u8; 15]), None);
         assert_eq!(parse_cloud_flight_reply(&[0xFFu8; 20]), None);
         assert_eq!(parse_cloud_flight_reply(&reply15[..14]), None);
+        reply15[2] = 4;
+        assert_eq!(parse_cloud_flight_reply(&reply15), None);
+        reply20_chg[3..5].copy_from_slice(&5001u16.to_be_bytes());
+        assert_eq!(parse_cloud_flight_reply(&reply20_chg), None);
     }
 
     #[test]
@@ -2712,6 +3084,7 @@ mod tests {
             Some((75, Some(false)))
         );
         assert_eq!(parse_ss_nova7_discrete(&[0xB0, 0x03, 5, 0x03]), None);
+        assert_eq!(parse_ss_nova7_discrete(&[0xB0, 3, 99, 3]), None);
         assert_eq!(
             parse_ss_arctis7_plus(&[0xB0, 0x00, 2, 0x01]),
             Some((50, Some(true)))
@@ -2724,6 +3097,9 @@ mod tests {
             Some((88, Some(false)))
         );
         assert_eq!(parse_ss_nova5(&[0xB0, 0x02, 0x00, 88, 0x00]), None);
+        let echo = report_with_prefix::<65>(&[0, 0xB0]);
+        assert_eq!(parse_ss_nova5(&echo), None);
+        assert_eq!(parse_ss_arctis7_plus(&echo), None);
 
         // GameBuds / GameBuds X: active buds (status 0x03) populate left/right parts; in-case ignored.
         let both_buds = [0xB0, 0x00, 0x00, 0x03, 0x03, 82, 75, 0x00];
@@ -2783,6 +3159,11 @@ mod tests {
 
     #[test]
     fn steelseries_mice_rival3_and_aerox_parsers() {
+        assert_eq!(parse_rival_pro(&[0, 0x92, 0, 34, 1, 99]), Some((34, None)));
+        assert_eq!(parse_rival_pro(&[0x92, 1, 34]), None);
+        assert_eq!(parse_rival_pro(&[0x92, 0, 0, 0, 95]), None);
+        assert_eq!(parse_rival_pro(&[0x92, 0, 101]), None);
+        assert_eq!(parse_ss_rival3(&[0; 65]), None);
         // Rival 3 with 0xAA echo (with and without leading 0x00) and rivalcfg 3-byte format.
         assert_eq!(
             parse_ss_rival3(&[0xAA, 85, 0x00, 0x01]),
@@ -2815,17 +3196,16 @@ mod tests {
         assert_eq!(parse_ss_arctis1(&[0x06, 0x12, 0x03, 81]), Some((81, None)));
         assert_eq!(parse_ss_arctis1(&[0x06, 0x12, 0x01, 81]), None);
 
-        // Arctis 7 (2018) link + capped level, and Arctis 7 / Pro 2019 non-zero level
+        // Arctis 7 (2018) link + level, and Arctis 7 / Pro 2019 non-zero level
         assert_eq!(parse_ss_arctis7_link(&[0x06, 0x14, 0x03, 0]), Some(true));
         assert_eq!(parse_ss_arctis7_link(&[0x06, 0x14, 0x02, 0]), Some(false));
-        assert_eq!(
-            parse_ss_arctis7_2018_level(&[0x06, 0x18, 112, 0]),
-            Some(100)
-        );
+        assert_eq!(parse_ss_arctis7_2018_level(&[0x06, 0x18, 112, 0]), None);
         assert_eq!(parse_ss_arctis7_level(&[0x06, 0x18, 0, 0]), None);
         assert_eq!(parse_ss_arctis7_level(&[0x06, 0x18, 65, 0]), Some(65));
 
         // Arctis 9: raw scale 0x64..0x9A -> 0..100%, 0x55 = offline
+        assert_eq!(parse_ss_arctis9(&[0xAA, 1, 0, 0xFF, 0]), None);
+        assert_eq!(parse_ss_arctis9(&[0xAA, 1, 0, 0, 0]), None);
         assert_eq!(
             parse_ss_arctis9(&[0xAA, 0x01, 0x00, 0x7F, 0x01]),
             Some(ClassicReply::Online(50, Some(true)))
@@ -2840,6 +3220,7 @@ mod tests {
         assert_eq!(parse_ss_pro_wireless_state(&[0x02]), Some(false));
         assert_eq!(parse_ss_pro_wireless_level(&[0x00, 0x03]), Some(75));
         assert_eq!(parse_ss_pro_wireless_level(&[0x05]), None);
+        assert_eq!(parse_ss_pro_wireless_level(&[0xFF]), None);
 
         // Arctis Nova Pro Wireless (1038:12E0 / 12E5): 0..8 nine-step scale, state @ byte 15
         let mut nova_pro = [0u8; 16];

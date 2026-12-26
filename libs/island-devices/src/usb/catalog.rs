@@ -11,6 +11,20 @@ pub(crate) const HAUTE_4DS_NAME: &str = "DualSense（Haute 4DS）";
 pub(super) const VGN_V98_PRO_V2: &str = "VGN V98 Pro V2";
 pub(super) const X98_1K: &str = "前行者 X98 (1K)";
 
+// 4001 在本库还用于狼蛛 SC630 Pro；只认独立型号，避免将 M80、M8LED 等当作凌豹 M8。
+pub(super) fn m8_product(product: &str) -> bool {
+    product
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|s| s.eq_ignore_ascii_case("M8"))
+}
+
+pub(super) fn is_monsgeek_5038(name: &str) -> bool {
+    matches!(
+        name,
+        "monsgeek 2.4g wireless keyboard" | "monsgeek m2 v5 he"
+    )
+}
+
 // 05AC:024F 也用于苹果有线键盘，发现和电量查询都必须核对完整无线产品名。
 pub(super) fn is_gs3104t_pro_receiver(product_lower: &str) -> bool {
     matches!(
@@ -48,7 +62,8 @@ pub(super) fn is_vgn_v98_pro_v2(pid: u16, product_lower: &str) -> bool {
 pub(super) fn atk_n9_v2_receiver(vid: u16, pid: u16) -> Option<(u16, &'static str)> {
     match (vid, pid) {
         (0x373B, 0x1261 | 0x1262) => Some((0x1262, lookup_static_name(vid, 0x1262)?)),
-        (0x373B, 0x12D6) => Some((pid, "ATK N9 V2 Ultra")),
+        (0x373B, 0x12D3 | 0x12D4) => Some((0x12D4, "ATK N9 V2 Pro")),
+        (0x373B, 0x12D5 | 0x12D6) => Some((0x12D6, "ATK N9 V2 Ultra")),
         _ => None,
     }
 }
@@ -201,6 +216,8 @@ pub(crate) fn identify_receiver(
         let prod = prod.trim();
         if is_gs3104t_pro_receiver(&prod.to_ascii_lowercase()) {
             GANSS_GS3104T_PRO_RECEIVER
+        } else if prod == "F98Pro V3 Dongle" {
+            "狼蛛 F98Pro V3 2.4G 键盘接收器"
         } else if prod.eq_ignore_ascii_case("ES101T 2.4G") {
             GANSS_ES101T_RECEIVER
         } else if prod.eq_ignore_ascii_case("2.4G Dongle") {
@@ -208,7 +225,8 @@ pub(crate) fn identify_receiver(
         } else if prod.eq_ignore_ascii_case("2.4G Wireless Receiver") {
             "2.4G 键盘接收器"
         } else {
-            return None;
+            let name = super::providers::keyboards::sonix::receiver_name(pid, prod)?;
+            return Some((name.to_owned(), Kind::Keyboard));
         }
     } else {
         let listed = lookup_static_name(vid, pid)?;
@@ -219,9 +237,28 @@ pub(crate) fn identify_receiver(
                 .to_ascii_lowercase()
         };
         match (vid, pid) {
-            (0x320F, 0x5055 | 0x5088) if is_vgn_v98_pro_v2(pid, &lower_prod()) => {
-                // 有线口只采电量，不触发无线接收器的连接提醒。
-                return (pid == 0x5088).then(|| (VGN_V98_PRO_V2.to_owned(), Kind::Keyboard));
+            (0xB6A4, 0x4001) if m8_product(&lower_prod()) => "凌豹 M8 2.4G 鼠标接收器",
+            (0x3151, 0x5026) if lower_prod() == "veekos 2.4g wireless keyboard" => {
+                "Veekos Shine 60 2.4G 键盘接收器"
+            }
+            (0x3151, 0x5038) if is_monsgeek_5038(&lower_prod()) => "MonsGeek 2.4G 键盘接收器",
+            (0x320F, 0x226F) if lower_prod() == "2.4g wireless receiver" => {
+                "机械师 2.4G 鼠标接收器"
+            }
+            (0x0C45, 0xFEFC) => {
+                let product = get_product().unwrap_or_default();
+                let name = super::providers::keyboards::sonix::receiver_name(pid, product.trim())
+                    .unwrap_or("2.4G 键盘接收器");
+                return Some((name.to_owned(), Kind::Keyboard));
+            }
+            // 5055 的有线键盘只采电量，不触发狼蛛接收器的连接提醒。
+            (0x320F, 0x5055)
+                if super::providers::compx_atk::wired_320f_keyboard(&lower_prod()).is_some() =>
+            {
+                return None;
+            }
+            (0x320F, 0x5088) if is_vgn_v98_pro_v2(pid, &lower_prod()) => {
+                return Some((VGN_V98_PRO_V2.to_owned(), Kind::Keyboard));
             }
             _ if vgn_beiying_receiver(vid, pid).is_some() => {
                 let product = lower_prod();
@@ -265,6 +302,7 @@ pub(crate) fn identify_receiver(
                 "mchose g98 pro" => "迈从 G98 Pro 2.4G 接收器",
                 _ => listed,
             },
+            (0x258A, 0x02D7) if lower_prod() == "lb hi87 pro" => "凌豹 Hi87 Pro 2.4G 键盘接收器",
             (0x258A, 0x0233 | 0x02D7) | (0x372E, 0x106C) => {
                 x98_receiver_name(vid, pid, &lower_prod()).unwrap_or(listed)
             }
@@ -371,6 +409,7 @@ mod tests {
             Some(("VGN V98 Pro V2".into(), Kind::Keyboard))
         );
         assert!(identify(0x5055, "VGN V98pro V2").is_none());
+        assert!(identify(0x5055, "VXE V87 RGB").is_none());
         assert!(identify(0x5055, "SC900PRO").unwrap().0.contains("狼蛛"));
         for product in ["VGN S99", "VGN V98 PRO", "VGN V98 Pro V3", "ATK V75X"] {
             assert_eq!(identify(0x5088, product).unwrap().0, "2.4G 键盘接收器");
@@ -477,7 +516,21 @@ mod tests {
                 Some((GANSS_GS3104T_PRO_RECEIVER.into(), Kind::Keyboard))
             );
         }
-        for product in ["GS3104T-PRO", "GS3104T 2.4G", "GS3108T-PRO 2.4G"] {
+        assert_eq!(
+            identify("F98Pro V3 Dongle"),
+            Some(("狼蛛 F98Pro V3 2.4G 键盘接收器".into(), Kind::Keyboard))
+        );
+        assert_eq!(
+            identify("GS3108T-PRO 2.4G"),
+            Some(("GANSS GS3108T Pro".into(), Kind::Keyboard))
+        );
+        for product in [
+            "GS3104T-PRO",
+            "GS3104T 2.4G",
+            "GS3108T-PRO",
+            "F98Pro V3",
+            "INFI75-1.1",
+        ] {
             assert_eq!(identify(product), None);
         }
 

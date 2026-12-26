@@ -1,14 +1,19 @@
 //! Global single-device peripheral wireless battery protocols:
-//! Alienware, Arbiter, Areson, Audeze, CHERRY, Cooler Master, Endgame Gear, Fantech,
-//! Finalmouse, Fractal, Glorious, G-Wolves, Hitscan, IO Aurora, iRocks, Jabra, JBL,
-//! Keychron, LAMZU, MSI, Ninjutso / Sprime, NZXT, Plantronics / Poly, Pulsar, Red Square,
-//! Skullcandy, Sony (INZONE H5 HID / INZONE H9 II / PULSE Explore), Valve Steam Controller,
+//! Alienware, Arbiter, Areson, Audeze, Bloody, CHERRY, Cooler Master, Endgame Gear, Fantech,
+//! Finalmouse, Fractal, Glorious, G-Wolves, iRocks, Jabra, JBL,
+//! Keychron, LAMZU, Lunafury, MSI, Ninjutso / Sprime, NZXT, Plantronics / Poly, Pulsar, Red Square,
+//! Saitek, Skullcandy, Sony (INZONE / PULSE Explore), Valve Steam Controller,
 //! Turtle Beach, URX, VAXEE, WLmouse, Wraith, and BenQ ZOWIE.
+
+use super::reports;
+mod saitek;
+mod sora_v2;
 
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+use windows::Win32::Devices::HumanInterfaceDevice::{HidP_Feature, HidP_Input, HidP_Output};
 
 use crate::{
     battery::Batch,
@@ -30,7 +35,8 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x046A // CHERRY
             | 0x047F // Plantronics / Poly
             | 0x04A5 // BenQ ZOWIE
-            | 0x054C // Sony (INZONE H5 / H9 II / PULSE Explore)
+            | 0x054C // Sony (INZONE Mouse-A / PULSE Explore)
+            | 0x0738 // Saitek SST
             | 0x093A // PixArt (Ninjutso Sora V3 / Wraith W1)
             | 0x0B0E // Jabra
             | 0x0DB0 // MSI
@@ -38,6 +44,7 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x10F5 // Turtle Beach
             | 0x14A5 // iRocks
             | 0x1915 // Nordic (Ninjutso Sora V2 / Sprime PM1)
+            | 0x1956 // Bloody
             | 0x1E71 // NZXT
             | 0x2516 // Cooler Master
             | 0x258A // Sinowealth (Glorious)
@@ -50,14 +57,13 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x342D // Red Square
             | 0x3434 // Keychron
             | 0x34F0 // Skullcandy
-            | 0x3554 // CompX (IO Aurora / LAMZU / Pulsar / Scyrox / Cougar / Teevolution / Zaopin)
             | 0x361D // Finalmouse
             | 0x36A7 // WLmouse
             | 0x36B0 // URX
             | 0x36BC // Fractal Design
             | 0x3710 // Pulsar
-            | 0x373E // Arbiter Studio / LAMZU Maya X
-            | 0x3770 // Hitscan
+            | 0x373E // Arbiter Studio / LAMZU / Lunafury
+            | 0x37B0 // LAMZU Aurora
             | 0x413C // Alienware Pro Wireless Keyboard
     )
 }
@@ -72,9 +78,10 @@ pub(crate) fn query(
         (0x0461, 0x4EC0) => query_aw610m(receiver, batch),
         (0x413C, 0x211D) => query_alienware_pro_kb(receiver, batch),
 
-        // Arbiter Studio & LAMZU Maya X (VID 0x373E)
+        // 373E 为多家共用，只查各自明确列出的 PID。
         (0x373E, 0x000A | 0x0039 | 0x0067) => query_arbiter(receiver, batch),
-        (0x373E, 0x001E) => query_lamzu_maya_x(receiver, batch),
+        (0x373E, 0x0032 | 0x0033 | 0x0054 | 0x0084 | 0x0086) => query_lunafury(receiver, batch),
+        (0x373E | 0x37B0, _) => query_lamzu_aurora(receiver, batch),
 
         // Areson & Fantech / Redragon (VID 0x25A7)
         (0x25A7, 0xFA07 | 0xFA08) => query_areson(receiver, batch),
@@ -83,8 +90,12 @@ pub(crate) fn query(
         // Audeze Maxwell
         (0x3329, 0x4B18 | 0x4B19 | 0x4B28 | 0x4B29) => query_audeze(receiver, activity, batch),
 
-        // CHERRY MX 3.0S Wireless
+        (0x1956, 0x3031 | 0x3064) => query_bloody(receiver, batch),
+
+        // CHERRY MX 3.0S Wireless / MX 2.0S WL Pro / MW5500
         (0x046A, 0x00EA) => query_cherry(receiver, batch),
+        (0x046A, 0x01DE | 0x01E0) => query_cherry_mx2(receiver, batch),
+        (0x046A, 0x0133) => query_mw5500(receiver, batch),
 
         // Cooler Master MM712 / MM731
         (0x2516, 0x01B7) => query_coolermaster(receiver, batch),
@@ -104,20 +115,8 @@ pub(crate) fn query(
         // G-Wolves wireless receivers
         (0x33E4, _) => query_gwolves(receiver, batch),
 
-        // CompX global mice (IO Aurora, LAMZU Thorn/Atlantis, Pulsar X2 V2 Mini, etc.)
-        (0x3554, 0xFB08) => query_io_aurora(receiver, batch),
-        (0x3554, 0xF510 | 0xF50D) => query_lamzu_atlantis(receiver, batch),
-        (
-            0x3554,
-            0xF508 | 0xF5F7 | 0xF5DF | 0xF5DC | 0xF520 | 0xF523 | 0xF527 | 0xF5D5 | 0xF55D,
-        ) => query_pulsar_compx(receiver, activity, batch),
-
-        // Hitscan Hyperlight 1K / 8K
-        (0x3770, 0x0200 | 0x0300) => query_pulsar_compx(receiver, activity, batch),
-
-        // Pulsar Sonix (X2 V3 Mini) & XS-1 8K Dongle Gen.2
+        // Pulsar 的 CompX 型号由 compx_atk 独占，不能跳过活动门槛再次发送查询。
         (0x3710, 0x5403) => query_pulsar_sonix(receiver, batch),
-        (0x3710, 0x5406) => query_pulsar_compx(receiver, activity, batch),
 
         // iRocks M31R
         (0x14A5, 0xC009) => query_irocks(receiver, batch),
@@ -126,14 +125,13 @@ pub(crate) fn query(
         (0x0B0E, 0x24C7..=0x24CA | 0x24E9 | 0x2E57) => query_jabra(receiver, activity, batch),
 
         // JBL Quantum
-        (0x0ECB, 0x2088) => query_jbl_quantum910(receiver, batch),
         (0x0ECB, 0x206B) => query_jbl_quantum350(receiver, batch),
         (0x0ECB, 0x2125 | 0x213B | 0x2127 | 0x213E | 0x218D | 0x21A7 | 0x219A) => {
             query_jbl_hidv3(receiver, batch)
         }
 
         // Keychron Link-KM & Ultra-Link 8K
-        (0x3434, 0xD026 | 0xD028) => query_keychron(receiver, batch),
+        (0x3434, 0xD026 | 0xD028 | 0xD048) => query_keychron(receiver, batch),
 
         // MSI wireless mice & keyboards
         (0x0DB0, 0x9E22 | 0x0D3C | 0x0D4C | 0x1FC6 | 0x1620) => query_msi(receiver, batch),
@@ -143,10 +141,11 @@ pub(crate) fn query(
         (0x093A, 0x522C) => query_wraith(receiver, batch),
 
         // Ninjutso Sora V2 & Sprime PM1 (VID 0x1915)
-        (0x1915, 0xAE1C | 0xAC1C | 0xAD8C) => query_ninjutso_sprime(receiver, batch),
+        (0x1915, 0xAE11..=0xAE16 | 0xAE1C | 0xAE8A | 0xAE8C) => sora_v2::query(receiver, batch),
+        (0x1915, 0xAC1C | 0xAD8C) => query_sprime(receiver, batch),
 
         // NZXT Lift Elite Wireless
-        (0x1E71, 0x2101) => query_nzxt(receiver, batch),
+        (0x1E71, 0x2101 | 0x2129) => query_nzxt(receiver, batch),
 
         // Plantronics / Poly BT600
         (0x047F, 0x02EE | 0x02F7) => query_plantronics(receiver, batch),
@@ -154,13 +153,14 @@ pub(crate) fn query(
         // Red Square Alumix TKL
         (0x342D, 0xE411) => query_redsquare(receiver, batch),
 
+        (0x0738, 0x1709) => saitek::query(receiver, batch),
+
         // Skullcandy PLYR / Crusher PLYR 720
         (0x34F0, 0x3210 | 0x5310) => query_skullcandy(receiver, batch),
 
-        // Sony INZONE H5 HID, INZONE H9 II, and PlayStation Link PULSE Explore
-        (0x054C, 0x0EBF) => query_sony_inzone_h5(receiver, batch),
-        (0x054C, 0x0FA8) => query_sony_h9ii(receiver, batch),
+        // Sony INZONE Mouse-A and PlayStation Link PULSE Explore
         (0x054C, 0x0ECC) => query_sony_pulse_explore(receiver, batch),
+        (0x054C, 0x0FAE | 0x0FAF) => query_inzone_mouse(receiver, batch),
 
         // Valve Steam Controller Puck (Proteus / Nereid)
         (0x28DE, 0x1304 | 0x1305) => query_steam(receiver, activity, batch),
@@ -174,11 +174,12 @@ pub(crate) fn query(
         // VAXEE wireless dongles
         (0x3057, 0x1001 | 0x1002 | 0x2001 | 0x2002) => query_vaxee(receiver, batch),
 
-        // WLmouse wireless receivers
-        (0x36A7, pid) if pid != 0xA881 => query_wlmouse(receiver, batch),
+        // 初代 4K 直连只使用 FF1C，不能回退到其他型号的 Feature 0。
+        (0x36A7, 0xA888) => query_wlmouse_4k(receiver, batch),
+        (0x36A7, _) => query_wlmouse(receiver, batch),
 
         // BenQ ZOWIE EC-CW / U2 / DW
-        (0x04A5, 0x8006 | 0x8008 | 0x800A) => query_zowie(receiver, activity, batch),
+        (0x04A5, 0x8005 | 0x8006 | 0x8008 | 0x800A) => query_zowie(receiver, activity, batch),
 
         _ => None,
     }
@@ -199,6 +200,14 @@ fn unique_collection(
     let mut iter = collections.iter().filter(|c| predicate(c));
     let first = iter.next()?;
     iter.next().is_none().then_some(first)
+}
+
+// topology 按物理 USB 父节点分组。先数同用途集合，再核对 HID 属性，不能因另一集合缺证而误判唯一。
+fn vendor_collection(receiver: &UsbReceiver, page: u16, usage: u16) -> Option<&Collection> {
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.usage_page, c.usage) == (page, usage)
+    })?;
+    ((col.vid, col.pid) == (receiver.vid, receiver.pid)).then_some(col)
 }
 
 fn drain_bounded(handle: &mut HidHandle, batch: &Batch, limit: usize, timeout: Duration) -> bool {
@@ -222,30 +231,36 @@ fn parse_report_83(reply: &[u8]) -> Option<(u8, bool)> {
             0x02,
             0x00,
             0x83,
-            charge,
-            level @ 0..=100,
+            charge @ 0..=1,
+            level @ 1..=100,
             ..,
         ] => Some((*level, *charge != 0)),
         _ => None,
     }
 }
 
-fn poll_feature_83(
+fn poll_mouse_feature(
     col: &Collection,
     batch: &Batch,
     attempts: usize,
-    delay: Duration,
+    request: &[u8],
+    parse: impl Fn(&[u8]) -> Option<(u8, bool)>,
 ) -> Option<(u8, bool)> {
+    if !reports::full(col, HidP_Feature, 0, 65, true) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
-    if !handle.set_feature(batch, &REPORT_83_QUERY, Duration::from_millis(400)) {
+    if !handle.set_feature(batch, request, Duration::from_millis(400)) {
         return None;
     }
     for _ in 0..attempts {
-        if !batch.sleep(delay) {
+        if !batch.sleep(Duration::from_millis(50)) {
             return None;
         }
-        let reply = handle.get_feature(batch, 0x00, Duration::from_millis(300))?;
-        if let Some(parsed) = parse_report_83(&reply) {
+        if let Some(reply) = handle.get_feature(batch, 0x00, Duration::from_millis(300))
+            && reply.len() == 65
+            && let Some(parsed) = parse(&reply)
+        {
             return Some(parsed);
         }
     }
@@ -260,58 +275,6 @@ fn make_compx_request(cmd: u8) -> [u8; COMPX_LEN] {
     frame[1] = cmd;
     frame[16] = compx_checksum(&frame[..16]);
     frame
-}
-
-fn parse_compx_power(reply: &[u8]) -> Option<(u8, bool)> {
-    let frame = reply.get(..COMPX_LEN)?;
-    if frame[0] != 0x08
-        || frame[1] != 0x04
-        || frame[16] != compx_checksum(&frame[..16])
-        || frame == make_compx_request(0x04)
-        || frame[6] > 100
-    {
-        return None;
-    }
-    Some((frame[6], frame[7] != 0))
-}
-
-fn pick_compx_collection(collections: &[Collection]) -> Option<&Collection> {
-    if let Some(exact) = collections.iter().find(|c| {
-        (c.usage_page, c.usage) == (0xFF02, 0x0002)
-            && c.output_len == COMPX_LEN
-            && c.input_len >= COMPX_LEN
-            && can_output(c, 0x08, COMPX_LEN)
-            && c.supports_input(0x08)
-    }) {
-        return Some(exact);
-    }
-    collections.iter().find(|c| {
-        (c.usage_page, c.usage) == (0xFF02, 0x0002)
-            && c.output_len >= COMPX_LEN
-            && c.input_len >= COMPX_LEN
-            && can_output(c, 0x08, COMPX_LEN)
-            && c.supports_input(0x08)
-    })
-}
-
-fn query_compx_handle(handle: &mut HidHandle, batch: &Batch) -> Option<(u8, bool)> {
-    handle.drain_inputs(batch, 4);
-    let req = make_compx_request(0x04);
-    if !handle.write(batch, &req, Duration::from_millis(300)) {
-        return None;
-    }
-    for _ in 0..4 {
-        let Some(reply) = handle.read_hidapi(batch, COMPX_LEN, Duration::from_millis(250)) else {
-            break;
-        };
-        if let Some(power) = parse_compx_power(&reply) {
-            return Some(power);
-        }
-        if !batch.sleep(Duration::from_millis(20)) {
-            return None;
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -727,9 +690,155 @@ fn query_audeze(
     }
 }
 
+// Bloody R72 Pro Duo：基站缓存与鼠标直读在不同的集合回包，只有直读的 1 表示未连接。
+fn bloody_level(frame: &[u8], direct: bool) -> Option<u8> {
+    match (direct, frame) {
+        (false, [0x06, 0x56, level @ 1..=100, ..]) | (true, [0x8B, level @ 2..=100, ..]) => {
+            Some(*level)
+        }
+        _ => None,
+    }
+}
+
+fn read_bloody(handle: &mut HidHandle, batch: &Batch, direct: bool) -> Option<u8> {
+    let deadline = Instant::now() + Duration::from_millis(if direct { 600 } else { 800 });
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let frame = handle.read_hidapi(batch, 65, left)?;
+        if frame.starts_with(if direct { &[0x8B][..] } else { &[0x06, 0x56] }) {
+            return bloody_level(&frame, direct);
+        }
+    }
+    None
+}
+
+fn query_bloody(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let cmd = vendor_collection(receiver, 0xFF02, 1)?;
+    let rep = vendor_collection(receiver, 0xFF01, 1)?;
+    if !reports::full(cmd, HidP_Feature, 0, 9, true)
+        || rep.input_len < 8
+        || !(rep.supports_input(6) || rep.supports_input(0))
+    {
+        return None;
+    }
+    let mut reader = rep.open_read_only()?;
+    let mut writer = cmd.open_read_write()?;
+    let timeout = Duration::from_millis(300);
+    if !drain_bounded(&mut reader, batch, 32, Duration::from_millis(2))
+        || !writer.set_feature(batch, &[0, 0x80, 0xFF, 0, 0, 0, 0, 0, 0x80], timeout)
+    {
+        return None;
+    }
+    let level = read_bloody(&mut reader, batch, false).or_else(|| {
+        if !(cmd.input_len >= 3 && cmd.supports_input(0)
+            || cmd.input_len >= 2 && cmd.supports_input(0x8B))
+            || !drain_bounded(&mut writer, batch, 32, Duration::from_millis(2))
+            || !writer.set_feature(batch, &[0, 0x8B, 0, 0, 0, 0, 0, 0, 0x74], timeout)
+        {
+            return None;
+        }
+        read_bloody(&mut writer, batch, true)
+    })?;
+    Some(vec![UsbReading::named(
+        "Bloody R72 Pro Duo",
+        Kind::Mouse,
+        level,
+        None,
+    )])
+}
+
 // ---------------------------------------------------------------------------
-// 5. CHERRY MX 3.0S Wireless
+// 5. CHERRY MX 2.0S WL Pro / MX 3.0S Wireless / MW5500
 // ---------------------------------------------------------------------------
+
+fn ff1c_04(receiver: &UsbReceiver) -> Option<&Collection> {
+    let col = vendor_collection(receiver, 0xFF1C, 0x0092)?;
+    // MX 2.0S 要求所有输入、输出字段仅属于 04；WLmouse 允许另有已分离的报告。
+    let only = receiver.vid == 0x046A;
+    (reports::full(col, HidP_Input, 4, 64, only) && reports::full(col, HidP_Output, 4, 64, only))
+        .then_some(col)
+}
+
+const MX2_QUERY: [u8; 5] = [4, 0x20, 0, 0x1A, 6];
+
+fn parse_cherry_mx2(frame: &[u8]) -> Option<(u8, bool)> {
+    if frame.len() != 64 || !frame.starts_with(&MX2_QUERY) || frame[7] != 0 {
+        return None;
+    }
+    match frame[8..10] {
+        [level @ 1..=100, charge @ 0..=1] => Some((level, charge == 1)),
+        _ => None,
+    }
+}
+
+fn query_cherry_mx2(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = ff1c_04(receiver)?;
+    if col.interface != Some(1)
+        || !matches!(
+            (receiver.pid, col.product.as_str()),
+            (0x01DE, "MX 2.0S WL Pro") | (0x01E0, "MX 2.0S Pro Dongle")
+        )
+        || any_keyboard_key_pressed()
+    {
+        return None;
+    }
+    let (level, charging) = col.open_read_write()?.write_read_until(
+        batch,
+        &MX2_QUERY,
+        Duration::from_millis(500),
+        parse_cherry_mx2,
+    )?;
+    Some(vec![UsbReading::named(
+        "CHERRY MX 2.0S WL Pro",
+        Kind::Keyboard,
+        level,
+        Some(charging),
+    )])
+}
+
+// 最高位为充电标志，低七位为百分比；仅有充电位不能证明电量为零。
+fn flagged_level(byte: u8) -> Option<(u8, bool)> {
+    let level = byte & 0x7F;
+    (1..=100)
+        .contains(&level)
+        .then_some((level, byte & 0x80 != 0))
+}
+
+fn parse_mw5500(frame: &[u8], input_len: usize) -> Option<(u8, bool)> {
+    // ReadFile 保留无编号 ID 槽，载荷的 byte 8 在原始报告的索引 9。
+    if frame.len() != input_len || frame.first() != Some(&0) {
+        return None;
+    }
+    flagged_level(*frame.get(9)?)
+}
+
+fn query_mw5500(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = vendor_collection(receiver, 0xFF10, 1)?;
+    if !(10..=4096).contains(&col.input_len)
+        || !reports::full(col, HidP_Feature, 0, 9, true)
+        || !reports::full(col, HidP_Input, 0, col.input_len, true)
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    if !drain_bounded(&mut handle, batch, 8, Duration::from_millis(2))
+        || !handle.set_feature(batch, &[0, 0x82], Duration::from_millis(300))
+    {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for _ in 0..32 {
+        let frame = handle.read_raw(batch, deadline.checked_duration_since(Instant::now())?)?;
+        if let Some((level, charging)) = parse_mw5500(&frame, col.input_len) {
+            return Some(vec![UsbReading::named(
+                "CHERRY MW5500",
+                Kind::Mouse,
+                level,
+                Some(charging),
+            )]);
+        }
+    }
+    None
+}
 
 fn build_cherry_query() -> [u8; 64] {
     let mut f = [0u8; 64];
@@ -1293,41 +1402,51 @@ fn query_glorious(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReadin
 }
 
 // ---------------------------------------------------------------------------
-// 12. G-Wolves Wireless Mice (NEW 0x83, OLD 0x8F, and 3854 CompX fallback)
+// 12. G-Wolves (Feature 0x83 / 0x8F)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GWolvesProto {
     New,
-    Old,
+    Old { wired: bool },
 }
 
-fn gwolves_wireless_model(pid: u16) -> Option<(&'static str, GWolvesProto)> {
-    use GWolvesProto::{New, Old};
+fn gwolves_model(pid: u16) -> Option<(&'static str, GWolvesProto)> {
+    use GWolvesProto::New;
+    // 旧固件 8F 查询的目标字节区分线缆和接收器，不能按型号或 PID 尾数推测。
+    let old = |cable| GWolvesProto::Old {
+        wired: pid == cable,
+    };
     Some(match pid {
         0x3854 => ("G-Wolves mouse", New),
-        0x3817 => ("G-Wolves HTM Plus", New),
-        0x6817 => ("G-Wolves HSK Pro 2.0", New),
-        0x5617 => ("G-Wolves HTXU", New),
-        0x3617 => ("G-Wolves Fenrir Pro", New),
-        0x3917 => ("G-Wolves VUK", Old),
-        0x7913 => ("G-Wolves HT-S2", Old),
-        0x3717 => ("G-Wolves Fenrir Max", Old),
-        0x5317 => ("G-Wolves HTS Ultra", Old),
-        0x7713 => ("G-Wolves HTR", Old),
-        0x3517 => ("G-Wolves Fenrir", Old),
-        0x7917 => ("G-Wolves HT-S2 Pro", Old),
-        0x5817 | 0x5807 => ("G-Wolves HSK Pro", Old),
-        0x2717 => ("G-Wolves HTX Mini", Old),
-        0x5417 | 0x5407 => ("G-Wolves HTS Plus", Old),
-        0x5717 | 0x5707 => ("G-Wolves HTX", Old),
-        0x5917 | 0x5907 => ("G-Wolves HSK Plus", Old),
-        0x7203 => ("G-Wolves HSK Lite", Old),
-        0x7717 => ("G-Wolves HTR Pro", Old),
-        0x5803 => ("G-Wolves HSK Pro ACE", Old),
-        0x5403 => ("G-Wolves HTS Plus ACE", Old),
-        0x5703 => ("G-Wolves HTX ACE", Old),
-        0x5903 => ("G-Wolves HSK Plus ACE", Old),
+        0x5418 | 0x5419 => ("G-Wolves HTS Plus", New),
+        0x5219 => ("G-Wolves HTS Plus Pro", New),
+        0x4718 | 0x4719 => ("G-Wolves Lycan", New),
+        0x3519 => ("G-Wolves Fenrir Asym", New),
+        0x2719 => ("G-Wolves HTX Mini", New),
+        0x4219 => ("G-Wolves WARG", New),
+        0x3808 | 0x3817 => ("G-Wolves HTM Plus", New),
+        0x6808 | 0x6817 => ("G-Wolves HSK Pro 2.0", New),
+        0x5608 | 0x5617..=0x5619 => ("G-Wolves HTXU", New),
+        0x3608 | 0x3617 | 0x3619 => ("G-Wolves Fenrir Pro", New),
+        0x3908 | 0x3917 => ("G-Wolves VUK", old(0x3908)),
+        0x7904 | 0x7913 => ("G-Wolves HT-S2", old(0x7904)),
+        0x3708 | 0x3717 => ("G-Wolves Fenrir Max", old(0x3708)),
+        0x5308 | 0x5317 => ("G-Wolves HTS Ultra", old(0x5308)),
+        0x7704 | 0x7713 => ("G-Wolves HTR", old(0x7704)),
+        0x3508 | 0x3517 => ("G-Wolves Fenrir", old(0x3508)),
+        0x7908 | 0x7917 => ("G-Wolves HT-S2 Pro", old(0x7908)),
+        0x5808 | 0x5817 | 0x5807 => ("G-Wolves HSK Pro", old(0x5808)),
+        0x2708 | 0x2717 => ("G-Wolves HTX Mini", old(0x2708)),
+        0x5408 | 0x5417 | 0x5407 => ("G-Wolves HTS Plus", old(0x5408)),
+        0x5708 | 0x5717 | 0x5707 => ("G-Wolves HTX", old(0x5708)),
+        0x5908 | 0x5917 | 0x5907 => ("G-Wolves HSK Plus", old(0x5908)),
+        0x7204 | 0x7203 => ("G-Wolves HSK Lite", old(0x7204)),
+        0x7708 | 0x7717 => ("G-Wolves HTR Pro", old(0x7708)),
+        0x5804 | 0x5803 => ("G-Wolves HSK Pro ACE", old(0x5804)),
+        0x5404 | 0x5403 => ("G-Wolves HTS Plus ACE", old(0x5404)),
+        0x5704 | 0x5703 => ("G-Wolves HTX ACE", old(0x5704)),
+        0x5904 | 0x5903 => ("G-Wolves HSK Plus ACE", old(0x5904)),
         _ => return None,
     })
 }
@@ -1341,133 +1460,35 @@ fn make_gwolves_old_request(wired: bool) -> [u8; 65] {
 }
 
 fn parse_gwolves_old(resp: &[u8]) -> Option<(u8, bool)> {
-    for off in [1usize, 0] {
-        if resp.len() > off + 5
-            && resp[off] == 0xA1
-            && resp[off + 1] == 0x02
-            && resp[off + 2] == 0x8F
-            && resp[off + 5] <= 100
-        {
-            return Some((resp[off + 5], resp[off + 4] != 0));
-        }
+    match strip_zero_report_id(resp) {
+        [0xA1, 2, 0x8F, _, charge @ 0..=1, level @ 1..=100, ..] => Some((*level, *charge == 1)),
+        _ => None,
     }
-    None
 }
 
 fn query_gwolves(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let (name, proto) = gwolves_wireless_model(receiver.pid)?;
-    if let Some(col) = receiver
-        .collections
-        .iter()
-        .find(|c| c.feature_len == 65 && c.supports_feature(0x00))
-    {
-        let reading = match proto {
-            GWolvesProto::New => poll_feature_83(col, batch, 15, Duration::from_millis(50)),
-            GWolvesProto::Old => {
-                let mut handle = col.open_read_write()?;
-                let req = make_gwolves_old_request(false);
-                if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
-                    return None;
-                }
-                let mut got = None;
-                for _ in 0..15 {
-                    if !batch.sleep(Duration::from_millis(50)) {
-                        return None;
-                    }
-                    let Some(resp) = handle.get_feature(batch, 0x00, Duration::from_millis(300))
-                    else {
-                        continue;
-                    };
-                    if let Some(parsed) = parse_gwolves_old(&resp) {
-                        got = Some(parsed);
-                        break;
-                    }
-                }
-                got
-            }
-        };
-        if let Some((level, charging)) = reading {
-            return Some(vec![UsbReading::named(
-                name,
-                Kind::Mouse,
-                level,
-                Some(charging),
-            )]);
-        }
-    } else if receiver.pid == 0x3854
-        && let Some(col) = pick_compx_collection(&receiver.collections)
-        && let Some(mut handle) = col.open_read_write()
-        && let Some((level, charging)) = query_compx_handle(&mut handle, batch)
-    {
-        return Some(vec![UsbReading::named(
-            name,
-            Kind::Mouse,
-            level,
-            Some(charging),
-        )]);
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-// 13. IO Aurora (3554:FB08)
-// ---------------------------------------------------------------------------
-
-fn parse_io_aurora_power(data: &[u8]) -> Option<(u8, Option<bool>)> {
-    let (level, charging) = parse_compx_power(data)?;
-    let flag = data[7];
-    if flag > 3 {
+    let (name, proto) = gwolves_model(receiver.pid)?;
+    // 3854 的 FF02:0002 / 17B 变体已由排在前面的 compx_atk 严格匹配，勿重复探测。
+    let col = unique_collection(&receiver.collections, |c| c.feature_len == 65)?;
+    if (col.vid, col.pid) != (receiver.vid, receiver.pid) || col.usage_page < 0xFF00 {
         return None;
     }
-    Some((level, (flag != 3).then_some(charging)))
-}
-
-fn query_io_aurora(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        c.product_lower() == "io aurora receiver"
-            && c.interface == Some(1)
-            && (c.usage_page, c.usage) == (0xFF02, 0x0002)
-            && c.input_len >= COMPX_LEN
-            && can_output(c, 0x08, COMPX_LEN)
-            && c.supports_input(0x08)
-    })?;
-    let mut handle = col.open_read_write()?;
-    if !drain_bounded(&mut handle, batch, 4, Duration::from_millis(30)) {
-        return None;
-    }
-    let req = make_compx_request(0x04);
-    if !handle.write(batch, &req, Duration::from_millis(300)) {
-        return None;
-    }
-    for _ in 0..4 {
-        let Some(reply) = handle.read_hidapi(batch, COMPX_LEN, Duration::from_millis(250)) else {
-            break;
-        };
-        if let Some((level, charging)) = parse_io_aurora_power(&reply) {
-            return Some(vec![UsbReading::named(
-                "IO Aurora",
-                Kind::Mouse,
-                level,
-                charging,
-            )]);
-        }
-        if !batch.sleep(Duration::from_millis(20)) {
-            return None;
-        }
-    }
-    if col.feature_len >= COMPX_LEN
-        && col.supports_feature(0x08)
-        && let Some(feat) = handle.get_feature(batch, 0x08, Duration::from_millis(250))
-        && let Some((level, charging)) = parse_io_aurora_power(&feat)
-    {
-        return Some(vec![UsbReading::named(
-            "IO Aurora",
-            Kind::Mouse,
-            level,
-            charging,
-        )]);
-    }
-    None
+    let (level, charging) = match proto {
+        GWolvesProto::New => poll_mouse_feature(col, batch, 15, &REPORT_83_QUERY, parse_report_83),
+        GWolvesProto::Old { wired } => poll_mouse_feature(
+            col,
+            batch,
+            15,
+            &make_gwolves_old_request(wired),
+            parse_gwolves_old,
+        ),
+    }?;
+    Some(vec![UsbReading::named(
+        name,
+        Kind::Mouse,
+        level,
+        Some(charging),
+    )])
 }
 
 // ---------------------------------------------------------------------------
@@ -1711,46 +1732,8 @@ fn query_jabra(
 }
 
 // ---------------------------------------------------------------------------
-// 16. JBL Quantum (910 passive, HIDV3, and Quantum 350)
+// 16. JBL Quantum (HIDV3 and Quantum 350)
 // ---------------------------------------------------------------------------
-
-fn parse_jbl_quantum910_level(r: &[u8]) -> Option<u8> {
-    if r.len() >= 2 && r[0] == 0x08 && r[1] <= 100 {
-        Some(r[1])
-    } else {
-        None
-    }
-}
-
-fn query_jbl_quantum910(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = receiver
-        .collections
-        .iter()
-        .find(|c| (c.usage_page, c.usage) == (0xFF13, 0x0001) && c.input_len >= 2)
-        .or_else(|| {
-            receiver
-                .collections
-                .iter()
-                .find(|c| c.input_len >= 2 && c.supports_input(0x08))
-        })?;
-    let mut handle = col.open_read_only()?;
-    let mut latest = None;
-    for _ in 0..16 {
-        let Some(r) = handle.read_hidapi(batch, 64, Duration::from_millis(50)) else {
-            break;
-        };
-        if let Some(level) = parse_jbl_quantum910_level(&r) {
-            latest = Some(level);
-        }
-    }
-    let level = latest?;
-    Some(vec![UsbReading::named(
-        "JBL Quantum 910 Wireless",
-        Kind::Headphones,
-        level,
-        None,
-    )])
-}
 
 const JBL_HIDV3_REQUEST: [u8; 11] = [
     0x88, 0x00, 0xDD, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x0D, 0x00,
@@ -1871,23 +1854,12 @@ const KEYCHRON_REQUEST: [u8; 64] = {
 };
 
 fn parse_keychron_level(r: &[u8]) -> Option<(u8, bool)> {
-    if r.len() <= 20 || r[0] != 0xB4 || r[1] != 0x06 {
-        return None;
+    match r {
+        [0xB4, 0x06, ..] => flagged_level(*r.get(20)?),
+        // B6 主动推送的电量与充电位分开存放，断联时即使带有上次的电量也要丢弃。
+        [0xB6, 0xE2, _, 1, charge @ 0..=1, level @ 1..=100, ..] => Some((*level, *charge == 1)),
+        _ => None,
     }
-    let raw = r[20];
-    let level = raw & 0x7F;
-    if level > 100 {
-        return None;
-    }
-    Some((level, (raw & 0x80) != 0))
-}
-
-fn is_keychron_battery_collection(c: &Collection) -> bool {
-    let matches_page = (c.usage_page, c.usage) == (0xFFC1, 0x0001)
-        || (c.interface == Some(4) && c.usage_page >= 0xFF00 && c.usage_page != 0xFF60);
-    let can_send = (c.feature_len >= 64 && c.supports_feature(0xB3))
-        || ((c.usage_page, c.usage) == (0xFFC1, 0x0001) && can_output(c, 0xB3, 64));
-    matches_page && c.input_len >= 21 && c.supports_input(0xB4) && can_send
 }
 
 fn query_keychron(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
@@ -1900,55 +1872,64 @@ fn query_keychron(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReadin
         return None;
     }
 
-    let vendor4: Vec<&Collection> = receiver
+    // FFC1 为新固件的 Output 通道。传统 Feature 查询只允许 MI_04 的厂商集合。
+    let ffc1 = receiver
         .collections
         .iter()
-        .filter(|c| c.interface == Some(4) && is_keychron_battery_collection(c))
-        .collect();
-    let candidates: Vec<&Collection> = if !vendor4.is_empty() {
-        vendor4
+        .any(|c| (c.usage_page, c.usage) == (0xFFC1, 1));
+    let col = if ffc1 {
+        vendor_collection(receiver, 0xFFC1, 1)?
     } else {
-        receiver
-            .collections
-            .iter()
-            .filter(|c| is_keychron_battery_collection(c))
-            .collect()
+        unique_collection(&receiver.collections, |c| {
+            (c.vid, c.pid) == (receiver.vid, receiver.pid)
+                && c.interface == Some(4)
+                && c.usage_page >= 0xFF00
+                && c.usage_page != 0xFF60
+                && c.feature_len == 64
+                && c.supports_feature(0xB3)
+        })?
     };
-
-    for col in candidates {
-        let output_ok =
-            (col.usage_page, col.usage) == (0xFFC1, 0x0001) && can_output(col, 0xB3, 64);
-        let feature_supported = col.feature_len >= 64 && col.supports_feature(0xB3);
-        let Some(mut handle) = col.open_read_write() else {
-            continue;
+    let output = ffc1 && reports::full(col, HidP_Output, 0xB3, 64, false);
+    let b4 = reports::full(col, HidP_Input, 0xB4, 64, false);
+    let b6 = reports::full(col, HidP_Input, 0xB6, 64, false);
+    if !(b4 || b6)
+        || !output
+            && !(col.interface == Some(4) && reports::full(col, HidP_Feature, 0xB3, 64, false))
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    handle.drain_inputs(batch, 16);
+    for attempt in 0..3 {
+        if attempt > 0 && !batch.sleep(Duration::from_millis(100)) {
+            return None;
+        }
+        let timeout = Duration::from_millis(350);
+        let sent = if output {
+            handle.write(batch, &KEYCHRON_REQUEST, timeout)
+        } else {
+            handle.set_feature(batch, &KEYCHRON_REQUEST, timeout)
         };
-        handle.drain_inputs(batch, 4);
-
-        for attempt in 0..3 {
-            if attempt > 0 && !batch.sleep(Duration::from_millis(100)) {
-                return None;
-            }
-            let mut feature_ok = feature_supported
-                && handle.set_feature(batch, &KEYCHRON_REQUEST, Duration::from_millis(350));
-            let mut reply = if feature_ok {
-                handle.read_hidapi(batch, 64, Duration::from_millis(500))
-            } else {
-                None
+        if !sent {
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        for _ in 0..8 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
             };
-            if feature_ok && reply.is_none() && output_ok {
-                feature_ok = false;
-            }
-            if !feature_ok {
-                if !output_ok || !handle.write(batch, &KEYCHRON_REQUEST, Duration::from_millis(350))
-                {
-                    continue;
-                }
-                reply = handle.read_hidapi(batch, 64, Duration::from_millis(500));
-            }
-            if let Some(r) = reply
+            let Some(r) = handle.read_raw(batch, left) else {
+                break;
+            };
+            if r.len() == 64
+                && (r[0] == 0xB4 && b4 || r[0] == 0xB6 && b6)
                 && let Some((level, charging)) = parse_keychron_level(&r)
             {
-                return Some(vec![UsbReading::single(level, Some(charging))]);
+                let mut reading = UsbReading::single(level, Some(charging));
+                if receiver.pid == 0xD048 {
+                    reading = reading.with_name("Keychron M5").with_kind(Kind::Mouse);
+                }
+                return Some(vec![reading]);
             }
         }
     }
@@ -1956,49 +1937,104 @@ fn query_keychron(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReadin
 }
 
 // ---------------------------------------------------------------------------
-// 18. LAMZU (Maya X 0x83 Feature & Thorn / Atlantis CompX)
+// 18. LAMZU Aurora / Lunafury (Feature 0x83) & Thorn / Atlantis CompX
 // ---------------------------------------------------------------------------
 
-fn query_lamzu_maya_x(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+fn lamzu_model(vid: u16, pid: u16) -> Option<&'static str> {
+    // 37B0 的 0002/0004/0008/000A 为 DFU，引导程序不能按相邻 PID 归入接收器。
+    Some(match (vid, pid) {
+        (0x373E, 0x001C..=0x001E) | (0x37B0, 0x003A | 0x003B | 0x0044) => "LAMZU Maya X",
+        (0x373E, 0x0016) | (0x37B0, 0x001F) => "LAMZU Maya X V2",
+        (0x37B0, 0x0001 | 0x0036 | 0x0048) => "LAMZU Aurora 8K Receiver",
+        (0x37B0, 0x0003) => "LAMZU Aurora 1K Receiver",
+        (0x37B0, 0x0005 | 0x000B | 0x000C) => "LAMZU Tachi",
+        (0x37B0, 0x0007 | 0x000D | 0x000E) => "LAMZU Paro Aurora",
+        (0x37B0, 0x0009 | 0x000F | 0x0010) => "LAMZU Inca 8K",
+        (0x37B0, 0x0011 | 0x0013 | 0x0015 | 0x003C | 0x0050) => "LAMZU Maya",
+        (0x37B0, 0x0017 | 0x0019 | 0x001B) => "LAMZU Thorn",
+        (0x37B0, 0x001C | 0x001E) => "LAMZU Tachi Lite",
+        (0x37B0, 0x0021 | 0x0023 | 0x0030 | 0x0032 | 0x0040) => "LAMZU Thorn V2",
+        (0x37B0, 0x0025 | 0x0027) => "LAMZU Atlantis OG Champion",
+        (0x37B0, 0x0028 | 0x002A | 0x002B | 0x003E | 0x003F) => "LAMZU Atlantis Mini",
+        (0x37B0, 0x002C | 0x0052) => "LAMZU Maya M",
+        (0x37B0, 0x002E) => "LAMZU Maya M / Thorn V2",
+        (0x37B0, 0x0034) => "LAMZU DM198",
+        (0x37B0, 0x0038) => "LAMZU DM198_OP",
+        (0x37B0, 0x0042) => "LAMZU Orcus",
+        (0x37B0, 0x0046 | 0x0054) => "LAMZU Mini",
+        (0x37B0, 0x0056) => "LAMZU Orcus V2",
+        (0x37B0, 0x0058) => "LAMZU LX11",
+        (0x37B0, 0x005A) => "LAMZU Inca V2",
+        _ => return None,
+    })
+}
+
+fn query_lamzu_aurora(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let name = lamzu_model(receiver.vid, receiver.pid)?;
     let col = unique_collection(&receiver.collections, |c| {
-        c.interface == Some(2)
-            && (c.usage_page, c.usage) == (0xFFFF, 0x0000)
-            && c.feature_len == 65
-            && c.supports_feature(0x00)
+        c.interface == Some(2) && c.usage_page == 0xFFFF && c.feature_len == 65
     })?;
-    let (level, charging) = poll_feature_83(col, batch, 10, Duration::from_millis(50))?;
+    if (col.vid, col.pid) != (receiver.vid, receiver.pid) {
+        return None;
+    }
+    let (level, charging) = poll_mouse_feature(col, batch, 10, &REPORT_83_QUERY, parse_report_83)?;
     Some(vec![UsbReading::named(
-        "LAMZU Maya X",
+        name,
         Kind::Mouse,
         level,
         Some(charging),
     )])
 }
 
-fn lamzu_atlantis_display_name(receiver: &UsbReceiver) -> String {
-    if receiver.pid == 0xF50D {
-        return "LAMZU Atlantis V2".to_owned();
+fn parse_lunafury(reply: &[u8]) -> Option<(u8, bool)> {
+    // XVI 的目标字段随固件变化，A2 是忙状态，不得沿用其他 83 设备的解析。
+    match strip_zero_report_id(reply) {
+        [
+            0xA1,
+            _,
+            _,
+            2,
+            _,
+            0x83,
+            charge @ 0..=1,
+            level @ 1..=100,
+            rest @ ..,
+        ] if rest.len() == 56 => Some((*level, *charge == 1)),
+        _ => None,
     }
-    for prod in receiver
-        .usb_product
-        .as_deref()
-        .into_iter()
-        .chain(receiver.collections.iter().map(|c| c.product.as_str()))
-    {
-        let trimmed = prod.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("LAMZU THORN") || upper.starts_with("LAMZU ATLANTIS") {
-            return trimmed.to_owned();
-        }
-    }
-    "LAMZU 共用 2.4G 接收器".to_owned()
 }
 
-fn query_lamzu_atlantis(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = pick_compx_collection(&receiver.collections)?;
-    let mut handle = col.open_read_write()?;
-    let (level, charging) = query_compx_handle(&mut handle, batch)?;
-    let name = lamzu_atlantis_display_name(receiver);
+fn query_lunafury(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let name = match receiver.pid {
+        0x0032 => "Lunafury LUNA33",
+        0x0033 => "Lunafury LUNA33 8K",
+        0x0054 | 0x0084 => "Lunafury TYPE33EVO",
+        0x0086 => "由刃 破荒零 PONG ZERO 8K",
+        _ => return None,
+    };
+    // 同一鼠标会暴露多个厂商集合。无 Feature 的兄弟集合也须先核对 HID 路径。
+    let prefix = format!(r"\\?\hid#vid_373e&pid_{:04x}", receiver.pid);
+    let mut target = None;
+    for col in receiver
+        .collections
+        .iter()
+        .filter(|c| matches!((c.usage_page, c.usage), (0xFFA0, 1) | (0xFFFF, 0 | 1)))
+    {
+        if (col.vid, col.pid) != (receiver.vid, receiver.pid)
+            || !col
+                .path
+                .to_ascii_lowercase()
+                .strip_prefix(&prefix)?
+                .starts_with(['&', '#'])
+        {
+            return None;
+        }
+        if col.feature_len != 0 && target.replace(col).is_some() {
+            return None;
+        }
+    }
+    let (level, charging) =
+        poll_mouse_feature(target?, batch, 8, &REPORT_83_QUERY, parse_lunafury)?;
     Some(vec![UsbReading::named(
         name,
         Kind::Mouse,
@@ -2234,45 +2270,30 @@ fn query_ninjutso_sora_v3(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<U
     None
 }
 
-fn make_ninjutso_sprime_request() -> [u8; 32] {
-    let mut req = [0u8; 32];
-    req[0] = 0x05;
-    req[1] = 0x15;
-    req[4] = 0x01;
-    req
-}
+const SORA_SPRIME_STATUS: [u8; 5] = [5, 0x15, 0, 0, 1];
 
-fn parse_ninjutso_sprime_reply(r: &[u8], allow_full: bool) -> Option<(u8, bool)> {
+fn parse_sprime_reply(r: &[u8]) -> Option<(u8, bool)> {
     if r.len() < 13 || r[0] != 0x05 || r[1] != 0x15 || r[9] > 100 || r[12] == 0 {
         return None;
     }
-    let mut level = if r[9] == 0 { 100 } else { r[9] };
-    let mut charging = r[10] != 0;
-    if allow_full && r[11] != 0 {
-        level = 100;
-        charging = false;
+    if r[11] != 0 {
+        return Some((100, false));
     }
-    Some((level, charging))
+    Some((if r[9] == 0 { 100 } else { r[9] }, r[10] != 0))
 }
 
-fn query_ninjutso_sprime(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let (name, allow_full) = match receiver.pid {
-        0xAE1C => ("Ninjutso Sora V2", false),
-        0xAC1C | 0xAD8C => ("Sprime PM1", true),
-        _ => return None,
-    };
+fn query_sprime(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
     let col = receiver.collections.iter().find(|c| {
         (c.usage_page, c.usage) == (0xFFA0, 0x0001)
             && c.feature_len >= 32
             && c.supports_feature(0x05)
     })?;
     let mut handle = col.open_read_write()?;
-    let req = make_ninjutso_sprime_request();
     for attempt in 0..4 {
         if attempt > 0 && !batch.sleep(Duration::from_millis(90)) {
             return None;
         }
-        if !handle.set_feature(batch, &req, Duration::from_millis(300)) {
+        if !handle.set_feature(batch, &SORA_SPRIME_STATUS, Duration::from_millis(300)) {
             break;
         }
         if !batch.sleep(Duration::from_millis(15)) {
@@ -2281,9 +2302,9 @@ fn query_ninjutso_sprime(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Us
         let Some(reply) = handle.get_feature(batch, 0x05, Duration::from_millis(250)) else {
             continue;
         };
-        if let Some((level, charging)) = parse_ninjutso_sprime_reply(&reply, allow_full) {
+        if let Some((level, charging)) = parse_sprime_reply(&reply) {
             return Some(vec![UsbReading::named(
-                name,
+                "Sprime PM1",
                 Kind::Mouse,
                 level,
                 Some(charging),
@@ -2311,7 +2332,7 @@ fn parse_nzxt_telemetry(r: &[u8]) -> Option<(u8, u16, bool)> {
         return None;
     }
     let level = u16::from_le_bytes([r[17], r[18]]);
-    if level > 100 {
+    if !(1..=100).contains(&level) {
         return None;
     }
     let mv = u16::from_be_bytes([r[8], r[9]]);
@@ -2320,47 +2341,25 @@ fn parse_nzxt_telemetry(r: &[u8]) -> Option<(u8, u16, bool)> {
 }
 
 fn query_nzxt(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let cands: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            (c.usage_page, c.usage) == (0xFFCA, 0x0001)
-                && can_output(c, 0x4E, 64)
-                && c.input_len >= 27
-                && c.supports_input(0x4E)
-        })
-        .take(2)
-        .collect();
-
-    for col in cands {
-        let Some(mut handle) = col.open_read_write() else {
-            continue;
-        };
-        handle.drain_inputs(batch, 3);
-        if !handle.write(batch, &NZXT_REQUEST, Duration::from_millis(300)) {
-            continue;
-        }
-        for _ in 0..10 {
-            let Some(r) = handle.read_hidapi(batch, 64, Duration::from_millis(150)) else {
-                continue;
-            };
-            if r.len() > 1 && r[0] == 0x4E && r[1] == 0xE5 {
-                continue;
-            }
-            if let Some((level, _mv, charging)) = parse_nzxt_telemetry(&r) {
-                return Some(vec![UsbReading::named(
-                    "NZXT Lift Elite",
-                    Kind::Mouse,
-                    level,
-                    Some(charging),
-                )]);
-            }
-            if !batch.sleep(Duration::from_millis(20)) {
-                return None;
-            }
-        }
+    let col = vendor_collection(receiver, 0xFFCA, 1)?;
+    if !reports::full(col, HidP_Input, 0x4E, 64, false)
+        || !reports::full(col, HidP_Output, 0x4E, 64, false)
+    {
+        return None;
     }
-    None
+    // 2101 和 2129 的遥测帧一致，跳过前置 4E E5 确认帧。
+    let (level, _, charging) = col.open_read_write()?.write_read_until(
+        batch,
+        &NZXT_REQUEST,
+        Duration::from_millis(1500),
+        parse_nzxt_telemetry,
+    )?;
+    Some(vec![UsbReading::named(
+        "NZXT Lift Elite",
+        Kind::Mouse,
+        level,
+        Some(charging),
+    )])
 }
 
 // ---------------------------------------------------------------------------
@@ -2486,7 +2485,7 @@ fn query_plantronics(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbRea
 }
 
 // ---------------------------------------------------------------------------
-// 23. Pulsar (Sonix X2 V3 Mini, XS-1 8K Dongle Gen.2 + ReadCIDMID, CompX)
+// 23. Pulsar Sonix X2 V3 Mini
 // ---------------------------------------------------------------------------
 
 fn make_pulsar_sonix_request() -> [u8; 65] {
@@ -2542,148 +2541,6 @@ fn query_pulsar_sonix(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbRe
         Kind::Mouse,
         level,
         Some(false),
-    )])
-}
-
-fn parse_pulsar_model(r: &[u8]) -> Option<(u8, u8)> {
-    let frame = r.get(..COMPX_LEN)?;
-    if frame[0] != 0x08
-        || frame[1] != 0x10
-        || frame[16] != compx_checksum(&frame[..16])
-        || frame[2] != 0
-        || frame[5] < 2
-    {
-        return None;
-    }
-    Some((frame[6], frame[7]))
-}
-
-fn pulsar_model_name(cid: u8, mid: u8) -> Option<&'static str> {
-    if cid != 87 {
-        return None;
-    }
-    Some(match mid {
-        1..=6 | 9 | 10 | 12..=16 | 43 | 44 | 82 | 85 | 86 | 95 | 96 | 130..=132 => {
-            "Pulsar X2 CrazyLight Mini"
-        }
-        27 | 70 | 79..=81 | 83 | 84 | 87..=90 | 109 => "Pulsar X2 CrazyLight Medium",
-        41 => "Pulsar X2 CrazyLight 5th Anniversary Edition",
-        42 => "Pulsar X2 CrazyLight WildScape Desert Edition",
-        139 | 146 => "Pulsar X2 CrazyLight 2 Mini",
-        140 | 147 => "Pulsar X2 CrazyLight 2 Medium",
-        23 | 24 | 97 | 117 => "Pulsar X2H CrazyLight Mini",
-        29 | 76 | 98 | 119 => "Pulsar X2H CrazyLight Medium",
-        25 | 26 | 105 => "Pulsar X2N CrazyLight Mini",
-        77 | 78 | 106 => "Pulsar X2N CrazyLight Medium",
-        137 => "Pulsar X2N CrazyLight 2 Mini",
-        138 | 150 | 151 => "Pulsar X2N CrazyLight 2 Medium",
-        126 => "Pulsar X2F CrazyLight",
-        19 | 20 | 102 => "Pulsar X3 CrazyLight Mini",
-        72 | 73 | 103 => "Pulsar X3 CrazyLight Medium",
-        21 | 22 => "Pulsar X3 LHD CrazyLight Mini",
-        74 | 75 | 104 => "Pulsar X3 LHD CrazyLight Medium",
-        17 | 18 | 116 => "Pulsar Xlite CrazyLight Mini",
-        34 | 71 | 118 => "Pulsar Xlite CrazyLight Medium",
-        28 => "Pulsar X2 Mini By You XS-1",
-        30 => "Pulsar X2H Medium By You XS-1",
-        31 => "Pulsar X2A Medium By You XS-1",
-        32 => "Pulsar X2A Mini By You XS-1",
-        33 => "Pulsar Xlite Mini By You XS-1",
-        35 => "Pulsar Xlite Large By You XS-1",
-        36 | 67 => "Pulsar Lab. X2F",
-        91 | 127..=129 => "Pulsar eS FS-1",
-        101 => "Pulsar Feinmann F01",
-        7 | 8 | 37 | 40 => "Pulsar TenZ",
-        107 | 123 => "Pulsar TenZ 2.0",
-        110 | 122 => "Pulsar TenZ Signature Edition 2.0",
-        68 | 69 | 100 => "Pulsar ZywOo The Chosen Mouse Gen.2",
-        133..=136 => "Pulsar ZywOo The Chosen Mouse Gen.3",
-        38 => "Pulsar JV-X",
-        39 => "Pulsar Susanto-X",
-        112 | 120 | 124 | 125 => "Pulsar Susanto-X 2.0",
-        92 => "Pulsar BUZZ-X",
-        93 => "Pulsar STA-X",
-        94 => "Pulsar CARPE-X",
-        99 => "Pulsar Jinggg-X",
-        11 | 45..=66 => "Pulsar X VSPO!",
-        _ => return None,
-    })
-}
-
-#[derive(Default)]
-struct PulsarModelState {
-    queried: bool,
-    model: Option<&'static str>,
-}
-
-fn pulsar_compx_default_name(receiver: &UsbReceiver) -> &'static str {
-    match (receiver.vid, receiver.pid) {
-        (0x3710, 0x5406) => "Pulsar X2 CrazyLight Mini",
-        (0x3554, 0xF508) => "Pulsar X2 V2 Mini",
-        (0x3554, 0xF5F7) => "Scyrox 8K Dongle",
-        (0x3554, 0xF5DF) => "Cougar Revenger Pro 4K",
-        (0x3554, 0xF5DC) => "Cougar Revenger Pro",
-        (0x3554, 0xF520 | 0xF523) => "Teevolution Terra Pro",
-        (0x3554, 0xF527) => "Zaopin Z2 4K",
-        (0x3554, 0xF5D5) => {
-            if receiver.product_lower().contains("tsg") {
-                "Taidu TSG808"
-            } else {
-                "Redragon M991 / K1NG Max"
-            }
-        }
-        (0x3554, 0xF55D) => "Redragon M916 Pro / M913",
-        (0x3770, 0x0200 | 0x0300) => "Hitscan Hyperlight",
-        _ => "Pulsar wireless mouse",
-    }
-}
-
-fn query_pulsar_compx(
-    receiver: &UsbReceiver,
-    activity: &mut ActivityTracker,
-    batch: &Batch,
-) -> Option<Vec<UsbReading>> {
-    let col = pick_compx_collection(&receiver.collections)?;
-    let mut handle = col.open_read_write()?;
-    let (level, charging) = query_compx_handle(&mut handle, batch)?;
-
-    let mut name = pulsar_compx_default_name(receiver);
-    if (receiver.vid, receiver.pid) == (0x3710, 0x5406) {
-        let state_key = format!("{}#pulsar_model", receiver.instance);
-        let already = activity.state_mut::<PulsarModelState>(&state_key).queried;
-        if !already {
-            handle.drain_inputs(batch, 4);
-            let req = make_compx_request(0x10);
-            let mut resolved = None;
-            if handle.write(batch, &req, Duration::from_millis(300)) {
-                for _ in 0..4 {
-                    let Some(r) = handle.read_hidapi(batch, COMPX_LEN, Duration::from_millis(250))
-                    else {
-                        break;
-                    };
-                    if let Some((cid, mid)) = parse_pulsar_model(&r) {
-                        resolved = pulsar_model_name(cid, mid);
-                        break;
-                    }
-                    if !batch.sleep(Duration::from_millis(20)) {
-                        break;
-                    }
-                }
-            }
-            let st = activity.state_mut::<PulsarModelState>(&state_key);
-            st.queried = true;
-            st.model = resolved;
-        }
-        if let Some(m) = activity.state_mut::<PulsarModelState>(&state_key).model {
-            name = m;
-        }
-    }
-
-    Some(vec![UsbReading::named(
-        name,
-        Kind::Mouse,
-        level,
-        Some(charging),
     )])
 }
 
@@ -2861,151 +2718,51 @@ fn query_skullcandy(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbRead
 }
 
 // ---------------------------------------------------------------------------
-// 26. Sony (INZONE H5 HID, INZONE H9 II, and PULSE Explore)
+// 26. Sony (INZONE Mouse-A and PULSE Explore)
 // ---------------------------------------------------------------------------
 
-const SONY_INZONE_HID_TID: u16 = 0x0102;
-const SONY_INZONE_SIGNATURE: [u8; 8] = [0x04, 0xFF, 0x0B, 0x00, 0x96, 0xC3, 0x14, 0x04];
-
-fn make_sony_inzone_hid_report(tid: u16) -> [u8; 64] {
-    let body = [
-        0x96,
-        0xC3,
-        0x41,
-        0x04,
-        0x01,
-        (tid & 0xFF) as u8,
-        (tid >> 8) as u8,
-    ];
-    let csum = sum_u8(&body);
-    let mut report = [0u8; 64];
-    report[0] = 0x02;
-    report[1] = 12;
-    report[2..6].copy_from_slice(&[0x01, 0x00, 0xFC, 0x08]);
-    report[6..13].copy_from_slice(&body);
-    report[13] = csum;
-    report
+// INZONE Mouse-A 的 GET 回显不带数据，不能把回显中的零误解为最低一档。
+fn inzone_mouse_value(frame: &[u8], index: u8) -> Option<u8> {
+    if frame.len() != 65 || !frame.starts_with(&[0, 0xA0, index]) || !(1..=60).contains(&frame[4]) {
+        return None;
+    }
+    Some(frame[5])
 }
 
-fn parse_sony_inzone_hid_reply(r: &[u8], tid: u16) -> Option<Option<(u8, Option<bool>)>> {
-    if r.len() < 16 || r[0] != 0x02 || r[1] < 14 {
+fn inzone_mouse_power(
+    dongle: bool,
+    mut get: impl FnMut(u8) -> Option<u8>,
+) -> Option<(u8, Option<bool>)> {
+    if dongle && get(3)? != 0xCC {
         return None;
     }
-    let frame = &r[2..16];
-    if !frame.starts_with(&SONY_INZONE_SIGNATURE)
-        || frame[8] != 0x10
-        || u16::from_le_bytes([frame[9], frame[10]]) != tid
-        || sum_u8(&frame[4..13]) != frame[13]
-    {
-        return None;
-    }
-    let (status, level) = (frame[11], frame[12]);
-    if level == 0xFF {
-        return Some(None);
-    }
-    if level > 100 {
-        return None;
-    }
-    let charging = match status {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    };
-    Some(Some((level, charging)))
-}
-
-fn query_sony_inzone_h5(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = receiver.collections.iter().find(|c| {
-        c.usage_page == 0xFF04
-            && can_output(c, 0x02, 64)
-            && c.input_len >= 16
-            && c.supports_input(0x02)
-    })?;
-    let mut handle = col.open_read_write()?;
-    handle.drain_inputs(batch, 4);
-    let req = make_sony_inzone_hid_report(SONY_INZONE_HID_TID);
-    if !handle.write(batch, &req, Duration::from_millis(300)) {
-        return None;
-    }
-    for _ in 0..8 {
-        let Some(r) = handle.read_hidapi(batch, 64, Duration::from_millis(250)) else {
-            continue;
-        };
-        if let Some(parsed) = parse_sony_inzone_hid_reply(&r, SONY_INZONE_HID_TID) {
-            let (level, charging) = parsed?;
-            return Some(vec![UsbReading::named(
-                "Sony INZONE H5",
-                Kind::Headphones,
-                level,
-                charging,
-            )]);
-        }
-    }
-    None
-}
-
-const SONY_H9II_QUERY: [u8; 64] = {
-    let mut buf = [0u8; 64];
-    let prefix = [
-        0x02, 0x0C, 0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, 0x41, 0x06, 0x01, 0x01, 0x00, 0xA2,
-    ];
-    let mut i = 0;
-    while i < prefix.len() {
-        buf[i] = prefix[i];
-        i += 1;
-    }
-    buf
-};
-
-fn parse_sony_h9ii_status(data: &[u8]) -> Option<(u8, Option<bool>)> {
-    if data.len() != 64 || data[0] != 0x02 || data[9] != 0x06 || data == SONY_H9II_QUERY {
-        return None;
-    }
-    let level = data[15];
-    if level > 100 {
-        return None;
-    }
-    let charging = match data[14] {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    };
+    let level = *[10, 40, 70, 100].get(usize::from(get(4)?))?;
+    let charging = get(9).filter(|&v| v <= 1).map(|v| v == 1);
     Some((level, charging))
 }
 
-fn query_sony_h9ii(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = receiver.collections.iter().find(|c| {
-        c.interface == Some(5)
-            && (c.usage_page, c.usage) == (0xFF04, 0x0001)
-            && c.input_len >= 64
-            && can_output(c, 0x02, 64)
-            && c.supports_input(0x02)
-    })?;
+fn query_inzone_mouse(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = match receiver.pid {
+        0x0FAE => vendor_collection(receiver, 0xFF00, 1)?,
+        0x0FAF => vendor_collection(receiver, 0xFF90, 0xFF00)?,
+        _ => return None,
+    };
+    if col.interface != Some(2)
+        || !reports::full(col, HidP_Input, 0, 65, true)
+        || !reports::full(col, HidP_Output, 0, 65, true)
+    {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
-    if !drain_bounded(&mut handle, batch, 32, Duration::from_millis(12)) {
-        return None;
-    }
-    if !handle.write(batch, &SONY_H9II_QUERY, Duration::from_millis(300)) {
-        return None;
-    }
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    for _ in 0..40 {
-        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        let Some(data) = handle.read_hidapi(batch, 64, rem.min(Duration::from_millis(25))) else {
-            continue;
-        };
-        if let Some((level, charging)) = parse_sony_h9ii_status(&data) {
-            return Some(vec![UsbReading::named(
-                "Sony INZONE H9 II",
-                Kind::Headphones,
-                level,
-                charging,
-            )]);
-        }
-    }
-    None
+    let (level, charging) = inzone_mouse_power(receiver.pid == 0x0FAF, |index| {
+        handle.write_read_until(batch, &[0, 0xA0, index], Duration::from_millis(800), |r| {
+            inzone_mouse_value(r, index)
+        })
+    })?;
+    Some(vec![
+        UsbReading::named("Sony INZONE Mouse-A", Kind::Mouse, level, charging)
+            .with_approximate(true),
+    ])
 }
 
 fn parse_sony_pulse_explore(report: &[u8]) -> Option<(u8, DeviceParts)> {
@@ -3820,14 +3577,14 @@ fn parse_urx_reply(r: &[u8]) -> Option<u8> {
         return None;
     };
     let level = r[start + 3];
-    (level <= 100).then_some(level)
+    (1..=100).contains(&level).then_some(level)
 }
 
 fn query_urx(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
     if any_keyboard_key_pressed() {
         return None;
     }
-    let col = receiver.collections.iter().find(|c| {
+    let col = super::unique_collection(receiver, |c| {
         is_urx_core75_product(&c.product)
             && c.interface == Some(1)
             && (c.usage_page, c.usage) == (0xFF60, 0x0061)
@@ -3865,10 +3622,13 @@ const VAXEE_CMD_BATTERY: u8 = 0x0B;
 const VAXEE_CMD_CHARGING: u8 = 0x10;
 
 fn parse_vaxee_value(reply: &[u8], cmd: u8) -> Option<u8> {
-    if reply.starts_with(&[VAXEE_REPORT, 0xA5, cmd]) {
-        reply.get(5).copied()
-    } else {
-        None
+    if !reply.starts_with(&[VAXEE_REPORT, 0xA5, cmd]) {
+        return None;
+    }
+    match (cmd, *reply.get(5)?) {
+        (VAXEE_CMD_BATTERY, ticks @ 1..=20) => Some(ticks),
+        (VAXEE_CMD_CHARGING, state @ 0..=1) => Some(state),
+        _ => None,
     }
 }
 
@@ -3880,29 +3640,30 @@ fn ask_vaxee(handle: &mut HidHandle, batch: &Batch, cmd: u8) -> Option<u8> {
     ) {
         return None;
     }
-    if !batch.sleep(Duration::from_millis(100)) {
-        return None;
+    for _ in 0..3 {
+        if !batch.sleep(Duration::from_millis(100)) {
+            return None;
+        }
+        let reply = handle.get_feature(batch, VAXEE_REPORT, Duration::from_millis(300))?;
+        if reply.len() == 64 && reply.starts_with(&[VAXEE_REPORT, 0xA5, cmd]) {
+            return parse_vaxee_value(&reply, cmd);
+        }
     }
-    let reply = handle.get_feature(batch, VAXEE_REPORT, Duration::from_millis(300))?;
-    parse_vaxee_value(&reply, cmd)
+    None
 }
 
 fn query_vaxee(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        c.usage_page == 0xFF05 && c.feature_len == 64 && c.supports_feature(VAXEE_REPORT)
-    })?;
+    let col = vendor_collection(receiver, 0xFF05, 1)?;
+    if !reports::full(col, HidP_Feature, VAXEE_REPORT, 64, false) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
-    let ticks = match ask_vaxee(&mut handle, batch, VAXEE_CMD_BATTERY) {
-        Some(t @ 0..=20) => t,
-        _ => {
-            if !batch.sleep(Duration::from_millis(250)) {
-                return None;
-            }
-            ask_vaxee(&mut handle, batch, VAXEE_CMD_BATTERY).filter(|&t| t <= 20)?
-        }
-    };
+    // 电量只有 20 档；零档（包括请求回显）不能作为有效读数。
+    let ticks = ask_vaxee(&mut handle, batch, VAXEE_CMD_BATTERY)?;
     let charging = ask_vaxee(&mut handle, batch, VAXEE_CMD_CHARGING).map(|c| c != 0);
-    let mut reading = UsbReading::single(ticks * 5, charging).with_kind(Kind::Mouse);
+    let mut reading = UsbReading::single(ticks * 5, charging)
+        .with_kind(Kind::Mouse)
+        .with_approximate(true);
     if receiver.catalog_name.is_none() {
         reading = reading.with_name("VAXEE mouse");
     }
@@ -3913,53 +3674,84 @@ fn query_vaxee(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>>
 // 31. WLmouse (Beast X / Mini Pro / Beast X Max / Beast G 8K + Heartbeat)
 // ---------------------------------------------------------------------------
 
+fn parse_wlmouse_4k(frame: &[u8]) -> Option<u8> {
+    if frame.len() != 64 || frame[0] != 4 || frame[3] != 0x1A {
+        return None;
+    }
+    (1..=100).contains(&frame[8]).then_some(frame[8])
+}
+
+fn query_wlmouse_4k(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let mut handle = ff1c_04(receiver)?.open_read_write()?;
+    if !drain_bounded(&mut handle, batch, 16, Duration::from_millis(2)) {
+        return None;
+    }
+    let level = handle.write_read_until(
+        batch,
+        &[4, 0, 0, 0x1A],
+        Duration::from_millis(500),
+        parse_wlmouse_4k,
+    )?;
+    Some(vec![UsbReading::named(
+        "WLmouse Beast X 4K",
+        Kind::Mouse,
+        level,
+        None,
+    )])
+}
+
 fn wlmouse_known_name(pid: u16) -> Option<&'static str> {
     Some(match pid {
         0xA887 => "WLmouse Beast X",
         0xA868 => "WLmouse Beast X Mini Pro",
         0xA880 => "WLmouse Beast X Max",
         0xA860 => "WLmouse Beast G 8K",
+        // OpenMouse 明列的普通协议 PID，未证实的型号不从 PID 猜名称。
+        0xA861
+        | 0xA863
+        | 0xA864
+        | 0xA866
+        | 0xA867
+        | 0xA869
+        | 0xA870..=0xA875
+        | 0xA878
+        | 0xA879
+        | 0xA881..=0xA886 => "WLmouse",
         _ => return None,
     })
 }
 
 fn parse_wlmouse_heartbeat(data: &[u8]) -> Option<(u8, bool)> {
-    for off in [0usize, 1] {
-        if data.len() >= off + 4
-            && data[off] == 0x03
-            && data[off + 1] == 0x00
-            && data[off + 2] <= 100
-        {
-            return Some((data[off + 2], data[off + 3] != 0));
-        }
+    match strip_zero_report_id(data) {
+        [3, 0, level @ 1..=100, charge @ 0..=1, ..] => Some((*level, *charge == 1)),
+        _ => None,
     }
-    None
 }
 
 fn query_wlmouse(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let known = wlmouse_known_name(receiver.pid);
-    if known.is_some() {
-        for col in &receiver.collections {
-            if (col.usage_page, col.usage) == (0xFFFF, 0x0000)
-                && col.feature_len == 65
-                && col.supports_feature(0x00)
-                && let Some((level, charging)) =
-                    poll_feature_83(col, batch, 12, Duration::from_millis(50))
-            {
-                let mut reading = UsbReading::single(level, Some(charging)).with_kind(Kind::Mouse);
-                if let Some(name) = known {
-                    reading = reading.with_name(name);
-                }
-                return Some(vec![reading]);
-            }
-        }
+    let name = wlmouse_known_name(receiver.pid)?;
+    if let Some(col) = vendor_collection(receiver, 0xFFFF, 0)
+        && let Some((level, charging)) =
+            poll_mouse_feature(col, batch, 12, &REPORT_83_QUERY, parse_report_83)
+    {
+        return Some(vec![UsbReading::named(
+            name,
+            Kind::Mouse,
+            level,
+            Some(charging),
+        )]);
     }
 
     // Read-only passive heartbeat fallback on vendor collections.
     for col in receiver
         .collections
         .iter()
-        .filter(|c| c.usage_page >= 0xFF00 && c.input_len >= 4)
+        .filter(|c| {
+            (c.vid, c.pid) == (receiver.vid, receiver.pid)
+                && c.usage_page >= 0xFF00
+                && (c.input_len >= 4 && c.supports_input(3)
+                    || c.input_len >= 5 && c.supports_input(0))
+        })
         .take(2)
     {
         let Some(mut handle) = col.open_read_only() else {
@@ -3967,18 +3759,18 @@ fn query_wlmouse(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading
         };
         let deadline = Instant::now() + Duration::from_millis(180);
         while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            let Some(data) = handle.read_hidapi(batch, 64, rem.min(Duration::from_millis(60)))
-            else {
+            let Some(data) = handle.read_raw(batch, rem.min(Duration::from_millis(60))) else {
                 break;
             };
-            if let Some((level, charging)) = parse_wlmouse_heartbeat(&data) {
-                let mut reading = UsbReading::single(level, Some(charging)).with_kind(Kind::Mouse);
-                if let Some(name) = known {
-                    reading = reading.with_name(name);
-                } else if receiver.catalog_name.is_none() {
-                    reading = reading.with_name("WLmouse");
-                }
-                return Some(vec![reading]);
+            if let Some((level, charging)) = parse_wlmouse_heartbeat(&data)
+                && col.supports_input(data[0])
+            {
+                return Some(vec![UsbReading::named(
+                    name,
+                    Kind::Mouse,
+                    level,
+                    Some(charging),
+                )]);
             }
         }
     }
@@ -4214,12 +4006,12 @@ fn zowie_percent_for(mv: u32) -> u8 {
 // `r` is the 64-byte payload returned by `read_hidapi` (single unnumbered 0x00 report ID stripped).
 // Returns Some(None) when mv == 0 (mouse not linked), None on unrelated/invalid frame.
 fn parse_zowie_cw_hidapi(r: &[u8]) -> Option<Option<(u8, u32)>> {
-    if r.len() < 3 {
+    if r.len() != 64 || r[2] > 100 {
         return None;
     }
     let mv = u32::from(u16::from_le_bytes([r[0], r[1]]));
     if mv == 0 {
-        return Some(None);
+        return (r[2] == 0).then_some(None);
     }
     if !(3000..=4500).contains(&mv) {
         return None;
@@ -4233,14 +4025,16 @@ fn parse_zowie_cw_hidapi(r: &[u8]) -> Option<Option<(u8, u32)>> {
 }
 
 fn parse_zowie_dw_reply(r: &[u8]) -> Option<Option<(u8, u32)>> {
-    if r.len() < 5 || r[0] != 0x09 || r[1] == 0xE6 || r[4] != 0xC8 {
+    if r.len() != 16 || r[0] != 0x09 || r[1] == 0xE6 || r[3..5] != [0, 0xC8] {
         return None;
     }
     let mv = (u32::from(r[1]) * 256 + u32::from(r[2])) * 10;
     if mv == 0 {
         return Some(None);
     }
-    Some(Some((zowie_percent_for(mv), mv)))
+    (3000..=4500)
+        .contains(&mv)
+        .then(|| Some((zowie_percent_for(mv), mv)))
 }
 
 fn query_zowie(
@@ -4248,51 +4042,37 @@ fn query_zowie(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    if receiver.pid == 0x8006 {
-        for col in &receiver.collections {
-            if col.output_len != 65
-                || col.input_len < 4
-                || !(col.usage_page == 0x00FF || col.usage_page >= 0xFF00)
-                || !can_output(col, 0x00, 65)
-            {
-                continue;
-            }
-            let Some(mut handle) = col.open_read_write() else {
-                continue;
-            };
-            handle.drain_inputs(batch, 4);
-            if !handle.write(batch, &[0x00, 0xA5, 0x03], Duration::from_millis(300)) {
-                continue;
-            }
-            let deadline = Instant::now() + Duration::from_millis(1000);
-            while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                let Some(r) = handle.read_hidapi(batch, 64, rem.min(Duration::from_millis(250)))
-                else {
-                    break;
-                };
-                if let Some(parsed) = parse_zowie_cw_hidapi(&r) {
-                    let (level, _mv) = parsed?;
-                    return Some(vec![UsbReading::named(
-                        "ZOWIE EC-CW",
-                        Kind::Mouse,
-                        level,
-                        Some(false),
-                    )]);
-                }
-            }
+    if matches!(receiver.pid, 0x8005 | 0x8006) {
+        let col = vendor_collection(receiver, 0x00FF, 1)?;
+        if col.interface != Some(1)
+            || !reports::full(col, HidP_Input, 0, 65, true)
+            || !reports::full(col, HidP_Output, 0, 65, true)
+        {
+            return None;
         }
-        return None;
+        // 无编号报告只去掉一个 ID 槽，电压低字节本身也可能是 0。直连不等于正在充电。
+        let (level, estimated) = col.open_read_write()?.write_read_until(
+            batch,
+            &[0, 0xA5, 3],
+            Duration::from_secs(1),
+            |raw| {
+                let payload = raw.strip_prefix(&[0])?;
+                Some(parse_zowie_cw_hidapi(payload)?.map(|(level, _)| (level, payload[2] == 0)))
+            },
+        )??;
+        return Some(vec![
+            UsbReading::named("ZOWIE EC-CW", Kind::Mouse, level, None).with_approximate(estimated),
+        ]);
     }
 
     // DW (0x800A) and U2 (0x8008) dual-collection exchange
-    let cmd = receiver
-        .collections
-        .iter()
-        .find(|c| c.usage_page == 0xFF03 && c.output_len == 16 && can_output(c, 0x08, 16))?;
-    let rep = receiver
-        .collections
-        .iter()
-        .find(|c| c.usage_page == 0xFF04 && c.input_len == 16 && c.supports_input(0x09))?;
+    let cmd = vendor_collection(receiver, 0xFF03, 0)?;
+    let rep = vendor_collection(receiver, 0xFF04, 0)?;
+    if !reports::full(cmd, HidP_Output, 8, 16, false)
+        || !reports::full(rep, HidP_Input, 9, 16, false)
+    {
+        return None;
+    }
     let mut in_dev = rep.open_read_only()?;
     let mut out_dev = cmd.open_read_write()?;
     in_dev.drain_inputs(batch, 4);
@@ -4309,7 +4089,9 @@ fn query_zowie(
             let (level, mv) = parsed?;
             let state_key = format!("{}#zowie_trend", receiver.instance);
             let charging = activity.state_mut::<ZowieTrendState>(&state_key).update(mv);
-            let mut reading = UsbReading::single(level, Some(charging)).with_kind(Kind::Mouse);
+            let mut reading = UsbReading::single(level, Some(charging))
+                .with_kind(Kind::Mouse)
+                .with_approximate(true);
             if receiver.pid == 0x8008 {
                 reading = reading.with_name("ZOWIE U2");
             } else if receiver.catalog_name.is_none() {
@@ -4338,14 +4120,186 @@ mod tests {
     #[test]
     fn supports_vid_covers_all_global_misc_vendors() {
         for vid in [
-            0x0461, 0x046A, 0x047F, 0x04A5, 0x054C, 0x093A, 0x0B0E, 0x0DB0, 0x0ECB, 0x10F5, 0x14A5,
-            0x1915, 0x1E71, 0x2516, 0x258A, 0x25A7, 0x28DE, 0x3057, 0x3329, 0x3367, 0x33E4, 0x342D,
-            0x3434, 0x34F0, 0x3554, 0x361D, 0x36A7, 0x36B0, 0x36BC, 0x3710, 0x373E, 0x3770, 0x413C,
+            0x0461, 0x046A, 0x047F, 0x04A5, 0x054C, 0x0738, 0x093A, 0x0B0E, 0x0DB0, 0x0ECB, 0x10F5,
+            0x14A5, 0x1915, 0x1956, 0x1E71, 0x2516, 0x258A, 0x25A7, 0x28DE, 0x3057, 0x3329, 0x3367,
+            0x33E4, 0x342D, 0x3434, 0x34F0, 0x361D, 0x36A7, 0x36B0, 0x36BC, 0x3710, 0x373E, 0x37B0,
+            0x413C,
         ] {
             assert!(supports_vid(vid), "missing VID {vid:04X}");
         }
         assert!(!supports_vid(0x0000));
         assert!(!supports_vid(0xFFFF));
+    }
+
+    #[test]
+    fn bloody_keeps_cache_and_direct_status_separate() {
+        assert_eq!(bloody_level(&[6, 0x56, 1, 0], false), Some(1));
+        assert_eq!(bloody_level(&[6, 0x56, 0], false), None);
+        assert_eq!(bloody_level(&[6, 0x56, 83], true), None);
+        assert_eq!(bloody_level(&[0x8B, 71], true), Some(71));
+        for bad in [0, 1, 101, 255] {
+            assert_eq!(bloody_level(&[0x8B, bad], true), None);
+        }
+        assert_eq!(bloody_level(&[0x8B, 72], false), None);
+        assert_eq!(bloody_level(&[6, 0x56], false), None);
+    }
+
+    #[test]
+    fn ff1c_requires_the_correct_reply_and_ignores_echoes() {
+        let mut r = [0; 64];
+        r[..5].copy_from_slice(&MX2_QUERY);
+        assert_eq!(parse_cherry_mx2(&r), None);
+        r[8..10].copy_from_slice(&[34, 1]);
+        assert_eq!(parse_cherry_mx2(&r), Some((34, true)));
+        r[9] = 2;
+        assert_eq!(parse_cherry_mx2(&r), None);
+        r[9] = 0;
+        r[7] = 1;
+        assert_eq!(parse_cherry_mx2(&r), None);
+        r[..10].fill(0);
+        r[0] = 4;
+        r[3] = 0x1A;
+        assert_eq!(parse_wlmouse_4k(&r), None);
+        r[8] = 29;
+        assert_eq!(parse_wlmouse_4k(&r), Some(29));
+        assert_eq!(parse_cherry_mx2(&r), None);
+        assert_eq!(parse_wlmouse_4k(&r[..63]), None);
+        r[3] = 0;
+        assert_eq!(parse_wlmouse_4k(&r), None);
+        assert_eq!(wlmouse_known_name(0xA888), None);
+        assert!(wlmouse_known_name(0xA881).is_some());
+        assert_eq!(wlmouse_known_name(0xA862), None);
+        assert_eq!(parse_wlmouse_heartbeat(&[3, 0, 0, 1]), None);
+    }
+
+    #[test]
+    fn mw5500_and_keychron_validate_id_slot_link_and_level() {
+        let mut raw = [0; 11];
+        raw[8] = 99;
+        raw[9] = 0x80 | 43;
+        assert_eq!(parse_mw5500(&raw, 11), Some((43, true)));
+        assert_eq!(parse_mw5500(&raw, 12), None);
+        raw[0] = 1;
+        assert_eq!(parse_mw5500(&raw, 11), None);
+        let mut b4 = [0; 64];
+        b4[..2].copy_from_slice(&[0xB4, 6]);
+        for bad in [0, 0x80, 101, 255] {
+            b4[20] = bad;
+            assert_eq!(parse_keychron_level(&b4), None);
+        }
+        let mut b6 = [0xB6, 0xE2, 2, 1, 0, 42];
+        assert_eq!(parse_keychron_level(&b6), Some((42, false)));
+        b6[3] = 0;
+        assert_eq!(parse_keychron_level(&b6), None);
+        b6[3..].copy_from_slice(&[1, 1, 0]);
+        assert_eq!(parse_keychron_level(&b6), None);
+    }
+
+    #[test]
+    fn feature_mice_use_only_listed_runtime_ids_and_awake_replies() {
+        assert_eq!(lamzu_model(0x373E, 0x001C), Some("LAMZU Maya X"));
+        assert_eq!(lamzu_model(0x37B0, 0x0015), Some("LAMZU Maya"));
+        assert_eq!(lamzu_model(0x373E, 0x0033), None);
+        for pid in [2, 4, 8, 10, 0xFFFF] {
+            assert_eq!(lamzu_model(0x37B0, pid), None);
+        }
+        assert_eq!(
+            gwolves_model(0x3917).unwrap().1,
+            GWolvesProto::Old { wired: false }
+        );
+        assert_eq!(
+            gwolves_model(0x3908).unwrap().1,
+            GWolvesProto::Old { wired: true }
+        );
+        assert_eq!(gwolves_model(0x4219).unwrap().1, GWolvesProto::New);
+        assert_eq!(gwolves_model(0x421A), None);
+        assert_eq!(make_gwolves_old_request(true)[4], 0);
+        assert_eq!(parse_gwolves_old(&[0xA1, 2, 0x8F, 1, 1, 0]), None);
+        let mut r = [0; 65];
+        r[1] = 0xA1;
+        r[4] = 2;
+        r[6..9].copy_from_slice(&[0x83, 1, 37]);
+        assert_eq!(parse_lunafury(&r), Some((37, true)));
+        assert_eq!(parse_lunafury(&r[1..]), Some((37, true)));
+        assert_eq!(parse_lunafury(&r[..64]), None);
+        r[1] = 0xA2;
+        assert_eq!(parse_lunafury(&r), None);
+        r[1] = 0xA1;
+        r[8] = 0;
+        assert_eq!(parse_lunafury(&r), None);
+        r[3] = 2;
+        assert_eq!(parse_report_83(&r), None);
+    }
+
+    #[test]
+    fn inzone_checks_rf_before_reading_levels_and_rejects_echoes() {
+        let mut reply = [0; 65];
+        reply[1..3].copy_from_slice(&[0xA0, 4]);
+        assert_eq!(inzone_mouse_value(&reply, 4), None);
+        reply[4] = 1;
+        assert_eq!(inzone_mouse_value(&reply, 4), Some(0));
+        assert_eq!(inzone_mouse_value(&reply, 9), None);
+        assert_eq!(inzone_mouse_value(&reply[..64], 4), None);
+        reply[4] = 61;
+        assert_eq!(inzone_mouse_value(&reply, 4), None);
+        let mut requests = Vec::new();
+        assert_eq!(
+            inzone_mouse_power(true, |idx| {
+                requests.push(idx);
+                Some(0xDD)
+            }),
+            None
+        );
+        assert_eq!(requests, [3]);
+        let mut values = [0xCC, 2, 1].into_iter();
+        assert_eq!(
+            inzone_mouse_power(true, |_| values.next()),
+            Some((70, Some(true)))
+        );
+        for (index, level) in [10, 40, 70, 100].into_iter().enumerate() {
+            assert_eq!(
+                inzone_mouse_power(false, |idx| match idx {
+                    4 => Some(index as u8),
+                    9 => None,
+                    _ => panic!(),
+                }),
+                Some((level, None))
+            );
+        }
+        assert_eq!(inzone_mouse_power(false, |_| Some(4)), None);
+    }
+
+    #[test]
+    fn vaxee_zowie_nzxt_ignore_invalid_levels_and_acks() {
+        for bad in [0, 21, 255] {
+            assert_eq!(
+                parse_vaxee_value(&[0x0E, 0xA5, 0x0B, 1, 1, bad], VAXEE_CMD_BATTERY),
+                None
+            );
+        }
+        assert_eq!(
+            parse_vaxee_value(&[0x0E, 0xA5, 0x10, 1, 1, 2], VAXEE_CMD_CHARGING),
+            None
+        );
+        let mut cw = [0; 64];
+        assert_eq!(parse_zowie_cw_hidapi(&cw), Some(None));
+        cw[..2].copy_from_slice(&4000u16.to_le_bytes());
+        assert_eq!(parse_zowie_cw_hidapi(&cw), Some(Some((75, 4000))));
+        cw[2] = 255;
+        assert_eq!(parse_zowie_cw_hidapi(&cw), None);
+        assert_eq!(parse_zowie_cw_hidapi(&cw[..3]), None);
+        let mut dw = [0; 16];
+        dw[..5].copy_from_slice(&[9, 0xFF, 0xFF, 0, 0xC8]);
+        assert_eq!(parse_zowie_dw_reply(&dw), None);
+        let mut nzxt = [0; 64];
+        nzxt[..2].copy_from_slice(&[0x4E, 0xE5]);
+        assert_eq!(parse_nzxt_telemetry(&nzxt), None);
+        nzxt[1..3].copy_from_slice(&[2, 0x97]);
+        assert_eq!(parse_nzxt_telemetry(&nzxt), None);
+        nzxt[8..10].copy_from_slice(&4201u16.to_be_bytes());
+        nzxt[17] = 59;
+        nzxt[22] = 1;
+        assert_eq!(parse_nzxt_telemetry(&nzxt), Some((59, 4201, true)));
     }
 
     #[test]
@@ -4476,7 +4430,7 @@ mod tests {
     }
 
     #[test]
-    fn sony_pulse_explore_inzone_h5_and_h9ii_vectors() {
+    fn sony_pulse_explore_vectors() {
         // SonyPulseExploreProvider exact test vectors from test_feedback_receivers.py
         let mut frame = [0u8; 64];
         frame[0..3].copy_from_slice(&[0xB0, 0x50, 0x01]);
@@ -4509,74 +4463,10 @@ mod tests {
             wrong[idx] = bad;
             assert_eq!(parse_sony_pulse_explore(&wrong), None);
         }
-
-        // Sony INZONE H5 HID
-        let h5_req = make_sony_inzone_hid_report(0x0001);
-        assert_eq!(
-            &h5_req[..14],
-            &[
-                0x02, 0x0C, 0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, 0x41, 0x04, 0x01, 0x01, 0x00, 0xA0
-            ]
-        );
-        let mut h5_rep = [0u8; 64];
-        h5_rep[0] = 0x02;
-        h5_rep[1] = 14;
-        h5_rep[2..10].copy_from_slice(&SONY_INZONE_SIGNATURE);
-        h5_rep[10] = 0x10;
-        h5_rep[11..13].copy_from_slice(&SONY_INZONE_HID_TID.to_le_bytes());
-        h5_rep[13] = 1;
-        h5_rep[14] = 75;
-        h5_rep[15] = sum_u8(&h5_rep[6..15]);
-        assert_eq!(
-            parse_sony_inzone_hid_reply(&h5_rep, SONY_INZONE_HID_TID),
-            Some(Some((75, Some(true))))
-        );
-        h5_rep[14] = 0xFF;
-        h5_rep[15] = sum_u8(&h5_rep[6..15]);
-        assert_eq!(
-            parse_sony_inzone_hid_reply(&h5_rep, SONY_INZONE_HID_TID),
-            Some(None)
-        );
-
-        // Sony INZONE H9 II
-        assert_eq!(parse_sony_h9ii_status(&SONY_H9II_QUERY), None);
-        let mut h9ii_rep = [0u8; 64];
-        h9ii_rep[0] = 0x02;
-        h9ii_rep[9] = 0x06;
-        h9ii_rep[14] = 1;
-        h9ii_rep[15] = 88;
-        assert_eq!(parse_sony_h9ii_status(&h9ii_rep), Some((88, Some(true))));
-        h9ii_rep[14] = 2;
-        assert_eq!(parse_sony_h9ii_status(&h9ii_rep), Some((88, None)));
     }
 
     #[test]
-    fn pulsar_compx_cid_mid_sonix_io_aurora_and_irocks_vectors() {
-        // Captured G-Wolves 33E4:3854 CompX reply (80%, 4013 mV)
-        let gw_compx = [
-            0x08, 0x04, 0, 0, 0, 2, 0x50, 0, 0x0F, 0xAD, 0, 0, 0, 0, 0, 0, 0x3B,
-        ];
-        assert_eq!(parse_compx_power(&gw_compx), Some((80, false)));
-        assert_eq!(parse_io_aurora_power(&gw_compx), Some((80, Some(false))));
-
-        let mut unknown_chg = gw_compx;
-        unknown_chg[7] = 3;
-        unknown_chg[16] = compx_checksum(&unknown_chg[..16]);
-        assert_eq!(parse_io_aurora_power(&unknown_chg), Some((80, None)));
-
-        // Captured Pulsar X2N CrazyLight Mini ReadCIDMID reply (cid=87, mid=26)
-        let model_reply = [
-            0x08, 0x10, 0x00, 0x00, 0x00, 0x03, 0x57, 0x1A, 0xE4, 0, 0, 0, 0, 0, 0, 0, 0xE5,
-        ];
-        assert_eq!(make_compx_request(0x10)[16], 0x3D);
-        let (cid, mid) = parse_pulsar_model(&model_reply).unwrap();
-        assert_eq!(
-            pulsar_model_name(cid, mid),
-            Some("Pulsar X2N CrazyLight Mini")
-        );
-        assert_eq!(pulsar_model_name(87, 101), Some("Pulsar Feinmann F01"));
-        assert_eq!(pulsar_model_name(86, 26), None);
-
+    fn pulsar_sonix_and_irocks_vectors() {
         // Pulsar Sonix X2 V3 Mini
         let sonix_req = make_pulsar_sonix_request();
         assert_eq!((sonix_req[63], sonix_req[64]), (0x8A, 0x00));
@@ -4652,7 +4542,7 @@ mod tests {
         );
 
         // JBL 910, HIDV3, Quantum 350
-        assert_eq!(parse_jbl_quantum910_level(&[0x08, 0x5F]), Some(95));
+
         let jbl_v3 = [
             0x86,
             0x00,
@@ -4755,7 +4645,7 @@ mod tests {
         msi_pro[9] = 0x01;
         assert_eq!(parse_msi_pro_reply(&msi_pro), Some((82, true)));
 
-        // Ninjutso Sora V3 & Sora V2 / Sprime PM1
+        // Ninjutso Sora V3 & Sprime PM1
         assert_eq!(
             parse_sora_v3_value(&[0x06, 0x12, 0, 0, 1, 0, 1, 0, 94], 0x12),
             Some(94)
@@ -4767,16 +4657,9 @@ mod tests {
         sprime[10] = 1;
         sprime[11] = 1; // fully charged on Sprime
         sprime[12] = 1; // online
-        assert_eq!(
-            parse_ninjutso_sprime_reply(&sprime, false),
-            Some((100, true))
-        );
-        assert_eq!(
-            parse_ninjutso_sprime_reply(&sprime, true),
-            Some((100, false))
-        );
+        assert_eq!(parse_sprime_reply(&sprime), Some((100, false)));
         sprime[12] = 0;
-        assert_eq!(parse_ninjutso_sprime_reply(&sprime, false), None);
+        assert_eq!(parse_sprime_reply(&sprime), None);
 
         // NZXT Lift Elite real capture (#148: 77%, 4093 mV, wireless)
         let mut nzxt = [0u8; 32];
@@ -4796,6 +4679,7 @@ mod tests {
         let mut urx = [0u8; 32];
         urx[..4].copy_from_slice(&[0x08, 0x00, 0x07, 0x4C]);
         assert_eq!(parse_urx_reply(&urx), Some(76));
+        assert_eq!(parse_urx_reply(&make_urx_request()), None);
 
         // VAXEE
         let vaxee_rep = [VAXEE_REPORT, 0xA5, VAXEE_CMD_BATTERY, 1, 1, 17];
@@ -4824,10 +4708,9 @@ mod tests {
         let mut cw = [0u8; 64];
         cw[0..3].copy_from_slice(&[0x00, 0x0F, 44]);
         assert_eq!(parse_zowie_cw_hidapi(&cw), Some(Some((44, 3840))));
-        assert_eq!(
-            parse_zowie_dw_reply(&[0x09, 0x01, 0x90, 0x00, 0xC8]),
-            Some(Some((75, 4000)))
-        );
+        let mut dw = [0; 16];
+        dw[..5].copy_from_slice(&[0x09, 0x01, 0x90, 0x00, 0xC8]);
+        assert_eq!(parse_zowie_dw_reply(&dw), Some(Some((75, 4000))));
         let mut trend = ZowieTrendState::default();
         assert!(!trend.update(3900));
         assert!(trend.update(3960)); // +60 mV >= +50 mV -> charging

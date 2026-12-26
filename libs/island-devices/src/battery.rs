@@ -90,7 +90,7 @@ fn guid_text(guid: GUID) -> String {
 }
 
 fn mac_from_hex(bytes: &[u8]) -> Option<String> {
-    (bytes.len() == 12 && bytes.iter().all(|b| b.is_ascii_hexdigit()))
+    (bytes.len() == 12 && bytes != b"000000000000" && bytes.iter().all(|b| b.is_ascii_hexdigit()))
         .then(|| String::from_utf8_lossy(bytes).to_ascii_uppercase())
 }
 
@@ -118,6 +118,15 @@ fn mac_from_instance(instance: &str) -> Option<String> {
         {
             return Some(mac);
         }
+    }
+    // LE 服务节点可能只有硬件 ID 末尾的地址；不能把服务 UUID 尾部当作 MAC。
+    if let Some(rest) = upper.strip_prefix(r"BTHLEDEVICE\")
+        && let Some((hardware, _)) = rest.split_once('\\')
+        && hardware.starts_with('{')
+        && let Some((_, address)) = hardware.rsplit_once('_')
+        && let Some(mac) = mac_from_hex(address.as_bytes())
+    {
+        return Some(mac);
     }
     if let Some(pos) = upper.rfind("_C")
         && pos >= 12
@@ -200,7 +209,7 @@ impl Drop for DeviceSet {
     }
 }
 
-fn scan(batch: &Batch) -> Option<Batteries> {
+fn scan(batch: &Batch) -> Option<(Batteries, Vec<String>)> {
     // SAFETY: Enumerates present PnP nodes only; the returned set is owned by DeviceSet.
     let set = unsafe {
         SetupDiGetClassDevsW(None, PCWSTR::null(), None, DIGCF_ALLCLASSES | DIGCF_PRESENT)
@@ -211,6 +220,7 @@ fn scan(batch: &Batch) -> Option<Batteries> {
     }
     let set = DeviceSet(set);
     let mut batteries = Batteries::default();
+    let mut joybuds = Vec::new();
     let mut index = 0u32;
     loop {
         batch.remaining()?;
@@ -239,6 +249,22 @@ fn scan(batch: &Batch) -> Option<Batteries> {
             .next()
             .unwrap_or_default()
             .to_ascii_uppercase();
+        let container = || {
+            let mut buf = [0u8; 32];
+            property(set.0, &info, &DEVPKEY_Device_ContainerId, &mut buf)
+                .filter(|(kind, _)| *kind == DEVPROP_TYPE_GUID)
+                .and_then(|(_, len)| read_guid(&buf[..len]))
+                .filter(|&guid| guid != GUID::zeroed() && guid != GUID::from_u128(u64::MAX.into()))
+                .map(guid_text)
+        };
+        // 复用本轮在位枚举，绝不从上次蓝牙缓存推断接收器还在。
+        if instance.starts_with(r"USB\VID_3654&PID_4255\")
+            && let Some(name) = usb::topology::usb_product_name(&instance)
+            && bt_ext::joybuds::is_receiver(&instance, &name)
+            && let Some(id) = container()
+        {
+            joybuds.push(id);
+        }
         if !PREFIXES.iter().any(|prefix| instance.starts_with(prefix)) {
             continue;
         }
@@ -249,18 +275,14 @@ fn scan(batch: &Batch) -> Option<Batteries> {
         let Some(percent) = percent(ty, &buf[..len]) else {
             continue;
         };
-        let mut guid_buf = [0u8; 32];
-        let container = property(set.0, &info, &DEVPKEY_Device_ContainerId, &mut guid_buf)
-            .filter(|(kind, _)| *kind == DEVPROP_TYPE_GUID)
-            .and_then(|(_, len)| read_guid(&guid_buf[..len]))
-            .map(guid_text);
+        let container = container();
         let mac = mac_from_instance(&instance);
         if container.is_none() && mac.is_none() {
             continue;
         }
         batteries.insert(container, mac, percent);
     }
-    Some(batteries)
+    Some((batteries, joybuds))
 }
 
 fn apply(base: Arc<Vec<Device>>, batteries: &Batteries) -> Arc<Vec<Device>> {
@@ -318,6 +340,7 @@ struct Readings {
     bluetooth: Arc<Batteries>,
     bt_overrides: Arc<bt_ext::Overrides>,
     usb_snapshot: Arc<usb::UsbSnapshot>,
+    phone: Option<bt_ext::phone_link::Reading>,
 }
 
 pub(crate) struct Reader {
@@ -351,9 +374,12 @@ impl Reader {
                 if batch.stopped() {
                     break;
                 }
-                if let Some(readings) = scan(&batch) {
+                let mut joybuds = Vec::new();
+                if let Some((readings, receivers)) = scan(&batch) {
                     bluetooth = Arc::new(readings);
+                    joybuds = receivers;
                 }
+                let phone = bt_ext::phone_link::read(&batch);
                 usb_cache.scan(&batch);
                 // 先完成 USB/HID 采集，再为没有 watch 快照的请求补查 WinRT；失败沿用上次设备列表。
                 let current = if let Some(snapshot) = snapshot {
@@ -368,21 +394,33 @@ impl Reader {
                 } else {
                     false
                 };
-                let bt_overrides = Arc::new(bt_ext::collect_overrides(
-                    &base,
+                // BAS 应看到本轮系统电量，以免对已有百分比的单电池设备重复读 0x2A19。
+                let rows = apply(base.clone(), &bluetooth);
+                let mut bt_overrides = bt_ext::collect_overrides(
+                    &rows,
+                    bt_ext::joybuds::receiver_id(&joybuds, &rows).filter(|_| current),
                     &mut airpods_monitor,
                     &mut gatt_cache,
                     current.then_some(&mut huawei_cache),
                     &batch,
+                );
+                if current {
+                    usb::providers::bluetooth::collect(&rows, &mut bt_overrides, &batch);
+                }
+                let bt_overrides = Arc::new(bt_overrides);
+                let usb_snapshot = Arc::new(usb::providers::gamepads::finish_snapshot(
+                    usb_cache.snapshot(),
+                    &rows,
+                    &batch,
                 ));
-                let usb_snapshot = Arc::new(usb_cache.snapshot());
                 if batch.stopped()
                     || send
                         .send(Readings {
-                            base: base.clone(),
+                            base: rows,
                             bluetooth: bluetooth.clone(),
                             bt_overrides,
                             usb_snapshot,
+                            phone,
                         })
                         .is_err()
                 {
@@ -424,12 +462,20 @@ impl Reader {
                 .recv_timeout(BUDGET + CLOSE_TIMEOUT)
                 .map_err(|_| timeout())?;
         }
-        let rows = apply(
-            base.unwrap_or_else(|| self.last.base.clone()),
-            &self.last.bluetooth,
-        );
+        let rows = match base {
+            Some(snapshot) => apply(snapshot, &self.last.bluetooth),
+            None => self.last.base.clone(),
+        };
         let rows = self.last.bt_overrides.apply(rows);
-        Ok(self.last.usb_snapshot.apply(rows))
+        let mut rows = self.last.usb_snapshot.apply(rows);
+        if let Some(phone) = self
+            .last
+            .phone
+            .and_then(|r| r.device(std::time::SystemTime::now()))
+        {
+            Arc::make_mut(&mut rows).push(phone);
+        }
+        Ok(rows)
     }
 }
 
@@ -487,6 +533,17 @@ mod tests {
             mac_from_instance(r"BTHENUM\{0000110A-0000-1000-8000-00805F9B34FB}"),
             None
         );
+        assert_eq!(
+            mac_from_instance(r"BTHLEDEVICE\{0000180F-0000-1000-8000-00805F9B34FB}_DEV_VID&010123_PID&ABCD_123abc456def\8&2").as_deref(),
+            Some("123ABC456DEF")
+        );
+        for id in [
+            r"BTHLEDEVICE\{0000180F-0000-1000-8000-00805F9B34FB}\8&2",
+            r"BTHLEDEVICE\{0000180F-0000-1000-8000-00805F9B34FB}_000000000000\8&2",
+            r"BTHENUM\DEV_000000000000\0",
+        ] {
+            assert_eq!(mac_from_instance(id), None);
+        }
     }
 
     #[test]

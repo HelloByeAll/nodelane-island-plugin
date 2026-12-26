@@ -1,25 +1,51 @@
 //! Razer wireless battery protocols (`VID 0x1532`):
 //! - OpenRazer 90-byte Feature Report protocol (mice, keyboards, docks, HyperSpeed multi-device dongles)
-//! - BlackShark V2 Pro (2020) (`0x0528`) 64-byte Feature Report `0xFF`
+//! - BlackShark V2 Pro (2020) / Nari Essential (`0x0528` / `0x051E`) Feature Report `0xFF`
+//! - Kraken V3 Pro (`0x052C`) USB CDC
 //! - BlackShark V2 Pro (2023) (`0x0555`, `0x0556`, `0x0557`, `0x0583`) 64-byte Report `0x02` `"PA"` protocol
 //! - BlackShark V2 HyperSpeed (`0x0565`, `0x056E`) & Kraken V4 (`0x056C`, `0x056B`) MediaTek `0xFF14` Report `0x02`
 //! - BlackShark V3 (`0x057A`) & BlackShark V3 Pro (`0x0577`) rate-limited `0xFF14` Report `0x02`
 //! - BlackShark V3 X HyperSpeed (`0x057D`, `0x057C`) 64-byte Feature Report `0x07` on `0xFF82:0x0001`
-//! - Barracuda Pro (`0x053A`) 64-byte Report `0x01` `"PA"` / `"PI"` protocol
-//! - Barracuda X (2022) (`0x0552`) Macronix-bridged Airoha RACE voltage & jitter charging protocol
+//! - Barracuda Pro / X (`0x053A` / `0x0552`) 64-byte Report `0x01` `"PA"` / `"PI"` protocol
 
 use std::{
     collections::BTreeMap,
+    fs::{File, OpenOptions},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Devices::{
+            Communication::{
+                COMMTIMEOUTS, DCB, GetCommState, GetCommTimeouts, NOPARITY, ONESTOPBIT,
+                PURGE_RXCLEAR, PurgeComm, SetCommState, SetCommTimeouts,
+            },
+            DeviceAndDriverInstallation::{
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Child, CM_Get_Device_IDW,
+                CM_Get_Device_Interface_ListW, CM_Get_Sibling, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+                MAX_DEVICE_ID_LEN,
+            },
+        },
+        Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0},
+        Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, WriteFile},
+        System::{
+            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            Threading::WaitForMultipleObjects,
+        },
+    },
+    core::{GUID, HRESULT, PCWSTR},
 };
 
 use crate::{
+    apartment::Event,
     battery::Batch,
     model::Kind,
     usb::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
-        io::{Collection, HidHandle, xor_u8},
+        io::{Collection, HidHandle, process_running, xor_u8},
+        topology::locate_devnode,
     },
 };
 
@@ -28,10 +54,14 @@ const RAZER_VID: u16 = 0x1532;
 // PIDs deliberately skipped:
 // - 0x052E: BlackShark V2 Pro (2020) charging cable (battery is read from receiver 0x0528)
 // - 0x0536: Barracuda X (2022) USB charging cable (no output endpoint; receiver is 0x0552)
-// - 0x0550: Barracuda X YS-Tech bridge without sourced automatic exchange
+// - 0x0550: YS-Tech 要求 E1 切换远程模式，不能走 0552 的 PA 通道。
 // - 0x00CB: Basilisk V3 35K wired-only mouse
 // - 0x0095: Orochi V2 Bluetooth PID (covered by Windows Bluetooth battery)
-const SKIPPED_PIDS: &[u16] = &[0x0095, 0x00CB, 0x052E, 0x0536, 0x0550];
+const SKIPPED_PIDS: &[u16] = &[
+    0x0095, 0x00CB, 0x052E, 0x0536, 0x0550,
+    // 其他专用耳机通道不接受通用 Feature 探测，留给相应的读取器。
+    0x0567, 0x0574, 0x0576, 0x0579, 0x0A4E, 0x0A51, 0x0A55, 0x0A58, 0x101B,
+];
 
 // OpenRazer 90-byte feature report constants
 const OPENRAZER_PAYLOAD_LEN: usize = 90;
@@ -570,7 +600,7 @@ const KNOWN_OPENRAZER: &[KnownOpenRazer] = &[
         name: "Razer Basilisk V4 Pro",
         tx_id: 0x1F,
         kind: Kind::Mouse,
-        multi_device: true,
+        multi_device: false,
     },
     KnownOpenRazer {
         pid: 0x00E5,
@@ -582,6 +612,13 @@ const KNOWN_OPENRAZER: &[KnownOpenRazer] = &[
     KnownOpenRazer {
         pid: 0x00E6,
         name: "Razer Viper V4 Pro",
+        tx_id: 0x1F,
+        kind: Kind::Mouse,
+        multi_device: false,
+    },
+    KnownOpenRazer {
+        pid: 0x00F0,
+        name: "Razer DeathAdder V4 Pro Carbon",
         tx_id: 0x1F,
         kind: Kind::Mouse,
         multi_device: false,
@@ -678,6 +715,13 @@ const KNOWN_OPENRAZER: &[KnownOpenRazer] = &[
         multi_device: false,
     },
     KnownOpenRazer {
+        pid: 0x02F5,
+        name: "Razer Reclusa Mini 65% HyperSpeed",
+        tx_id: 0x9F,
+        kind: Kind::Keyboard,
+        multi_device: false,
+    },
+    KnownOpenRazer {
         pid: 0x0555,
         name: "Razer BlackShark V2 Pro (2023)",
         tx_id: 0x3F,
@@ -727,26 +771,15 @@ pub(crate) fn query(
     }
 
     match pid {
-        // BlackShark V2 Pro (2020): 64-byte Feature Report 0xFF on 0xFF00:0x0001 (no generic/PA fallback).
-        0x0528 => query_blackshark_2020(receiver, batch),
-        // Barracuda Pro (2.4 GHz): 64-byte Report 0x01 "PA"/"PI" protocol on 0xFF00.
-        0x053A => query_barracuda_pro(receiver, batch),
-        // Barracuda X (2022): Macronix-bridged Airoha RACE protocol on 0xFF00.
-        0x0552 => query_barracuda_x(receiver, activity, batch),
+        0x051E | 0x0528 => query_blackshark_2020(receiver, batch),
+        0x052C => query_kraken_v3_pro(receiver, batch),
+        0x053A | 0x0552 => query_barracuda_pro(receiver, batch),
         // BlackShark V2 Pro (2023): Report 0x02 "PA" protocol first, 90-byte OpenRazer fallback if no PA channel.
-        0x0555 | 0x0556 | 0x0583 => query_blackshark_2023_pa_first(receiver, activity, batch),
+        0x0555 | 0x0556 | 0x0583 => query_blackshark_2023(receiver, activity, batch),
         // BlackShark V2 Pro (2023) 0x0557: OpenRazer 90-byte protocol first, Report 0x02 "PA" fallback.
         0x0557 => query_openrazer(receiver, activity, batch)
-            .or_else(|| query_blackshark_2023_pa_only(receiver, activity, batch)),
-        // BlackShark V2 HyperSpeed (receiver 0x0565 -> domain 0x80, cable 0x056E -> domain 0x00).
-        0x0565 => query_mediatek_ff14(
-            receiver,
-            activity,
-            batch,
-            0x80,
-            "Razer BlackShark V2 HyperSpeed",
-            false,
-        ),
+            .or_else(|| query_blackshark_2023(receiver, activity, batch)),
+        0x0565 => query_blackshark_hyperspeed(receiver, activity, batch),
         0x056E => query_mediatek_ff14(
             receiver,
             activity,
@@ -773,6 +806,18 @@ pub(crate) fn query(
     }
 }
 
+fn unique_razer_collection(
+    receiver: &UsbReceiver,
+    matches: impl Fn(&Collection) -> bool,
+) -> Option<&Collection> {
+    let mut cols = receiver
+        .collections
+        .iter()
+        .filter(|c| (c.vid, c.pid) == (RAZER_VID, receiver.pid) && matches(c));
+    let col = cols.next()?;
+    cols.next().is_none().then_some(col)
+}
+
 fn lookup_known_openrazer(pid: u16) -> Option<KnownOpenRazer> {
     KNOWN_OPENRAZER
         .binary_search_by_key(&pid, |entry| entry.pid)
@@ -783,7 +828,7 @@ fn lookup_known_openrazer(pid: u16) -> Option<KnownOpenRazer> {
 fn preferred_keyboard_interface(pid: u16) -> Option<u8> {
     match pid {
         0x0290 | 0x0296 | 0x02D5 => Some(2),
-        0x0258 | 0x0271 | 0x0292 | 0x0298 | 0x02B9 | 0x02BA | 0x02D7 => Some(3),
+        0x0258 | 0x0271 | 0x0292 | 0x0298 | 0x02B9 | 0x02BA | 0x02D7 | 0x02F5 => Some(3),
         _ => None,
     }
 }
@@ -972,18 +1017,43 @@ fn openrazer_feature_report_id(col: &Collection) -> Option<u8> {
     )
 }
 
+// 这些设备只验证过一个事务号，不能套用通用接收器的多槽枚举和事务号回退。
+fn fixed_openrazer_pid(pid: u16) -> bool {
+    matches!(pid, 0x00E2 | 0x00E3 | 0x00E5 | 0x00E6 | 0x00F0 | 0x02F5)
+}
+
+fn valid_power_reply(pid: u16, tid: u8, payload: &[u8; OPENRAZER_PAYLOAD_LEN]) -> bool {
+    if !fixed_openrazer_pid(pid) {
+        return true;
+    }
+    payload[1] == tid
+        && match pid {
+            0x00E2 | 0x00E3 => {
+                (2..=80).contains(&payload[5]) && xor_u8(&payload[2..88]) == payload[88]
+            }
+            _ => payload[5] == 2,
+        }
+}
+
 fn openrazer_query_cmd(
     handle: &mut HidHandle,
     batch: &Batch,
     report_id: u8,
     tx_id: u8,
-    cmd_class: u8,
+    pid: u16,
     cmd_id: u8,
 ) -> Option<OpenRazerOutcome> {
-    let req = build_openrazer_feature_report(report_id, tx_id, cmd_class, cmd_id, 0x02);
+    let req = build_openrazer_feature_report(report_id, tx_id, OPENRAZER_CLASS_POWER, cmd_id, 0x02);
     let mut last_outcome = None;
 
-    for &wait_ms in &OPENRAZER_ATTEMPT_WAITS_MS {
+    // Viper V4 只发送一次电量 GET；没有可确认的充电命令。
+    let viper = matches!(pid, 0x00E5 | 0x00E6);
+    let waits = if viper {
+        &[65][..]
+    } else {
+        &OPENRAZER_ATTEMPT_WAITS_MS
+    };
+    for &wait_ms in waits {
         if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
             return last_outcome;
         }
@@ -996,10 +1066,13 @@ fn openrazer_query_cmd(
             else {
                 return last_outcome;
             };
+            if fixed_openrazer_pid(pid) && resp.len() != OPENRAZER_REPORT_LEN {
+                return None;
+            }
             let Some(payload) = normalize_openrazer_reply(&resp, report_id) else {
                 return last_outcome;
             };
-            match parse_openrazer_payload(payload, cmd_class, cmd_id) {
+            match parse_openrazer_payload(payload, OPENRAZER_CLASS_POWER, cmd_id) {
                 OpenRazerPacket::Matched {
                     status,
                     reply_tid,
@@ -1016,12 +1089,18 @@ fn openrazer_query_cmd(
                         break;
                     }
                     if status == OPENRAZER_STATUS_OK {
+                        if !valid_power_reply(pid, tx_id, payload) {
+                            return Some(OpenRazerOutcome::Foreign);
+                        }
                         let outcome = OpenRazerOutcome::Ok { value, reply_tid };
                         // HyperPolling / HyperSpeed dongles can transiently answer 0 while a
                         // wireless mouse wakes over 2.4GHz; retry with a longer wait before
                         // reporting offline. (For CMD_CHARGING, 0 means not charging.)
                         if cmd_id == OPENRAZER_CMD_BATTERY && value == 0 {
                             last_outcome = Some(outcome);
+                            if viper && batch.sleep(OPENRAZER_POLL_STEP) {
+                                continue;
+                            }
                             break;
                         }
                         return Some(outcome);
@@ -1105,7 +1184,7 @@ fn read_openrazer_slot_on_collection(
         batch,
         report_id,
         tx_id,
-        OPENRAZER_CLASS_POWER,
+        col.pid,
         OPENRAZER_CMD_BATTERY,
     ) else {
         return SlotRead::NoTransport;
@@ -1116,12 +1195,19 @@ fn read_openrazer_slot_on_collection(
         Err(early) => return early,
     };
 
+    // Viper V4 和碳纤版 DeathAdder 只确认了 07:80，不能据电量推断充电。
+    if matches!(col.pid, 0x00E5 | 0x00E6 | 0x00F0) {
+        return SlotRead::Online {
+            battery,
+            charging: None,
+        };
+    }
     let charging = match openrazer_query_cmd(
         &mut handle,
         batch,
         report_id,
         tx_id,
-        OPENRAZER_CLASS_POWER,
+        col.pid,
         OPENRAZER_CMD_CHARGING,
     ) {
         Some(OpenRazerOutcome::Ok { value, .. }) if value <= 1 => Some(value == 1),
@@ -1211,15 +1297,35 @@ fn finalize_openrazer_readings(
 }
 
 fn ranked_openrazer_collections(receiver: &UsbReceiver) -> Vec<(&Collection, u8)> {
+    if matches!(receiver.pid, 0x00E5 | 0x00E6 | 0x00F0 | 0x02F5) {
+        // 只选 MI_03 消费者控制集合。Windows 的 91 字节包含未编号报告的 00 槽。
+        return unique_razer_collection(receiver, |c| {
+            c.interface == Some(3) && (c.usage_page, c.usage) == (0x000C, 1)
+        })
+        .filter(|c| {
+            c.feature_len == OPENRAZER_REPORT_LEN && openrazer_feature_report_id(c) == Some(0)
+        })
+        .map(|c| (c, 0))
+        .into_iter()
+        .collect();
+    }
     let want_iface = preferred_keyboard_interface(receiver.pid);
+    let basilisk = matches!(receiver.pid, 0x00E2 | 0x00E3);
     let mut candidates: Vec<(&Collection, u8)> = receiver
         .collections
         .iter()
+        .filter(|c| (c.vid, c.pid) == (RAZER_VID, receiver.pid))
+        .filter(|c| !basilisk || c.feature_len == OPENRAZER_REPORT_LEN)
         .filter_map(|col| openrazer_feature_report_id(col).map(|rid| (col, rid)))
+        .filter(|(_, id)| !basilisk || *id == 0)
         .collect();
 
     candidates.sort_by_key(|(col, _)| {
-        let want_rank = u8::from(!(want_iface.is_some() && col.interface == want_iface));
+        let want_rank = u8::from(if basilisk {
+            col.interface != Some(3)
+        } else {
+            !(want_iface.is_some() && col.interface == want_iface)
+        });
         let mouse_rank =
             u8::from(!(want_iface.is_none() && (col.usage_page, col.usage) == (0x0001, 0x0002)));
         let page_rank = u8::from(!matches!(col.usage_page, 0x0001 | 0xFF00));
@@ -1333,7 +1439,11 @@ fn query_openrazer_single(
         }
     }
 
-    let tids = ordered_transaction_ids(target.pref_tid);
+    let tids = if fixed_openrazer_pid(receiver.pid) {
+        vec![target.pref_tid?]
+    } else {
+        ordered_transaction_ids(target.pref_tid)
+    };
     let now = Instant::now();
     let proven = state.proven.clone();
 
@@ -1652,60 +1762,46 @@ fn parse_bs2020_reply(data: &[u8]) -> Option<Bs2020Parsed> {
         _ => None,
     };
     // Byte 14 jumps to 0x50 during active charging (state 0x09); hide unreliable level while charging.
-    let battery = if charging == Some(true) {
-        None
-    } else {
-        (raw14 <= 100).then_some(raw14)
-    };
-    if battery.is_none() && charging.is_none() {
+    if charging != Some(true) && !(1..=100).contains(&raw14) {
         return None;
     }
+    let battery = (charging != Some(true)).then_some(raw14);
     Some(Bs2020Parsed::Online { battery, charging })
 }
 
 fn query_blackshark_2020(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
     let req = build_bs2020_request();
-    for col in &receiver.collections {
-        if col.usage_page != 0xFF00
-            || col.usage != 0x0001
-            || col.feature_len != BS2020_REPORT_LEN
-            || !col.supports_feature(BS2020_REPORT_ID)
-        {
-            continue;
+    let col = unique_razer_collection(receiver, |c| (c.usage_page, c.usage) == (0xFF00, 1))?;
+    if col.feature_len != BS2020_REPORT_LEN || !col.supports_feature(BS2020_REPORT_ID) {
+        return None;
+    }
+    let name = if receiver.pid == 0x051E {
+        if (col.interface, col.col) != (Some(3), Some(3)) {
+            return None;
         }
-        let Some(mut handle) = open_feature_handle(col) else {
-            continue;
-        };
-        if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
-            continue;
-        }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        loop {
-            if !batch.sleep(Duration::from_millis(100)) {
-                return None;
+        "Razer Nari Essential"
+    } else {
+        "Razer BlackShark V2 Pro (2020)"
+    };
+    let mut handle = open_feature_handle(col)?;
+    if !handle.set_feature(batch, &req, Duration::from_millis(400)) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline && batch.sleep(Duration::from_millis(100)) {
+        let data = handle.get_feature(batch, BS2020_REPORT_ID, Duration::from_millis(300))?;
+        match parse_bs2020_reply(&data) {
+            Some(Bs2020Parsed::Offline) => return None,
+            Some(Bs2020Parsed::Online { battery, charging }) => {
+                return Some(vec![single_device_reading(
+                    receiver,
+                    name,
+                    Kind::Headphones,
+                    battery,
+                    charging,
+                )]);
             }
-            let Some(data) =
-                handle.get_feature(batch, BS2020_REPORT_ID, Duration::from_millis(300))
-            else {
-                break;
-            };
-            match parse_bs2020_reply(&data) {
-                Some(Bs2020Parsed::Online { battery, charging }) => {
-                    return Some(vec![single_device_reading(
-                        receiver,
-                        "Razer BlackShark V2 Pro (2020)",
-                        Kind::Headphones,
-                        battery,
-                        charging,
-                    )]);
-                }
-                Some(Bs2020Parsed::Offline) if Instant::now() >= deadline => return None,
-                _ => {
-                    if Instant::now() >= deadline {
-                        break;
-                    }
-                }
-            }
+            None => continue,
         }
     }
     None
@@ -1717,17 +1813,10 @@ fn query_blackshark_2020(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<Us
 
 const PA_REPORT_ID: u8 = 0x02;
 const PA_REPORT_LEN: usize = 64;
-const PA_TYPE_REMOTE: u8 = 0x02;
 const PA_TYPE_QUERY: u8 = 0x03;
-const PA_CMD_REMOTE: u8 = 0xE1;
 const PA_CMD_BATTERY: u8 = 0x21;
 const PA_CMD_CHARGING: u8 = 0x2A;
 const PA_REPLY_CMD_OFF: usize = 12;
-
-#[derive(Default)]
-struct PaCacheState {
-    proven_path: Option<String>,
-}
 
 fn build_pa_query(cmd_id: u8) -> [u8; PA_REPORT_LEN] {
     let mut b = [0u8; PA_REPORT_LEN];
@@ -1742,225 +1831,65 @@ fn build_pa_query(cmd_id: u8) -> [u8; PA_REPORT_LEN] {
     b
 }
 
-fn build_pa_remote(on: bool) -> [u8; PA_REPORT_LEN] {
-    let mut b = [0u8; PA_REPORT_LEN];
-    b[0] = PA_REPORT_ID;
-    b[1] = 0x80;
-    b[2] = 0x07;
-    b[5] = b'P';
-    b[6] = b'A';
-    b[7] = 0x0E;
-    b[9] = PA_TYPE_REMOTE;
-    b[10] = PA_CMD_REMOTE;
-    b[11] = u8::from(on);
-    b
-}
-
 fn parse_pa_reply(data: &[u8], cmd_id: u8) -> Option<&[u8]> {
-    // Check report-ID-prefixed offset (12) first, then unprefixed offset (11).
-    if data.len() > PA_REPLY_CMD_OFF + 3
-        && data[0] == PA_REPORT_ID
-        && data[PA_REPLY_CMD_OFF] == cmd_id
-        && data[PA_REPLY_CMD_OFF + 1] == 0x01
-    {
-        let n = usize::from(data[PA_REPLY_CMD_OFF + 2]).max(1);
-        let start = PA_REPLY_CMD_OFF + 3;
-        let end = (start + n).min(data.len());
-        return Some(&data[start..end]);
-    }
-    let unprefixed = PA_REPLY_CMD_OFF - 1;
-    if data.first() != Some(&PA_REPORT_ID)
-        && data.len() > unprefixed + 3
-        && data[unprefixed] == cmd_id
-        && data[unprefixed + 1] == 0x01
-    {
-        let n = usize::from(data[unprefixed + 2]).max(1);
-        let start = unprefixed + 3;
-        let end = (start + n).min(data.len());
-        return Some(&data[start..end]);
-    }
-    None
-}
-
-fn pa_remote_step(handle: &mut HidHandle, batch: &Batch, on: bool) -> bool {
-    let _ = handle.write(batch, &build_pa_remote(on), Duration::from_millis(200));
-    batch.sleep(Duration::from_millis(35))
-}
-
-fn pa_query_cmd(handle: &mut HidHandle, batch: &Batch, cmd_id: u8) -> Option<u8> {
-    handle.drain_inputs(batch, 16);
-    if !pa_remote_step(handle, batch, true) {
+    if data.len() != PA_REPORT_LEN || data[0] != PA_REPORT_ID {
         return None;
     }
-    let mut found = None;
-    for _ in 0..3 {
-        if !pa_remote_step(handle, batch, true) {
-            break;
-        }
-        if !handle.write(batch, &build_pa_query(cmd_id), Duration::from_millis(200)) {
-            break;
-        }
-        let deadline = Instant::now() + Duration::from_millis(150);
-        while Instant::now() < deadline {
-            let Some(data) = handle.read_hidapi(batch, PA_REPORT_LEN, Duration::from_millis(50))
-            else {
-                continue;
-            };
-            if let Some(payload) = parse_pa_reply(&data, cmd_id)
-                && let Some(&first) = payload.first()
-            {
-                found = Some(first);
-                break;
-            }
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-    let _ = pa_remote_step(handle, batch, false);
-    found
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PaPollResult {
-    Ok(u8, bool),
-    Offline,
-    NoWake,
-    Fail,
-}
-
-fn read_pa_collection(col: &Collection, batch: &Batch) -> PaPollResult {
-    let Some(mut handle) = col.open_read_write() else {
-        return PaPollResult::Fail;
-    };
-    let remote_on = build_pa_remote(true);
-    let mut woke = false;
-    for reopen in 0..2 {
-        for attempt in 0..4usize {
-            if handle.write(batch, &remote_on, Duration::from_millis(200)) {
-                woke = true;
-                break;
-            }
-            if !batch.sleep(Duration::from_millis(150 * (attempt as u64 + 1))) {
-                return PaPollResult::NoWake;
-            }
-        }
-        if woke || reopen == 1 {
-            break;
-        }
-        drop(handle);
-        if !batch.sleep(Duration::from_millis(300)) {
-            return PaPollResult::NoWake;
-        }
-        let Some(reopened) = col.open_read_write() else {
-            return PaPollResult::NoWake;
-        };
-        handle = reopened;
-    }
-    if !woke {
-        return PaPollResult::NoWake;
-    }
-    if !batch.sleep(Duration::from_millis(35)) {
-        return PaPollResult::Offline;
-    }
-    let Some(level) = pa_query_cmd(&mut handle, batch, PA_CMD_BATTERY) else {
-        return PaPollResult::Offline;
-    };
-    if level > 100 {
-        return PaPollResult::Offline;
-    }
-    let charging = pa_query_cmd(&mut handle, batch, PA_CMD_CHARGING).is_some_and(|v| v != 0);
-    PaPollResult::Ok(level, charging)
-}
-
-fn poll_pa_collections(
-    receiver: &UsbReceiver,
-    activity: &mut ActivityTracker,
-    batch: &Batch,
-) -> Option<PaPollResult> {
-    let mut cands: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|col| {
-            matches!(col.usage_page, 0xFF00 | 0xFF14)
-                && col.input_len >= PA_REPORT_LEN
-                && col.output_len >= PA_REPORT_LEN
-                && col.supports_pair(PA_REPORT_ID, PA_REPORT_ID)
-        })
-        .collect();
-    if cands.is_empty() {
-        return None;
-    }
-
-    let state_key = format!("{}#razer_pa", receiver.instance);
-    let state = activity.state_mut::<PaCacheState>(&state_key);
-    if let Some(cached_path) = &state.proven_path {
-        cands.sort_by_key(|col| u8::from(col.path != *cached_path));
-    }
-
-    let mut saw_nowake = false;
-    for col in cands {
-        if batch.remaining().is_none() {
-            return Some(PaPollResult::NoWake);
-        }
-        match read_pa_collection(col, batch) {
-            PaPollResult::Ok(level, charging) => {
-                state.proven_path = Some(col.path.clone());
-                return Some(PaPollResult::Ok(level, charging));
-            }
-            PaPollResult::Offline => {
-                // Interface accepted PA command; cache it and stop walking other collections.
-                state.proven_path = Some(col.path.clone());
-                return Some(PaPollResult::Offline);
-            }
-            PaPollResult::NoWake => {
-                // Never cache NoWake: a wrong collection looks identical to a suspended receiver.
-                saw_nowake = true;
-            }
-            PaPollResult::Fail => {}
-        }
-    }
-
-    saw_nowake.then_some(PaPollResult::NoWake)
-}
-
-fn query_blackshark_2023_pa_first(
-    receiver: &UsbReceiver,
-    activity: &mut ActivityTracker,
-    batch: &Batch,
-) -> Option<Vec<UsbReading>> {
-    match poll_pa_collections(receiver, activity, batch) {
-        Some(PaPollResult::Ok(level, charging)) => Some(vec![single_device_reading(
-            receiver,
-            "Razer BlackShark V2 Pro (2023)",
-            Kind::Headphones,
-            Some(level),
-            Some(charging),
-        )]),
-        Some(PaPollResult::Offline | PaPollResult::NoWake | PaPollResult::Fail) => None,
-        None => query_openrazer(receiver, activity, batch),
-    }
-}
-
-fn query_blackshark_2023_pa_only(
-    receiver: &UsbReceiver,
-    activity: &mut ActivityTracker,
-    batch: &Batch,
-) -> Option<Vec<UsbReading>> {
-    match poll_pa_collections(receiver, activity, batch) {
-        Some(PaPollResult::Ok(level, charging)) => Some(vec![single_device_reading(
-            receiver,
-            "Razer BlackShark V2 Pro (2023)",
-            Kind::Headphones,
-            Some(level),
-            Some(charging),
-        )]),
+    match &data[PA_REPLY_CMD_OFF..] {
+        [cmd, 1, n, payload @ ..] if *cmd == cmd_id && *n != 0 => payload.get(..usize::from(*n)),
         _ => None,
     }
 }
 
+fn pa_query_cmd(handle: &mut HidHandle, batch: &Batch, cmd_id: u8) -> Option<u8> {
+    // 不发送 E1 唤醒或切换远程模式。需要切换才能响应的固件本轮无读数。
+    handle.write_read_until(
+        batch,
+        &build_pa_query(cmd_id),
+        Duration::from_millis(450),
+        |r| parse_pa_reply(r, cmd_id)?.first().copied(),
+    )
+}
+
+fn query_blackshark_2023(
+    receiver: &UsbReceiver,
+    activity: &mut ActivityTracker,
+    batch: &Batch,
+) -> Option<Vec<UsbReading>> {
+    let mut channels = receiver.collections.iter().filter(|c| {
+        (c.vid, c.pid) == (RAZER_VID, receiver.pid)
+            && matches!(c.usage_page, 0xFF00 | 0xFF14)
+            && (c.input_len, c.output_len) == (PA_REPORT_LEN, PA_REPORT_LEN)
+            && c.supports_pair(PA_REPORT_ID, PA_REPORT_ID)
+    });
+    let Some(col) = channels.next() else {
+        // 0557 在进入此分支前已试过 Feature。
+        return if receiver.pid == 0x0557 {
+            None
+        } else {
+            query_openrazer(receiver, activity, batch)
+        };
+    };
+    if channels.next().is_some() {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    let level =
+        pa_query_cmd(&mut handle, batch, PA_CMD_BATTERY).filter(|v| (1..=100).contains(v))?;
+    let charging = pa_query_cmd(&mut handle, batch, PA_CMD_CHARGING)
+        .filter(|v| *v <= 1)
+        .map(|v| v == 1);
+    Some(vec![single_device_reading(
+        receiver,
+        "Razer BlackShark V2 Pro (2023)",
+        Kind::Headphones,
+        Some(level),
+        charging,
+    )])
+}
+
 // ============================================================================
-// 4. Barracuda Pro (2.4 GHz) — `1532:053A` (Report 0x01 `"PA"` / `"PI"`)
+// 4. Barracuda Pro / X (2.4 GHz) — `1532:053A` / `0552` (Report 0x01 `"PA"` / `"PI"`)
 // ============================================================================
 
 const BARRACUDA_PRO_REPORT_ID: u8 = 0x01;
@@ -1981,373 +1910,288 @@ fn build_barracuda_pro_query(cmd_id: u8) -> [u8; BARRACUDA_PRO_REPORT_LEN] {
     b
 }
 
-fn build_barracuda_pro_remote(on: bool) -> [u8; BARRACUDA_PRO_REPORT_LEN] {
-    let mut b = [0u8; BARRACUDA_PRO_REPORT_LEN];
-    b[0] = BARRACUDA_PRO_REPORT_ID;
-    b[1] = 0x80;
-    b[2] = 0x07;
-    b[3] = b'P';
-    b[4] = b'A';
-    b[5] = 0x0E;
-    b[6] = 0x08;
-    b[7] = PA_TYPE_REMOTE;
-    b[8] = PA_CMD_REMOTE;
-    b[9] = u8::from(on);
-    b
-}
-
 fn parse_barracuda_pro_reply(data: &[u8], cmd_id: u8) -> Option<&[u8]> {
-    if data.len() > BARRACUDA_PRO_REPLY_CMD_OFF + 3
-        && data[0] == BARRACUDA_PRO_REPORT_ID
-        && data[3] == b'P'
-        && data[4] == b'I'
-        && data[BARRACUDA_PRO_REPLY_CMD_OFF] == cmd_id
-        && matches!(data[BARRACUDA_PRO_REPLY_CMD_OFF + 1], 0x01 | 0x02)
+    if data.len() != BARRACUDA_PRO_REPORT_LEN
+        || !data.starts_with(&[BARRACUDA_PRO_REPORT_ID, 0x80])
+        || &data[3..5] != b"PI"
+        || !matches!(cmd_id, PA_CMD_BATTERY | PA_CMD_CHARGING)
     {
-        let n = usize::from(data[BARRACUDA_PRO_REPLY_CMD_OFF + 2]);
-        if (1..=32).contains(&n) {
-            let start = BARRACUDA_PRO_REPLY_CMD_OFF + 3;
-            let end = (start + n).min(data.len());
-            return Some(&data[start..end]);
-        }
+        return None;
     }
-    let unprefixed = BARRACUDA_PRO_REPLY_CMD_OFF - 1;
-    if data.first() != Some(&BARRACUDA_PRO_REPORT_ID)
-        && data.len() > unprefixed + 3
-        && data[2] == b'P'
-        && data[3] == b'I'
-        && data[unprefixed] == cmd_id
-        && matches!(data[unprefixed + 1], 0x01 | 0x02)
-    {
-        let n = usize::from(data[unprefixed + 2]);
-        if (1..=32).contains(&n) {
-            let start = unprefixed + 3;
-            let end = (start + n).min(data.len());
-            return Some(&data[start..end]);
-        }
+    match &data[BARRACUDA_PRO_REPLY_CMD_OFF..] {
+        [cmd, 1 | 2, n @ 1..=32, payload @ ..] if *cmd == cmd_id => payload.get(..usize::from(*n)),
+        _ => None,
     }
-    None
 }
 
 fn barracuda_pro_query_cmd(handle: &mut HidHandle, batch: &Batch, cmd_id: u8) -> Option<u8> {
     let req = build_barracuda_pro_query(cmd_id);
-    for _ in 0..4 {
-        handle.drain_inputs(batch, 8);
-        if !handle.write(batch, &req, Duration::from_millis(200)) {
-            return None;
-        }
-        for _ in 0..6 {
-            let Some(data) =
-                handle.read_hidapi(batch, BARRACUDA_PRO_REPORT_LEN, Duration::from_millis(150))
-            else {
-                continue;
-            };
-            if let Some(payload) = parse_barracuda_pro_reply(&data, cmd_id)
-                && let Some(&first) = payload.first()
-            {
-                return Some(first);
-            }
-        }
-    }
-    None
+    handle.drain_inputs(batch, 8);
+    handle.write_read_until(batch, &req, Duration::from_millis(900), |raw| {
+        parse_barracuda_pro_reply(raw, cmd_id)?.first().copied()
+    })
 }
 
 fn query_barracuda_pro(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = receiver.collections.iter().find(|c| {
-        c.usage_page == 0xFF00
-            && c.input_len >= BARRACUDA_PRO_REPORT_LEN
-            && c.output_len >= BARRACUDA_PRO_REPORT_LEN
-            && c.supports_pair(BARRACUDA_PRO_REPORT_ID, BARRACUDA_PRO_REPORT_ID)
+    let is_x = receiver.pid == 0x0552;
+    let col = unique_razer_collection(receiver, |c| {
+        c.usage_page == 0xFF00 && (!is_x || c.usage == 0)
     })?;
+    if (is_x && col.interface != Some(3))
+        || (col.input_len, col.output_len) != (BARRACUDA_PRO_REPORT_LEN, BARRACUDA_PRO_REPORT_LEN)
+        || !col.supports_pair(BARRACUDA_PRO_REPORT_ID, BARRACUDA_PRO_REPORT_ID)
+    {
+        return None;
+    }
+    // 仅在当前模式直接查询。固件不响应就跳过，不进入应用模式或切换远程模式。
     let mut handle = col.open_read_write()?;
-
-    let remote_on = build_barracuda_pro_remote(true);
-    let mut woke = false;
-    for attempt in 0..3usize {
-        handle.drain_inputs(batch, 8);
-        if handle.write(batch, &remote_on, Duration::from_millis(200)) {
-            woke = true;
-            break;
-        }
-        if !batch.sleep(Duration::from_millis(150 * (attempt as u64 + 1))) {
-            return None;
-        }
-    }
-    if !woke || !batch.sleep(Duration::from_millis(50)) {
-        return None;
-    }
-
-    let bat = barracuda_pro_query_cmd(&mut handle, batch, PA_CMD_BATTERY);
-    let Some(level) = bat.filter(|&v| v <= 100) else {
-        handle.drain_inputs(batch, 8);
-        let _ = handle.write(
-            batch,
-            &build_barracuda_pro_remote(false),
-            Duration::from_millis(200),
-        );
-        return None;
-    };
-
-    let chg = barracuda_pro_query_cmd(&mut handle, batch, PA_CMD_CHARGING);
-    handle.drain_inputs(batch, 8);
-    let _ = handle.write(
-        batch,
-        &build_barracuda_pro_remote(false),
-        Duration::from_millis(200),
-    );
+    let level = barracuda_pro_query_cmd(&mut handle, batch, PA_CMD_BATTERY)
+        .filter(|v| (1..=100).contains(v))?;
+    let charging = barracuda_pro_query_cmd(&mut handle, batch, PA_CMD_CHARGING)
+        .filter(|v| *v <= 1)
+        .map(|v| v == 1);
 
     Some(vec![single_device_reading(
         receiver,
-        "Razer Barracuda Pro (2.4 GHz)",
+        if is_x {
+            "Razer Barracuda X (2.4 GHz)"
+        } else {
+            "Razer Barracuda Pro (2.4 GHz)"
+        },
         Kind::Headphones,
         Some(level),
-        Some(chg.is_some_and(|v| v != 0)),
+        charging,
     )])
 }
 
 // ============================================================================
-// 5. Barracuda X (2022) — `1532:0552` (Macronix-bridged Airoha RACE Protocol)
+// 5. Kraken V3 Pro (`1532:052C`) USB CDC
 // ============================================================================
 
-const RACE_REPORT_ID: u8 = 0x01;
-const RACE_REPORT_SIZE: usize = 64;
-const RACE_HEADER_LEN: usize = 10;
-const RACE_GROUP_REMOTE: u8 = 0x0E;
-const RACE_GROUP_BATTERY: u8 = 0x06;
-const RACE_BODY_REMOTE_ON: [u8; 3] = [0x02, 0xE1, 0x01];
-const RACE_BODY_LOCAL_ON: [u8; 3] = [0x02, 0xE1, 0x00];
-const RACE_BODY_GET_BATTERY: [u8; 3] = [0x01, 0x00, 0x31];
-const RACE_MV_MIN: u16 = 2500;
-const RACE_MV_MAX: u16 = 4500;
-const RACE_CHARGE_JITTER_MV: u16 = 12;
-const RACE_CHARGE_VOLTAGE_MV: u16 = 4180;
-const BARRACUDA_X_CURVE: [u16; 11] = [
-    3300, 3680, 3750, 3790, 3830, 3870, 3910, 3960, 4020, 4080, 4150,
-];
+const COMPORT: GUID = GUID::from_u128(0x86e0d1e0_8089_11d0_9ce4_08003e301f73);
+const KRAKEN_REQUEST: [u8; 28] = {
+    let mut frame = [0; 28];
+    frame
+        .first_chunk_mut::<7>()
+        .unwrap()
+        .copy_from_slice(&[1, 0xF3, 0xFF, 0x18, 2, 0x20, 0x24]);
+    frame
+};
 
-#[derive(Default)]
-struct BarracudaXState {
-    seq: u8,
-}
-
-impl BarracudaXState {
-    fn next_seq(&mut self) -> u8 {
-        self.seq = (self.seq % 127) + 1;
-        self.seq
-    }
-}
-
-fn build_race_wrapped(report_id: u8, group: u8, seq: u8, body: &[u8]) -> Vec<u8> {
-    let race_len = 4 + body.len();
-    let mut out = Vec::with_capacity(3 + race_len);
-    out.push(report_id);
-    out.push(0x80);
-    out.push(race_len as u8);
-    out.push(b'P');
-    out.push(b'A');
-    out.push(group);
-    out.push(seq);
-    out.extend_from_slice(body);
-    out
-}
-
-fn find_race_frame(
-    report: &[u8],
-    offset: usize,
-    length: usize,
-    group: u8,
-    seq: u8,
-) -> Option<&[u8]> {
-    let end = offset.saturating_add(length).min(report.len());
-    let mut pos = offset;
-    while pos + RACE_HEADER_LEN <= end {
-        if report[pos] != b'P' || report[pos + 1] != b'I' {
-            return None;
-        }
-        let payload_len = usize::from(u16::from_le_bytes([report[pos + 8], report[pos + 9]]));
-        let frame_end = pos.checked_add(RACE_HEADER_LEN)?.checked_add(payload_len)?;
-        if frame_end > end {
-            return None;
-        }
-        let payload = &report[pos + RACE_HEADER_LEN..frame_end];
-        if payload.len() >= 2 && payload[0] == group && payload[1] == (0x80 | seq) {
-            return Some(payload);
-        }
-        pos = frame_end;
-    }
-    None
-}
-
-fn parse_race_report(report: &[u8], group: u8, seq: u8) -> Option<&[u8]> {
-    if report.is_empty() {
-        return None;
-    }
-    if report[0] == RACE_REPORT_ID {
-        if report.len() < 3 || report[1] != 0x80 {
-            return None;
-        }
-        find_race_frame(report, 3, usize::from(report[2]), group, seq)
-    } else {
-        find_race_frame(report, 0, report.len(), group, seq)
-    }
-}
-
-fn race_battery_mv(payload: &[u8]) -> Option<u16> {
-    if payload.len() < 5 || payload[0] != RACE_GROUP_BATTERY || payload[2] != 0x00 {
-        return None;
-    }
-    let mv = u16::from_le_bytes([payload[3], payload[4]]);
-    (RACE_MV_MIN..=RACE_MV_MAX).contains(&mv).then_some(mv)
-}
-
-fn barracuda_x_mv_to_percent(mv: u16) -> u8 {
-    if mv <= BARRACUDA_X_CURVE[0] {
-        return 0;
-    }
-    for (idx, pair) in BARRACUDA_X_CURVE.windows(2).enumerate() {
-        if mv < pair[1] {
-            let low = u32::from(pair[0]);
-            let high = u32::from(pair[1]);
-            let pct = (idx as u32 * 10) + ((u32::from(mv) - low) * 10 / (high - low));
-            return pct.min(100) as u8;
-        }
-    }
-    100
-}
-
-fn barracuda_x_is_charging(samples: &[u16]) -> bool {
-    let (Some(&min_mv), Some(&max_mv)) = (samples.iter().min(), samples.iter().max()) else {
+fn kraken_instance(id: &str, child: bool) -> bool {
+    let upper = id.to_ascii_uppercase();
+    let Some((hw, instance)) = upper
+        .strip_prefix("USB\\")
+        .and_then(|name| name.split_once('\\'))
+    else {
         return false;
     };
-    max_mv - min_mv >= RACE_CHARGE_JITTER_MV || min_mv >= RACE_CHARGE_VOLTAGE_MV
-}
-
-fn race_enter_app_mode(handle: &mut HidHandle, batch: &Batch) -> bool {
-    if !handle.write(batch, &[RACE_REPORT_ID, 0x40], Duration::from_millis(300)) {
+    if instance.is_empty()
+        || instance.contains('\\')
+        || instance.bytes().any(|b| !b.is_ascii_graphic())
+    {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(800);
-    while Instant::now() < deadline {
-        let Some(r) = handle.read_hidapi(batch, RACE_REPORT_SIZE, Duration::from_millis(200))
-        else {
-            continue;
-        };
-        if r.len() >= 2 && r[0] == RACE_REPORT_ID && r[1] == 0x40 {
-            return r.len() >= 4 && r[2] == 0x01 && r[3] == 0x01;
-        }
+    if child {
+        hw.strip_prefix("VID_1532&PID_052C&MI_")
+            .is_some_and(|mi| mi.len() == 2 && mi.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else {
+        hw == "VID_1532&PID_052C"
     }
-    false
 }
 
-fn race_exchange(
-    handle: &mut HidHandle,
-    state: &mut BarracudaXState,
-    batch: &Batch,
-    group: u8,
-    body: &[u8],
-) -> Option<Vec<u8>> {
-    let seq = state.next_seq();
-    let frame = build_race_wrapped(RACE_REPORT_ID, group, seq, body);
-    if !handle.write(batch, &frame, Duration::from_millis(300)) {
+fn kraken_port(instance: &str, batch: &Batch) -> Option<String> {
+    if !kraken_instance(instance, false) {
         return None;
     }
-    let deadline = Instant::now() + Duration::from_millis(800);
-    while Instant::now() < deadline {
-        let Some(r) = handle.read_hidapi(batch, RACE_REPORT_SIZE, Duration::from_millis(200))
-        else {
-            continue;
+    // 只枚举指定 USB 根及其直接子接口的现存 COMPORT，直接打开接口路径，避免 COM 号复用。
+    let root = locate_devnode(instance)?;
+    let mut node = root;
+    let mut port = None;
+    for _ in 0..=256 {
+        batch.remaining()?;
+        let mut id = [0u16; MAX_DEVICE_ID_LEN as usize];
+        // SAFETY: id 满足 CM 要求的设备实例缓冲区大小。
+        if unsafe { CM_Get_Device_IDW(node, &mut id, 0) } != CR_SUCCESS {
+            return None;
+        }
+        let name = String::from_utf16(&id[..id.iter().position(|&c| c == 0)?]).ok()?;
+        if node == root && !name.eq_ignore_ascii_case(instance) {
+            return None;
+        }
+        if kraken_instance(&name, node != root) {
+            let mut paths = [0u16; 2048];
+            // SAFETY: 使用上面核对过的、以 NUL 结尾的实例 ID。列表过大或设备消失时放弃。
+            if unsafe {
+                CM_Get_Device_Interface_ListW(
+                    &COMPORT,
+                    PCWSTR(id.as_ptr()),
+                    &mut paths,
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                )
+            } != CR_SUCCESS
+            {
+                return None;
+            }
+            for path in paths.split(|&c| c == 0).take_while(|p| !p.is_empty()) {
+                if port.is_some() {
+                    return None;
+                }
+                port = Some(String::from_utf16(path).ok()?);
+            }
+        }
+        // SAFETY: 只沿系统返回的直接子节点和同级节点移动，遇到枚举错误不能假定端口唯一。
+        let current = node;
+        let next = unsafe {
+            if current == root {
+                CM_Get_Child(&mut node, root, 0)
+            } else {
+                CM_Get_Sibling(&mut node, current, 0)
+            }
         };
-        if let Some(payload) = parse_race_report(&r, group, seq) {
-            return Some(payload.to_vec());
+        match next {
+            CR_NO_SUCH_DEVNODE => return port,
+            CR_SUCCESS => (),
+            _ => return None,
         }
     }
     None
 }
 
-fn query_barracuda_x(
-    receiver: &UsbReceiver,
-    activity: &mut ActivityTracker,
-    batch: &Batch,
-) -> Option<Vec<UsbReading>> {
-    let mut vendor: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            c.usage_page == 0xFF00
-                && c.input_len > 0
-                && c.output_len > 0
-                && c.supports_pair(RACE_REPORT_ID, RACE_REPORT_ID)
-        })
-        .collect();
-    if vendor.is_empty() {
-        return None;
-    }
-    vendor.sort_by_key(|c| {
-        u8::from(!(c.input_len == RACE_REPORT_SIZE && c.output_len == RACE_REPORT_SIZE))
-    });
+// CDC 串口读写必须等到完成或取消后再释放缓冲区。
+enum RazerIo<'a> {
+    Read(&'a mut [u8]),
+    SerialQuery,
+}
 
-    let mut handle = vendor[0].open_read_write()?;
-    if !race_enter_app_mode(&mut handle, batch) {
-        return None;
-    }
-
-    let state_key = format!("{}#razer_barracuda_x", receiver.instance);
-    let state = activity.state_mut::<BarracudaXState>(&state_key);
-
-    // Always restore local mode once remote mode has been sent, even if ACK or sampling fails.
-    let remote_ack = race_exchange(
-        &mut handle,
-        state,
-        batch,
-        RACE_GROUP_REMOTE,
-        &RACE_BODY_REMOTE_ON,
-    );
-    let mut samples = Vec::with_capacity(4);
-    if remote_ack
-        .as_deref()
-        .is_some_and(|p| p.len() >= 3 && p[2] == 0x00)
-    {
-        let sample_count = if batch
-            .remaining()
-            .is_some_and(|rem| rem >= Duration::from_millis(1800))
-        {
-            4
-        } else {
-            1
-        };
-        for idx in 0..sample_count {
-            if idx > 0 && !batch.sleep(Duration::from_millis(180)) {
-                break;
-            }
-            if let Some(reply) = race_exchange(
-                &mut handle,
-                state,
-                batch,
-                RACE_GROUP_BATTERY,
-                &RACE_BODY_GET_BATTERY,
-            ) && let Some(mv) = race_battery_mv(&reply)
+fn razer_io(file: &File, batch: &Batch, deadline: Instant, op: RazerIo<'_>) -> Option<usize> {
+    let ms = batch
+        .remaining()?
+        .min(deadline.checked_duration_since(Instant::now())?)
+        .as_millis() as u32;
+    let handle = HANDLE(file.as_raw_handle());
+    let event = Event::new().ok()?;
+    let mut ov = OVERLAPPED {
+        hEvent: event.handle(),
+        ..Default::default()
+    };
+    // SAFETY: 独立的 OVERLAPPED 和事件，文件及缓冲区在请求终结前均有效。
+    let submitted = unsafe {
+        match op {
+            RazerIo::Read(buf) => ReadFile(handle, Some(buf), None, Some(&mut ov)),
+            RazerIo::SerialQuery => WriteFile(handle, Some(&KRAKEN_REQUEST), None, Some(&mut ov)),
+        }
+    };
+    let mut count = 0;
+    if let Err(e) = submitted {
+        if e.code() != HRESULT::from_win32(ERROR_IO_PENDING.0) {
+            return None;
+        }
+        // SAFETY: 取消后回收内核请求，避免内核继续访问栈上的 OVERLAPPED。
+        unsafe {
+            if WaitForMultipleObjects(&[batch.stop.handle(), event.handle()], false, ms).0
+                != WAIT_OBJECT_0.0 + 1
             {
-                samples.push(mv);
+                let _ = CancelIoEx(handle, Some(&ov));
+                let _ = GetOverlappedResult(handle, &ov, &mut count, true);
+                return None;
             }
         }
     }
+    // SAFETY: 请求已完成，使用提交时的同一文件和 OVERLAPPED。
+    unsafe { GetOverlappedResult(handle, &ov, &mut count, true) }.ok()?;
+    Some(count as usize)
+}
 
-    if !batch.stopped() {
-        let _ = race_exchange(
-            &mut handle,
-            state,
-            batch,
-            RACE_GROUP_REMOTE,
-            &RACE_BODY_LOCAL_ON,
-        );
+fn read_kraken_reply(mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> Option<(u8, bool)> {
+    // CDC 是字节流，帧头也可能横跨两次读取；遇到离线答复立即结束。
+    let mut buf = [0; 512];
+    let mut used = 0;
+    for _ in 0..64 {
+        used += read(&mut buf[used..])?;
+        if let Some(frame) = buf
+            .get(..used)?
+            .windows(31)
+            .find(|r| r.starts_with(&[4, 0x0E, 0x1C, 1, 0xF3, 0xFF, 0, 2, 0x20, 0x24]))
+        {
+            return (1..=100)
+                .contains(&frame[13])
+                .then_some((frame[13], frame[10] & 4 != 0));
+        }
+        if used == buf.len() {
+            break;
+        }
     }
+    None
+}
 
-    let &min_mv = samples.iter().min()?;
-    let level = barracuda_x_mv_to_percent(min_mv);
-    let charging = barracuda_x_is_charging(&samples);
+fn query_kraken_v3_pro(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    if [
+        "RazerAppEngine.exe",
+        "Razer Synapse 3.exe",
+        "Razer Synapse Service.exe",
+    ]
+    .into_iter()
+    .any(process_running)
+    {
+        return None;
+    }
+    let path = kraken_port(&receiver.instance, batch)?;
+    batch.remaining()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OVERLAPPED.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut saved = DCB {
+        DCBlength: size_of::<DCB>() as u32,
+        ..Default::default()
+    };
+    let mut old_timeouts = COMMTIMEOUTS::default();
+    // SAFETY: 仅操作独占打开的 CDC 句柄。二进制 9600 8N1，不打开流控。
+    unsafe {
+        GetCommState(handle, &mut saved).ok()?;
+        GetCommTimeouts(handle, &mut old_timeouts).ok()?;
+        let dcb = DCB {
+            BaudRate: 9600,
+            ByteSize: 8,
+            Parity: NOPARITY,
+            StopBits: ONESTOPBIT,
+            _bitfield: 1,
+            ..saved
+        };
+        SetCommState(handle, &dcb).ok()?;
+    }
+    let timeouts = COMMTIMEOUTS {
+        ReadIntervalTimeout: u32::MAX,
+        ReadTotalTimeoutMultiplier: u32::MAX,
+        ReadTotalTimeoutConstant: 80,
+        WriteTotalTimeoutConstant: 250,
+        ..Default::default()
+    };
+    // SAFETY: 只清理独占句柄的旧输入；包括取消、超时在内的所有返回路径都先恢复串口参数。
+    let ready = unsafe {
+        SetCommTimeouts(handle, &timeouts).and_then(|_| PurgeComm(handle, PURGE_RXCLEAR))
+    };
+    let result = ready.ok().and_then(|_| {
+        let deadline = Instant::now() + Duration::from_millis(700);
+        if razer_io(&file, batch, deadline, RazerIo::SerialQuery)? != KRAKEN_REQUEST.len() {
+            return None;
+        }
+        read_kraken_reply(|buf| razer_io(&file, batch, deadline, RazerIo::Read(buf)))
+    });
+    // SAFETY: 文件仍由本函数独占，异步读写已全部结束。
+    unsafe {
+        let _ = SetCommTimeouts(handle, &old_timeouts);
+        let _ = SetCommState(handle, &saved);
+    }
+    let (level, charging) = result?;
     Some(vec![single_device_reading(
         receiver,
-        "Razer Barracuda X (2022)",
+        "Razer Kraken V3 Pro",
         Kind::Headphones,
         Some(level),
         Some(charging),
@@ -2439,6 +2283,58 @@ fn mtk_query_cmd(
         };
         if let Some(val) = parse_mtk_reply(&r, seq, domain, cmd) {
             return Some(val);
+        }
+    }
+    None
+}
+
+fn hyperspeed_level(raw: &[u8], seq: u8) -> Option<u8> {
+    if raw.len() != MTK_REPORT_LEN
+        || !raw.starts_with(&[MTK_REPORT_ID, 2])
+        || !(1..=48).contains(&raw[12])
+        || raw[6] != 4 + raw[12]
+    {
+        return None;
+    }
+    parse_mtk_reply(raw, seq, 0x80, MTK_CMD_BATTERY).filter(|v| (1..=100).contains(v))
+}
+
+fn query_blackshark_hyperspeed(
+    receiver: &UsbReceiver,
+    activity: &mut ActivityTracker,
+    batch: &Batch,
+) -> Option<Vec<UsbReading>> {
+    let col = unique_razer_collection(receiver, |c| {
+        (c.usage_page, c.usage) == (MTK_USAGE_PAGE, MTK_USAGE)
+    })?;
+    if col.interface != Some(3)
+        || col.product != "Razer BlackShark V2 HS 2.4"
+        || (col.input_len, col.output_len) != (MTK_REPORT_LEN, MTK_REPORT_LEN)
+        || !col.supports_pair(MTK_REPORT_ID, MTK_REPORT_ID)
+    {
+        return None;
+    }
+    // 0565 通过独立的控制传输发送，先打开输入句柄以免丢失快速应答。只查 21，不推断充电。
+    let mut reader = col.open_read_only()?;
+    let mut output = col.open_write_only()?;
+    let seq = activity
+        .state_mut::<MtkSeqState>(&format!("{}#razer_mtk", receiver.instance))
+        .next_seq();
+    let request = build_mtk_frame(seq, 0x80, MTK_CMD_BATTERY);
+    if !output.set_output_report(batch, &request, Duration::from_millis(300)) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    for _ in 0..8 {
+        let raw = reader.read_raw(batch, deadline.checked_duration_since(Instant::now())?)?;
+        if let Some(level) = hyperspeed_level(&raw, seq) {
+            return Some(vec![single_device_reading(
+                receiver,
+                "Razer BlackShark V2 HyperSpeed",
+                Kind::Headphones,
+                Some(level),
+                None,
+            )]);
         }
     }
     None
@@ -2848,7 +2744,7 @@ mod tests {
                 .all(|pair| pair[0].pid < pair[1].pid),
             "KNOWN_OPENRAZER must stay strictly sorted by PID"
         );
-        assert_eq!(KNOWN_OPENRAZER.len(), 90);
+        assert_eq!(KNOWN_OPENRAZER.len(), 92);
 
         for pid in [
             0x00B3, 0x00B8, 0x00C0, 0x00C1, 0x00DA, 0x00DB, 0x00DE, 0x00DF, 0x00E0,
@@ -2892,7 +2788,11 @@ mod tests {
         let basilisk_v4 = lookup_known_openrazer(0x00E3).unwrap();
         assert_eq!(basilisk_v4.name, "Razer Basilisk V4 Pro");
         assert_eq!(basilisk_v4.tx_id, 0x1F);
-        assert!(basilisk_v4.multi_device);
+        assert!(!basilisk_v4.multi_device);
+        let reclusa = lookup_known_openrazer(0x02F5).unwrap();
+        assert_eq!((reclusa.kind, reclusa.tx_id), (Kind::Keyboard, 0x9F));
+        assert_eq!(preferred_keyboard_interface(0x02F5), Some(3));
+        assert_eq!(lookup_known_openrazer(0x00F0).unwrap().tx_id, 0x1F);
 
         let ds_tkl = lookup_known_openrazer(0x0296).unwrap();
         assert_eq!(ds_tkl.name, "Razer DeathStalker V2 Pro TKL");
@@ -2914,7 +2814,9 @@ mod tests {
         // Skipped / non-wireless filtering
         assert!(!maybe_wireless_openrazer(0x052E, "blackshark", None));
         assert!(!maybe_wireless_openrazer(0x0536, "barracuda x", None));
-        assert!(!maybe_wireless_openrazer(0x0550, "barracuda x", None));
+        for pid in [0x0550, 0x0574, 0x0A55, 0x101B] {
+            assert!(!maybe_wireless_openrazer(pid, "wireless receiver", None));
+        }
         assert!(!maybe_wireless_openrazer(0x057D, "blackshark v3 x", None));
         assert!(!maybe_wireless_openrazer(0x026B, "razer huntsman v2", None));
         assert!(maybe_wireless_openrazer(
@@ -3131,6 +3033,58 @@ mod tests {
     }
 
     #[test]
+    fn fixed_power_channels_reject_wrong_tid_or_unproven_payload() {
+        let mut reply = [0; OPENRAZER_PAYLOAD_LEN];
+        reply[1] = 0x1F;
+        reply[5..10].copy_from_slice(&[2, 7, 0x80, 0, 153]);
+        reply[88] = xor_u8(&reply[2..88]);
+        for pid in [0x00E2, 0x00E3, 0x00E5, 0x00E6, 0x00F0, 0x02F5] {
+            let known = lookup_known_openrazer(pid).unwrap();
+            assert!(!known.multi_device);
+            assert!(fixed_openrazer_pid(pid));
+            reply[1] = known.tx_id;
+            assert!(valid_power_reply(pid, known.tx_id, &reply));
+            assert!(!valid_power_reply(pid, 0x3F, &reply));
+            reply[5] = 1;
+            assert!(!valid_power_reply(pid, known.tx_id, &reply));
+            reply[5] = 2;
+        }
+        reply[1] = 0x1F;
+        reply[88] ^= 1;
+        assert!(!valid_power_reply(0x00E3, 0x1F, &reply));
+        assert!(!fixed_openrazer_pid(0x00DF));
+    }
+
+    #[test]
+    fn nari_requires_fresh_voltage_and_suppresses_charging_placeholder() {
+        let mut reply = [0; 64];
+        reply[..9].copy_from_slice(&BS2020_REPLY_PREFIX);
+        reply[11] = 1;
+        reply[14] = 43;
+        assert_eq!(parse_bs2020_reply(&reply), Some(Bs2020Parsed::Offline));
+        reply[12..14].copy_from_slice(&3810u16.to_be_bytes());
+        assert_eq!(
+            parse_bs2020_reply(&reply),
+            Some(Bs2020Parsed::Online {
+                battery: Some(43),
+                charging: Some(false)
+            })
+        );
+        reply[11] = 9;
+        assert_eq!(
+            parse_bs2020_reply(&reply),
+            Some(Bs2020Parsed::Online {
+                battery: None,
+                charging: Some(true)
+            })
+        );
+        reply[11] = 2;
+        reply[14] = 0;
+        assert_eq!(parse_bs2020_reply(&reply), None);
+        assert_eq!(parse_bs2020_reply(&reply[..63]), None);
+    }
+
+    #[test]
     fn blackshark_2020_parses_real_hardware_fixtures_and_rejects_stale_header() {
         let req = build_bs2020_request();
         assert_eq!(
@@ -3197,12 +3151,6 @@ mod tests {
         assert_eq!(pa_q[9], 0x03);
         assert_eq!(pa_q[10], 0x21);
 
-        let pa_rem = build_pa_remote(true);
-        assert_eq!(pa_rem[2], 0x07);
-        assert_eq!(pa_rem[7], 0x0E);
-        assert_eq!(pa_rem[10], 0xE1);
-        assert_eq!(pa_rem[11], 0x01);
-
         let mut pa_reply = [0u8; 64];
         pa_reply[0] = 0x02;
         pa_reply[12] = 0x21; // cmd echo
@@ -3210,7 +3158,11 @@ mod tests {
         pa_reply[14] = 0x01; // len
         pa_reply[15] = 78; // 78%
         assert_eq!(parse_pa_reply(&pa_reply, 0x21), Some(&[78][..]));
-        assert_eq!(parse_pa_reply(&pa_reply[1..], 0x21), Some(&[78][..]));
+        assert_eq!(parse_pa_reply(&pa_reply[1..], 0x21), None);
+        pa_reply[14] = 0;
+        assert_eq!(parse_pa_reply(&pa_reply, 0x21), None);
+        pa_reply[14] = 50;
+        assert_eq!(parse_pa_reply(&pa_reply, 0x21), None);
         assert_eq!(parse_pa_reply(&pa_q, 0x21), None);
 
         // Barracuda Pro (0x053A) Report ID 0x01 PA / PI (2-byte earlier header, cmd echo at 13)
@@ -3229,10 +3181,13 @@ mod tests {
         bp_reply[15] = 0x01;
         bp_reply[16] = 63;
         assert_eq!(parse_barracuda_pro_reply(&bp_reply, 0x21), Some(&[63][..]));
-        assert_eq!(
-            parse_barracuda_pro_reply(&bp_reply[1..], 0x21),
-            Some(&[63][..])
-        );
+        assert_eq!(parse_barracuda_pro_reply(&bp_reply[1..], 0x21), None);
+        bp_reply[13] = 0x20;
+        assert_eq!(parse_barracuda_pro_reply(&bp_reply, 0x21), None);
+        bp_reply[13..17].copy_from_slice(&[0x2A, 1, 1, 0]);
+        assert_eq!(parse_barracuda_pro_reply(&bp_reply, 0x2A), Some(&[0][..]));
+        bp_reply[15] = 0;
+        assert_eq!(parse_barracuda_pro_reply(&bp_reply, 0x2A), None);
         assert_eq!(parse_barracuda_pro_reply(&bp_q, 0x21), None);
     }
 
@@ -3283,35 +3238,82 @@ mod tests {
     }
 
     #[test]
-    fn barracuda_x_airoha_race_framing_and_li_ion_curve() {
-        let req = build_race_wrapped(0x01, 0x06, 0x05, &RACE_BODY_GET_BATTERY);
-        assert_eq!(
-            req,
-            vec![0x01, 0x80, 0x07, b'P', b'A', 0x06, 0x05, 0x01, 0x00, 0x31]
-        );
+    fn kraken_ports_are_scoped_to_native_usb_and_exact_interface_ids() {
+        let root = r"USB\VID_1532&PID_052C\7&DEAD&0";
+        let child = r"usb\vid_1532&pid_052c&mi_04\8&abc";
+        assert!(kraken_instance(root, false));
+        assert!(kraken_instance(child, true));
+        assert!(!kraken_instance(root, true));
+        assert!(!kraken_instance(child, false));
+        for id in [
+            r"USB\VID_1532&PID_052C0\7",
+            r"USB\VID_1532&PID_052C\A\B",
+            r"USB\VID_1532&PID_052C&MI_8X\ABC",
+            r"HID\VID_1532&PID_052C\A",
+            r"USB\VID_1532&PID_052C\",
+        ] {
+            assert!(!kraken_instance(id, false));
+            assert!(!kraken_instance(id, true));
+        }
+    }
 
-        // Reply with 3975 mV (0x0F87 LE = [0x87, 0x0F]) for group 0x06, seq 0x05 (0x85)
-        let mut report = [0u8; 64];
-        let race_frame: [u8; 15] = [
-            b'P', b'I', 0x05, 0x5B, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, // 10B header, len=5
-            0x06, 0x85, 0x00, 0x87, 0x0F, // group=06, 0x80|seq=85, status=00, 3975 mV
-        ];
-        report[0] = 0x01;
-        report[1] = 0x80;
-        report[2] = race_frame.len() as u8;
-        report[3..3 + race_frame.len()].copy_from_slice(&race_frame);
+    #[test]
+    fn kraken_stream_handles_split_signature_and_stops_at_offline_reply() {
+        assert_eq!(KRAKEN_REQUEST[..7], [1, 0xF3, 0xFF, 24, 2, 32, 36]);
+        assert_eq!(KRAKEN_REQUEST[7..], [0; 21]);
+        let parse = |bytes: &[u8]| {
+            let mut parts = bytes.chunks(7);
+            read_kraken_reply(|out| {
+                let part = parts.next()?;
+                out[..part.len()].copy_from_slice(part);
+                Some(part.len())
+            })
+        };
+        let mut data = [0; 34];
+        data[3..13].copy_from_slice(&[4, 14, 28, 1, 0xF3, 0xFF, 0, 2, 32, 36]);
+        data[13] = 0x84;
+        data[16] = 67;
+        assert_eq!(parse(&data), Some((67, true)));
+        assert_eq!(parse(&data[..33]), None);
+        data[13] = 0x80;
+        assert_eq!(parse(&data), Some((67, false)));
+        let online = data;
+        data[16] = 0;
+        assert_eq!(parse(&[data, online].concat()), None);
+        data[16] = 101;
+        assert_eq!(parse(&data), None);
+        data[16] = 68;
+        data[9] = 1;
+        assert_eq!(parse(&data), None);
+    }
 
-        let payload = parse_race_report(&report, 0x06, 0x05).unwrap();
-        assert_eq!(race_battery_mv(payload), Some(3975));
-        assert_eq!(barracuda_x_mv_to_percent(3300), 0);
-        assert_eq!(barracuda_x_mv_to_percent(3960), 70);
-        assert_eq!(barracuda_x_mv_to_percent(3975), 72);
-        assert_eq!(barracuda_x_mv_to_percent(4150), 100);
-        assert_eq!(barracuda_x_mv_to_percent(4200), 100);
-
-        assert!(!barracuda_x_is_charging(&[3972, 3975, 3974, 3973]));
-        assert!(barracuda_x_is_charging(&[3970, 3985, 3972, 3990]));
-        assert!(barracuda_x_is_charging(&[4182, 4183, 4182]));
+    #[test]
+    fn hyperspeed_0565_checks_count_sequence_checksum_and_level() {
+        let mut r = build_mtk_frame(27, 0x80, MTK_CMD_BATTERY);
+        r[1] = 2;
+        r[6] = 5;
+        r[8] = 0x80;
+        r[11..14].copy_from_slice(&[1, 1, 73]);
+        r[62] = xor_u8(&r[1..62]);
+        assert_eq!(hyperspeed_level(&r, 27), Some(73));
+        assert_eq!(hyperspeed_level(&r, 26), None);
+        assert_eq!(hyperspeed_level(&r[..63], 27), None);
+        r[62] ^= 4;
+        assert_eq!(hyperspeed_level(&r, 27), None);
+        for (offset, value) in [
+            (0, 3),
+            (1, 0),
+            (6, 4),
+            (10, 0x2A),
+            (12, 0xFF),
+            (13, 0),
+            (13, 110),
+        ] {
+            let mut bad = r;
+            bad[offset] = value;
+            bad[62] = xor_u8(&bad[..62]);
+            assert_eq!(hyperspeed_level(&bad, 27), None);
+        }
     }
 
     #[test]

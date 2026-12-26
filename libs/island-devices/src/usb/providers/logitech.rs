@@ -6,10 +6,10 @@
 //!   features `0x0000` (`IRoot`), `0x0003` (`DeviceInfo`), `0x0005` (`DeviceTypeAndName`),
 //!   `0x1004` (`UnifiedBattery`), `0x1000` (`BatteryUnifiedLevelStatus`),
 //!   `0x1001` (`BatteryVoltage`), `0x1F20` (`ADCMeasurement`), and HID++ 1.0 registers `0x0D`/`0x07`.
-//! - Logitech Centurion bridge (`046D:0AF7` G PRO X 2 LIGHTSPEED, `0xFFA0:0x0001`, report `0x51`).
+//! - Logitech Centurion bridge (G PRO X 2, G522, PRO X 3) and F2 (G735, ASTRO A30).
 //! - Logitech G435 LIGHTSPEED Realtek PA bridge (`046D:0ACB`, `0xFFC0`, feature `0x06`, 15-min cache).
 //! - Logitech G325 LIGHTSPEED (`046D:0B21`, `0xFFA0:0x0001`, report `0x50`/`0x23`).
-//! - Astro A50 Gen 5 base station (`046D:0B1C`, `0xFF32:0x0074`, report `0x02`/`0x0C`).
+//! - Astro A50 Gen 4 / Gen 5 base stations (`0xFF32:0x0074`, report `0x02`).
 
 use std::time::{Duration, Instant};
 
@@ -21,18 +21,20 @@ use crate::{
         UsbReading, UsbReceiver,
         activity::ActivityTracker,
         catalog,
-        io::{Collection, HidHandle},
+        io::{Collection, HidHandle, bluetooth_hid_path},
     },
 };
 
 const LOGITECH_VID: u16 = 0x046D;
+const ASTRO_VID: u16 = 0x9886;
 
 // Dedicated non-HID++ Logitech / Astro wireless headset PIDs under VID 0x046D.
 const PID_G435_RTK: u16 = 0x0ACB;
 const PID_PRO_X2_CENTURION: u16 = 0x0AF7;
 const PID_ASTRO_A50_GEN5: u16 = 0x0B1C;
 const PID_G325: u16 = 0x0B21;
-const PID_PRO_X3_HELD: u16 = 0x0B45;
+const PID_G522: u16 = 0x0B18;
+const PID_PRO_X3: u16 = 0x0B45;
 
 // HID++ report IDs & lengths.
 const HIDPP_SHORT_ID: u8 = 0x10;
@@ -112,7 +114,7 @@ const HEADSET_CURVE: &[(u16, u8)] = &[
 ];
 
 pub(crate) fn supports_vid(vid: u16) -> bool {
-    vid == LOGITECH_VID
+    matches!(vid, LOGITECH_VID | ASTRO_VID)
 }
 
 pub(crate) fn query(
@@ -120,19 +122,29 @@ pub(crate) fn query(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    if receiver.vid != LOGITECH_VID {
-        return None;
-    }
     batch.remaining()?;
-
-    match receiver.pid {
-        PID_ASTRO_A50_GEN5 => query_astro_a50_gen5(receiver, batch),
-        PID_PRO_X2_CENTURION => query_centurion(receiver, activity, batch),
-        PID_G435_RTK => query_g435_rtk(receiver, activity, batch),
-        PID_G325 => query_g325(receiver, batch),
-        PID_PRO_X3_HELD => None,
-        _ => query_hidpp(receiver, activity, batch),
+    match (receiver.vid, receiver.pid) {
+        (ASTRO_VID, 0x002C) => query_astro_a50_gen4(receiver, batch),
+        (ASTRO_VID, 0x0062) => query_f2(receiver, batch, "ASTRO A30"),
+        (LOGITECH_VID, 0x0AD8) => query_f2(receiver, batch, "Logitech G735"),
+        (LOGITECH_VID, PID_ASTRO_A50_GEN5) => query_astro_a50_gen5(receiver, batch),
+        (LOGITECH_VID, PID_PRO_X2_CENTURION | PID_G522 | PID_PRO_X3) => {
+            query_centurion(receiver, activity, batch)
+        }
+        (LOGITECH_VID, PID_G435_RTK) => query_g435_rtk(receiver, activity, batch),
+        (LOGITECH_VID, PID_G325) => query_g325(receiver, batch),
+        (LOGITECH_VID, _) => query_hidpp(receiver, activity, batch),
+        _ => None,
     }
+}
+
+// 同一物理设备有多个同用途集合时，不能靠报告长度猜测通信通道。
+fn unique_collection(receiver: &UsbReceiver, page: u16, usage: u16) -> Option<&Collection> {
+    let mut cols = receiver.collections.iter().filter(|c| {
+        (c.vid, c.pid) == (receiver.vid, receiver.pid) && (c.usage_page, c.usage) == (page, usage)
+    });
+    let col = cols.next()?;
+    cols.next().is_none().then_some(col)
 }
 
 // ============================================================================
@@ -167,12 +179,15 @@ fn is_multi_slot_receiver_pid(pid: u16) -> bool {
             | 0xC547 // Lightspeed
             | 0xC548 // Bolt
             | 0xC54D // Lightspeed
-            | 0xC54F // PRO X3 SUPERSTRIKE LIGHTSPEED
     )
 }
 
-fn is_pro_x3_hidpp_pid(pid: u16) -> bool {
-    matches!(pid, 0xC54F | 0xC0A9)
+fn hidpp20_slot(pid: u16) -> Option<u8> {
+    match pid {
+        0xC54F => Some(1), // SUPERSTRIKE 接收器只转发槽 1。
+        0xC0A9 | 0xB000..=0xBFFF => Some(0xFF),
+        _ => None,
+    }
 }
 
 fn headset_model_name(pid: u16) -> Option<&'static str> {
@@ -319,8 +334,18 @@ fn parse_hidpp_feature_battery(
     }
     match feature_id {
         F_UNIFIED_BATTERY => {
-            let charging = parse_hidpp_charging_status(params[2]);
-            if unified_has_soc {
+            // 1004 的 4 是充电故障；已充满还须确认 USB 或 POWERPLAY 正在供电。
+            let charging = match params[2] {
+                0 | 4 => Some(false),
+                1 | 2 => Some(true),
+                3 => {
+                    let full =
+                        params[0] == 100 || (!unified_has_soc && params[0] == 0 && params[1] == 8);
+                    Some(full && matches!(params.get(3), Some(1 | 2)))
+                }
+                _ => None,
+            };
+            if unified_has_soc && params[..3] != [0, 0, 0] {
                 if params[0] <= 100 {
                     return Some(ParsedBattery {
                         battery: Some(params[0]),
@@ -356,12 +381,6 @@ fn parse_hidpp_feature_battery(
                     charging,
                     approximate: false,
                 })
-            } else if params[0] == 0 && params[2] == 3 {
-                Some(ParsedBattery {
-                    battery: Some(100),
-                    charging: Some(false),
-                    approximate: false,
-                })
             } else {
                 None
             }
@@ -377,7 +396,7 @@ fn parse_hidpp_feature_battery(
             }
             let charge_complete = feature_id == F_BATTERY_VOLTAGE
                 && (params[2] & 0x80) != 0
-                && (params[2] & 0x03) == 1;
+                && (params[2] & 0x07) == 1;
             if charge_complete {
                 return Some(ParsedBattery {
                     battery: Some(100),
@@ -386,7 +405,7 @@ fn parse_hidpp_feature_battery(
                 });
             }
             let on_charger = if feature_id == F_BATTERY_VOLTAGE {
-                (params[2] & 0x80) != 0
+                (params[2] & 0x80) != 0 && (params[2] & 0x07) != 2
             } else {
                 (params[2] & 0x02) != 0
             };
@@ -484,9 +503,11 @@ struct HidppCollections<'a> {
 }
 
 fn select_hidpp_collections(receiver: &UsbReceiver) -> Option<HidppCollections<'_>> {
-    // 1. Standard 0xFF00 HID++ collections win on all receivers and cabled devices.
+    // 直连和透传只使用已确认的 FF43 通道，不能回退到通用 FF00 探测。
     let is_ff00_long = |c: &Collection, usage: u16| {
-        c.usage_page == 0xFF00
+        hidpp20_slot(receiver.pid).is_none()
+            && (c.vid, c.pid) == (receiver.vid, receiver.pid)
+            && c.usage_page == 0xFF00
             && c.usage == usage
             && (HIDPP_LONG_LEN..=64).contains(&c.input_len)
             && (HIDPP_LONG_LEN..=64).contains(&c.output_len)
@@ -509,6 +530,7 @@ fn select_hidpp_collections(receiver: &UsbReceiver) -> Option<HidppCollections<'
             .iter()
             .filter(|c| {
                 c.path != long_col.path
+                    && (c.vid, c.pid) == (receiver.vid, receiver.pid)
                     && c.usage_page == 0xFF00
                     && c.usage == 0x0001
                     && (HIDPP_SHORT_LEN..=64).contains(&c.input_len)
@@ -524,29 +546,41 @@ fn select_hidpp_collections(receiver: &UsbReceiver) -> Option<HidppCollections<'
         });
     }
 
-    // 2. PRO X3 SUPERSTRIKE LIGHTSPEED fallback (0xFF43:0x0301 / 0x0302).
-    if is_pro_x3_hidpp_pid(receiver.pid)
-        && let Some(long_col) = receiver.collections.iter().find(|c| {
-            c.usage_page == 0xFF43
-                && c.usage == 0x0302
-                && (HIDPP_LONG_LEN..=64).contains(&c.input_len)
-                && (HIDPP_LONG_LEN..=64).contains(&c.output_len)
-                && c.supports_pair(HIDPP_LONG_ID, HIDPP_LONG_ID)
-        })
-    {
-        let short_col = receiver.collections.iter().find(|c| {
-            c.path != long_col.path
-                && c.usage_page == 0xFF43
-                && c.usage == 0x0301
-                && (HIDPP_SHORT_LEN..=64).contains(&c.input_len)
-                && c.supports_input(HIDPP_SHORT_ID)
-        });
-        let has_ff00_short = short_col.is_some() || long_col.supports_input(HIDPP_SHORT_ID);
+    // 蓝牙直连和 SUPERSTRIKE 透传均仅支持 HID++ 2.0；短报文集合只用于接收。
+    if hidpp20_slot(receiver.pid).is_some() {
+        let bluetooth = (0xB000..=0xBFFF).contains(&receiver.pid);
+        let long_col =
+            unique_collection(receiver, 0xFF43, if bluetooth { 0x0202 } else { 0x0302 })?;
+        if bluetooth_hid_path(&long_col.path) != bluetooth
+            || (long_col.input_len, long_col.output_len) != (HIDPP_LONG_LEN, HIDPP_LONG_LEN)
+            || long_col.unique_input_id() != Some(HIDPP_LONG_ID)
+            || long_col.unique_output_id() != Some(HIDPP_LONG_ID)
+        {
+            return None;
+        }
+        let short_col = if !bluetooth
+            && receiver
+                .collections
+                .iter()
+                .any(|c| (c.usage_page, c.usage) == (0xFF43, 0x0301))
+        {
+            let c = unique_collection(receiver, 0xFF43, 0x0301)?;
+            if bluetooth_hid_path(&c.path)
+                || (c.input_len, c.output_len) != (HIDPP_SHORT_LEN, HIDPP_SHORT_LEN)
+                || c.unique_input_id() != Some(HIDPP_SHORT_ID)
+                || c.unique_output_id() != Some(HIDPP_SHORT_ID)
+            {
+                return None;
+            }
+            Some(c)
+        } else {
+            None
+        };
         return Some(HidppCollections {
             long_col,
             short_col,
             alt_col: None,
-            has_ff00_short,
+            has_ff00_short: false,
         });
     }
 
@@ -616,7 +650,8 @@ impl HidppChannel {
 
         let mut short_writable = false;
         let short = cols.short_col.and_then(|sc| {
-            let can_write = (HIDPP_SHORT_LEN..=64).contains(&sc.output_len)
+            let can_write = cols.has_ff00_short
+                && (HIDPP_SHORT_LEN..=64).contains(&sc.output_len)
                 && sc.supports_output(HIDPP_SHORT_ID);
             if can_write && let Some(h) = sc.open_read_write() {
                 short_writable = true;
@@ -634,7 +669,8 @@ impl HidppChannel {
             Some(h)
         });
 
-        let long_supports_short_out = cols.long_col.supports_output(HIDPP_SHORT_ID);
+        let long_supports_short_out =
+            cols.has_ff00_short && cols.long_col.supports_output(HIDPP_SHORT_ID);
 
         Some(Self {
             long,
@@ -1286,6 +1322,9 @@ fn poll_hidpp_slot(
 }
 
 fn read_hidpp10_registers(ch: &mut HidppChannel, batch: &Batch, slot: u8) -> Option<ParsedBattery> {
+    if !ch.has_ff00_short {
+        return None;
+    }
     for reg in [REG_BATTERY_CHARGE, REG_BATTERY_STATUS] {
         if let Some(params) = ch.read_register(batch, slot, reg, ACTIVE_REQ_TIMEOUT)
             && let Some(parsed) = parse_hidpp10_register_battery(reg, &params)
@@ -1306,8 +1345,10 @@ fn query_hidpp(
     let state = activity.state_mut::<HidppReceiverState>(&state_key);
     let mut channel = HidppChannel::open(&cols, state.swid_cursor)?;
 
-    let is_multi_receiver =
-        is_multi_slot_receiver_pid(receiver.pid) || receiver.product_lower().contains("receiver");
+    let fixed_slot = hidpp20_slot(receiver.pid);
+    let is_multi_receiver = fixed_slot.is_none()
+        && (is_multi_slot_receiver_pid(receiver.pid)
+            || receiver.product_lower().contains("receiver"));
     let is_headset = headset_model_name(receiver.pid).is_some();
 
     let mut live_slots = [false; 7];
@@ -1350,7 +1391,11 @@ fn query_hidpp(
     } else {
         // Direct USB-cabled peripherals and wireless headsets answer on slot 0xFF;
         // unlisted single-device 2.4G receivers without "receiver" in product string answer on 0x01.
-        let candidates: &[u8] = if is_headset { &[0xFF] } else { &[0xFF, 0x01] };
+        let candidates: &[u8] = match fixed_slot {
+            Some(ref slot) => std::slice::from_ref(slot),
+            None if is_headset => &[0xFF],
+            None => &[0xFF, 0x01],
+        };
         for &slot in candidates {
             if batch.remaining().is_none() {
                 break;
@@ -1374,13 +1419,15 @@ fn query_hidpp(
 }
 
 // ============================================================================
-// 2. Logitech Centurion Bridge Protocol (G PRO X 2 LIGHTSPEED 046D:0AF7)
+// 2. Logitech Centurion Bridge Protocol (G PRO X 2 / G522 / PRO X 3)
 // ============================================================================
 
 const CENTURION_NAME: &str = "Logitech G PRO X 2 LIGHTSPEED";
 const CENTURION_USAGE_PAGE: u16 = 0xFFA0;
 const CENTURION_USAGE: u16 = 0x0001;
 const CENTURION_REPORT_ID: u8 = 0x51;
+const CENTURION_51: &[u8] = &[CENTURION_REPORT_ID];
+const CENTURION_50: &[u8] = &[0x50, 0x23];
 const CENTURION_FRAME_LEN: usize = 64;
 const CENTURION_SWID: u8 = 0x01;
 const CENTURION_BRIDGE_SEND: u8 = 0x10;
@@ -1406,17 +1453,17 @@ enum CenturionError {
     Timeout,
 }
 
-fn centurion_frame(payload: &[u8], flags: u8) -> [u8; CENTURION_FRAME_LEN] {
+fn centurion_frame(prefix: &[u8], payload: &[u8]) -> [u8; CENTURION_FRAME_LEN] {
     let mut out = [0u8; CENTURION_FRAME_LEN];
-    let len = payload.len().min(CENTURION_FRAME_LEN - 3);
-    out[0] = CENTURION_REPORT_ID;
-    out[1] = (len + 1) as u8;
-    out[2] = flags;
-    out[3..3 + len].copy_from_slice(&payload[..len]);
+    let start = prefix.len() + 2;
+    out[..prefix.len()].copy_from_slice(prefix);
+    out[prefix.len()] = (payload.len() + 1) as u8;
+    out[start..start + payload.len()].copy_from_slice(payload);
     out
 }
 
 fn centurion_direct_frame(
+    prefix: &[u8],
     feature_idx: u8,
     function: u8,
     params: &[u8],
@@ -1425,10 +1472,11 @@ fn centurion_direct_frame(
     payload.push(feature_idx);
     payload.push((function & 0xF0) | CENTURION_SWID);
     payload.extend_from_slice(params);
-    centurion_frame(&payload, 0)
+    centurion_frame(prefix, &payload)
 }
 
 fn centurion_bridge_frame(
+    prefix: &[u8],
     bridge_idx: u8,
     sub_idx: u8,
     function: u8,
@@ -1444,28 +1492,28 @@ fn centurion_bridge_frame(
     payload.push(sub_idx);
     payload.push((function & 0xF0) | CENTURION_SWID);
     payload.extend_from_slice(params);
-    centurion_frame(&payload, 0)
+    centurion_frame(prefix, &payload)
 }
 
-fn centurion_payload(raw: &[u8]) -> Option<&[u8]> {
-    if raw.len() < 4 || raw[0] != CENTURION_REPORT_ID {
+fn centurion_payload<'a>(raw: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if prefix == CENTURION_50 && raw.len() != CENTURION_FRAME_LEN {
         return None;
     }
-    let n = usize::from(raw[1]);
-    if n <= 1 || n + 2 > raw.len() {
-        return None;
-    }
-    Some(&raw[3..2 + n])
+    let frame = raw.strip_prefix(prefix)?;
+    let n = usize::from(*frame.first()?);
+    // 长度包含一字节 flags，不包含长度字段本身。
+    frame.get(2..=n).filter(|p| !p.is_empty())
 }
 
-fn parse_centurion_battery(data: &[u8]) -> Option<(u8, Option<bool>)> {
+fn parse_centurion_battery(data: &[u8], state_3_charges: bool) -> Option<(u8, Option<bool>)> {
     let &level = data.first()?;
-    if level > 100 {
+    if !(1..=100).contains(&level) {
         return None;
     }
     let charging = data.get(2).and_then(|&st| match st {
         0 => Some(false),
-        1..=3 => Some(true),
+        1 | 2 => Some(true),
+        3 if state_3_charges => Some(true),
         _ => None,
     });
     Some((level, charging))
@@ -1476,7 +1524,7 @@ fn parse_centurion_legacy(raw: &[u8]) -> Option<(u8, Option<bool>)> {
         && raw[0] == CENTURION_REPORT_ID
         && raw[1] == 0x0B
         && raw[8] == 0x04
-        && raw[10] <= 100
+        && (1..=100).contains(&raw[10])
     {
         Some((raw[10], Some(raw[12] == 0x02)))
     } else {
@@ -1487,12 +1535,13 @@ fn parse_centurion_legacy(raw: &[u8]) -> Option<(u8, Option<bool>)> {
 fn centurion_direct(
     handle: &mut HidHandle,
     batch: &Batch,
+    prefix: &[u8],
     feature_idx: u8,
     function: u8,
     params: &[u8],
 ) -> Result<Vec<u8>, CenturionError> {
     let fn_sw = (function & 0xF0) | CENTURION_SWID;
-    let req = centurion_direct_frame(feature_idx, function, params);
+    let req = centurion_direct_frame(prefix, feature_idx, function, params);
     if !handle.write(batch, &req, WRITE_TIMEOUT) {
         return Err(CenturionError::Timeout);
     }
@@ -1510,7 +1559,7 @@ fn centurion_direct(
         else {
             continue;
         };
-        let Some(p) = centurion_payload(&raw) else {
+        let Some(p) = centurion_payload(&raw, prefix) else {
             continue;
         };
         if p.len() < 2 {
@@ -1525,16 +1574,40 @@ fn centurion_direct(
     }
 }
 
+fn bridge_response(
+    p: &[u8],
+    bridge: u8,
+    sub: u8,
+    fn_sw: u8,
+    is_50: bool,
+) -> Result<Option<&[u8]>, CenturionError> {
+    // 50 23 的断链通知可能插在发送确认与耳机应答之间，必须丢弃本轮的后续缓存。
+    if is_50 && p.starts_with(&[bridge, 0, 0, 0]) {
+        return Err(CenturionError::Offline);
+    }
+    if p.len() < 7 || !p.starts_with(&[bridge, CENTURION_BRIDGE_SEND]) || p[4] != 0 {
+        return Ok(None);
+    }
+    if is_50 && usize::from(u16::from_be_bytes([p[2] & 0x0F, p[3]])) != p.len() - 4 {
+        return Ok(None);
+    }
+    if p[5] == 0xFF && p[6] == sub {
+        return Err(CenturionError::Rejected);
+    }
+    Ok(p[5..].strip_prefix(&[sub, fn_sw]))
+}
+
 fn centurion_bridge(
     handle: &mut HidHandle,
     batch: &Batch,
+    prefix: &[u8],
     bridge_idx: u8,
     sub_idx: u8,
     function: u8,
     params: &[u8],
 ) -> Result<Vec<u8>, CenturionError> {
     let fn_sw = (function & 0xF0) | CENTURION_SWID;
-    let req = centurion_bridge_frame(bridge_idx, sub_idx, function, params);
+    let req = centurion_bridge_frame(prefix, bridge_idx, sub_idx, function, params);
     if !handle.write(batch, &req, WRITE_TIMEOUT) {
         return Err(CenturionError::Timeout);
     }
@@ -1553,24 +1626,16 @@ fn centurion_bridge(
         else {
             continue;
         };
-        let Some(p) = centurion_payload(&raw) else {
+        let Some(p) = centurion_payload(&raw, prefix) else {
             continue;
         };
-        if p.len() < 2 || p[0] != bridge_idx || (p[1] >> 4) != (CENTURION_BRIDGE_SEND >> 4) {
-            continue;
-        }
-        if (p[1] & 0x0F) == CENTURION_SWID {
+        if p.starts_with(&[bridge_idx, CENTURION_BRIDGE_SEND | CENTURION_SWID]) {
             acked = true;
             continue;
         }
-        if (p[1] & 0x0F) != 0 || p.len() < 7 || p[4] != 0x00 {
-            continue;
-        }
-        if p[5] == 0xFF && p[6] == sub_idx {
-            return Err(CenturionError::Rejected);
-        }
-        if p[5] == sub_idx && p[6] == fn_sw {
-            return Ok(p[7..].to_vec());
+        if let Some(data) = bridge_response(p, bridge_idx, sub_idx, fn_sw, prefix == CENTURION_50)?
+        {
+            return Ok(data.to_vec());
         }
     }
     if acked {
@@ -1580,25 +1645,54 @@ fn centurion_bridge(
     }
 }
 
+fn feature_number(data: &[u8]) -> Result<u8, CenturionError> {
+    data.first()
+        .copied()
+        .filter(|n| (1..=0xFE).contains(n))
+        .ok_or(CenturionError::Rejected)
+}
+
 fn centurion_discover(
     handle: &mut HidHandle,
     batch: &Batch,
+    prefix: &[u8],
 ) -> Result<(u8, Option<u8>), CenturionError> {
+    // 50 23 设备直接按 ID 向 Root 查询两层索引，禁止套用 51 的固定旧版命令。
+    if prefix == CENTURION_50 {
+        let bridge = feature_number(&centurion_direct(
+            handle,
+            batch,
+            prefix,
+            CENTURION_FEAT_ROOT,
+            0,
+            &CENTURION_FEAT_BRIDGE.to_be_bytes(),
+        )?)?;
+        let battery = feature_number(&centurion_bridge(
+            handle,
+            batch,
+            prefix,
+            bridge,
+            CENTURION_FEAT_ROOT,
+            0,
+            &CENTURION_FEAT_BATTERY.to_be_bytes(),
+        )?)?;
+        return Ok((bridge, Some(battery)));
+    }
     let fs_id = [
         (CENTURION_FEAT_SET >> 8) as u8,
         (CENTURION_FEAT_SET & 0xFF) as u8,
     ];
-    let fs = centurion_direct(handle, batch, CENTURION_FEAT_ROOT, 0x00, &fs_id)?;
+    let fs = centurion_direct(handle, batch, prefix, CENTURION_FEAT_ROOT, 0x00, &fs_id)?;
     let fs_idx = *fs
         .first()
         .filter(|&&idx| idx != 0)
         .ok_or(CenturionError::Rejected)?;
 
-    let count_reply = centurion_direct(handle, batch, fs_idx, 0x00, &[])?;
+    let count_reply = centurion_direct(handle, batch, prefix, fs_idx, 0x00, &[])?;
     let count = (*count_reply.first().ok_or(CenturionError::Rejected)?).min(64);
     let mut bridge_idx = None;
     for n in 0..count {
-        let d = centurion_direct(handle, batch, fs_idx, 0x10, &[n])?;
+        let d = centurion_direct(handle, batch, prefix, fs_idx, 0x10, &[n])?;
         if d.len() >= 3 && u16::from_be_bytes([d[1], d[2]]) == CENTURION_FEAT_BRIDGE {
             bridge_idx = Some(n);
             break;
@@ -1606,17 +1700,25 @@ fn centurion_discover(
     }
     let bridge_idx = bridge_idx.ok_or(CenturionError::Rejected)?;
 
-    let sfs = centurion_bridge(handle, batch, bridge_idx, CENTURION_FEAT_ROOT, 0x00, &fs_id)?;
+    let sfs = centurion_bridge(
+        handle,
+        batch,
+        prefix,
+        bridge_idx,
+        CENTURION_FEAT_ROOT,
+        0x00,
+        &fs_id,
+    )?;
     let sfs_idx = *sfs
         .first()
         .filter(|&&idx| idx != 0)
         .ok_or(CenturionError::Rejected)?;
-    let sub_count_reply = centurion_bridge(handle, batch, bridge_idx, sfs_idx, 0x00, &[])?;
+    let sub_count_reply = centurion_bridge(handle, batch, prefix, bridge_idx, sfs_idx, 0x00, &[])?;
     let sub_count = (*sub_count_reply.first().ok_or(CenturionError::Rejected)?).min(64);
 
     let mut battery_idx = None;
     for n in 0..sub_count {
-        let d = centurion_bridge(handle, batch, bridge_idx, sfs_idx, 0x10, &[n])?;
+        let d = centurion_bridge(handle, batch, prefix, bridge_idx, sfs_idx, 0x10, &[n])?;
         if d.len() >= 3 && u16::from_be_bytes([d[1], d[2]]) == CENTURION_FEAT_BATTERY {
             battery_idx = Some(n);
             break;
@@ -1664,16 +1766,20 @@ fn query_centurion(
     activity: &mut ActivityTracker,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    let col = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            (c.usage_page, c.usage) == (CENTURION_USAGE_PAGE, CENTURION_USAGE)
-                && c.input_len == CENTURION_FRAME_LEN
-                && c.output_len == CENTURION_FRAME_LEN
-                && c.supports_pair(CENTURION_REPORT_ID, CENTURION_REPORT_ID)
-        })
-        .min_by_key(|c| u8::from(c.interface != Some(3)))?;
+    let (prefix, name) = match receiver.pid {
+        PID_G522 => (CENTURION_50, "Logitech G522 LIGHTSPEED"),
+        PID_PRO_X3 => (CENTURION_50, "Logitech G PRO X 3 LIGHTSPEED"),
+        _ => (CENTURION_51, CENTURION_NAME),
+    };
+    let col = unique_collection(receiver, CENTURION_USAGE_PAGE, CENTURION_USAGE)?;
+    if (receiver.pid == PID_PRO_X3 && col.interface != Some(3))
+        || (col.input_len, col.output_len) != (CENTURION_FRAME_LEN, CENTURION_FRAME_LEN)
+        || !col.supports_pair(prefix[0], prefix[0])
+        || prefix == CENTURION_50
+            && (col.unique_input_id() != Some(0x50) || col.unique_output_id() != Some(0x50))
+    {
+        return None;
+    }
 
     let state_key = format!("{}#centurion", receiver.instance);
     let state = activity.state_mut::<CenturionState>(&state_key);
@@ -1687,7 +1793,7 @@ fn query_centurion(
 
     let (bridge_idx, battery_idx) = match state.discovered {
         Some(known) => known,
-        None => match centurion_discover(&mut handle, batch) {
+        None => match centurion_discover(&mut handle, batch, prefix) {
             Ok(found) => {
                 state.discovered = Some(found);
                 found
@@ -1697,21 +1803,90 @@ fn query_centurion(
     };
 
     let result = if let Some(bat_idx) = battery_idx {
-        match centurion_bridge(&mut handle, batch, bridge_idx, bat_idx, 0x00, &[]) {
-            Ok(data) => parse_centurion_battery(&data),
+        match centurion_bridge(&mut handle, batch, prefix, bridge_idx, bat_idx, 0x00, &[]) {
+            Ok(data) => parse_centurion_battery(&data, receiver.pid != PID_PRO_X3),
             Err(CenturionError::Offline) => None,
             Err(CenturionError::Rejected | CenturionError::Timeout) => {
                 state.discovered = None;
                 None
             }
         }
-    } else {
+    } else if prefix == CENTURION_51 {
         centurion_read_legacy(&mut handle, batch)
+    } else {
+        None
     };
 
     let (level, charging) = result?;
     Some(vec![UsbReading::named(
-        CENTURION_NAME,
+        name,
+        Kind::Headphones,
+        level,
+        charging,
+    )])
+}
+
+// G735 / A30 在 F2 的 16 字节包头之后封装 HID++，无设备槽位字节。
+const F2_HEADER: [u8; 16] = [
+    0xF2, 1, 5, 0x1E, 0xFA, 0x82, 0x40, 0xCE, 0, 0, 0, 0x20, 0, 0, 0, 0,
+];
+const F2_SWID: u8 = 0x0B;
+
+fn f2_request(index: u8) -> [u8; 20] {
+    let mut req = [0; 20];
+    req[..16].copy_from_slice(&F2_HEADER);
+    req[16] = index;
+    req[17] = F2_SWID;
+    if index == 0 {
+        req[18..].copy_from_slice(&CENTURION_FEAT_BATTERY.to_be_bytes());
+    }
+    req
+}
+
+fn f2_reply(raw: &[u8], index: u8) -> Option<HidppReply<'_>> {
+    if !(24..=512).contains(&raw.len()) || !raw.starts_with(&[0xF2, 0]) {
+        return None;
+    }
+    match &raw[16..] {
+        [idx, F2_SWID, data @ ..] if *idx == index => Some(HidppReply::Payload(data)),
+        [0xFF, idx, F2_SWID, code, ..] if *idx == index => Some(HidppReply::Error(*code)),
+        _ => None,
+    }
+}
+
+fn query_f2(receiver: &UsbReceiver, batch: &Batch, name: &str) -> Option<Vec<UsbReading>> {
+    let col = unique_collection(receiver, 0xFF03, 1)?;
+    if !(24..=512).contains(&col.input_len)
+        || col.input_len != col.output_len
+        || col.unique_input_id() != Some(0xF2)
+        || col.unique_output_id() != Some(0xF2)
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    let mut ask = |index| {
+        handle.drain_inputs(batch, 16);
+        if !handle.write(batch, &f2_request(index), WRITE_TIMEOUT) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        for _ in 0..64 {
+            let raw = handle.read_raw(batch, deadline.checked_duration_since(Instant::now())?)?;
+            if raw.len() == col.input_len
+                && let Some(reply) = f2_reply(&raw, index)
+            {
+                return match reply {
+                    HidppReply::Payload(data) => Some(data.to_vec()),
+                    HidppReply::Error(_) => None,
+                };
+            }
+        }
+        None
+    };
+    let index = feature_number(&ask(0)?).ok()?;
+    let (level, charging) = parse_centurion_battery(&ask(index)?, false)?;
+    Some(vec![UsbReading::named(
+        name,
         Kind::Headphones,
         level,
         charging,
@@ -2034,6 +2209,53 @@ const ASTRO_HANDLE_BATTERY: u8 = 0x0C;
 const ASTRO_POLL_ATTEMPTS: usize = 8;
 const ASTRO_READ_TIMEOUT: Duration = Duration::from_millis(300);
 
+fn astro_gen4_value(raw: &[u8]) -> Option<u8> {
+    if raw.len() != ASTRO_FRAME_LEN || !raw.starts_with(&[ASTRO_REPORT_ID, 2]) {
+        return None;
+    }
+    Some(raw[3])
+}
+
+fn read_astro_gen4(mut ask: impl FnMut([u8; 2]) -> Option<Vec<u8>>) -> Option<(u8, bool)> {
+    // 四代基站离线时仍能返回旧电量，必须先确认无线链路。
+    if astro_gen4_value(&ask([ASTRO_REPORT_ID, 0x54])?)? & 2 == 0 {
+        return None;
+    }
+    let value = astro_gen4_value(&ask([ASTRO_REPORT_ID, 0x7C])?)?;
+    let level = value & 0x7F;
+    (1..=100)
+        .contains(&level)
+        .then_some((level, value & 0x80 != 0))
+}
+
+fn astro_collection(receiver: &UsbReceiver) -> Option<&Collection> {
+    let col = unique_collection(receiver, ASTRO_USAGE_PAGE, ASTRO_USAGE)?;
+    if (col.input_len, col.output_len) != (ASTRO_FRAME_LEN, ASTRO_FRAME_LEN)
+        || col.unique_input_id() != Some(ASTRO_REPORT_ID)
+        || col.unique_output_id() != Some(ASTRO_REPORT_ID)
+    {
+        return None;
+    }
+    Some(col)
+}
+
+fn query_astro_a50_gen4(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let mut handle = astro_collection(receiver)?.open_read_write()?;
+    let (level, charging) = read_astro_gen4(|req| {
+        // 两个请求的成功响应头相同，不能复用排队的旧帧。
+        if !handle.flush_queue() || !handle.write(batch, &req, WRITE_TIMEOUT) {
+            return None;
+        }
+        handle.read_raw(batch, Duration::from_secs(1))
+    })?;
+    Some(vec![UsbReading::named(
+        "Astro A50 Gen 4",
+        Kind::Headphones,
+        level,
+        Some(charging),
+    )])
+}
+
 fn astro_make_request(cmd: u8, tx_handle: u8, payload: &[u8]) -> [u8; ASTRO_FRAME_LEN] {
     let mut frame = [0u8; ASTRO_FRAME_LEN];
     let copy_len = payload.len().min(ASTRO_FRAME_LEN - 6);
@@ -2048,15 +2270,16 @@ fn astro_make_request(cmd: u8, tx_handle: u8, payload: &[u8]) -> [u8; ASTRO_FRAM
 }
 
 fn parse_astro_reply(raw: &[u8]) -> Option<(u8, Option<bool>)> {
-    if raw.len() <= 6
+    if raw.len() != ASTRO_FRAME_LEN
         || raw[0] != ASTRO_REPORT_ID
         || raw[1] != ASTRO_MARKER
         || raw[4] != ASTRO_CMD_BATTERY
+        || raw[5] != ASTRO_HANDLE_BATTERY
     {
         return None;
     }
     let level = raw[6];
-    if level > 100 {
+    if !(1..=100).contains(&level) {
         return None;
     }
     let charging = raw.get(8).map(|&dock| dock != 0);
@@ -2064,14 +2287,7 @@ fn parse_astro_reply(raw: &[u8]) -> Option<(u8, Option<bool>)> {
 }
 
 fn query_astro_a50_gen5(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = receiver.collections.iter().find(|c| {
-        (c.usage_page, c.usage) == (ASTRO_USAGE_PAGE, ASTRO_USAGE)
-            && c.input_len == ASTRO_FRAME_LEN
-            && c.output_len == ASTRO_FRAME_LEN
-            && c.supports_pair(ASTRO_REPORT_ID, ASTRO_REPORT_ID)
-    })?;
-
-    let mut handle = col.open_read_write()?;
+    let mut handle = astro_collection(receiver)?.open_read_write()?;
     let _ = handle.flush_queue();
     let req = astro_make_request(ASTRO_CMD_BATTERY, ASTRO_HANDLE_BATTERY, &[]);
     if !handle.write(batch, &req, WRITE_TIMEOUT) {
@@ -2105,11 +2321,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supports_only_logitech_vid() {
+    fn supports_logitech_and_astro() {
         assert!(supports_vid(0x046D));
         assert!(!supports_vid(0x1532));
-        assert!(!supports_vid(0x9886));
+        assert!(supports_vid(0x9886));
         assert!(!supports_vid(0x0000));
+        assert_eq!(hidpp20_slot(0xC54F), Some(1));
+        assert_eq!(hidpp20_slot(0xC0A9), Some(0xFF));
+        assert_eq!(hidpp20_slot(0xB01C), Some(0xFF));
+        assert_eq!(hidpp20_slot(0xC548), None);
     }
 
     #[test]
@@ -2208,6 +2428,20 @@ mod tests {
             parse_hidpp_feature_battery(F_UNIFIED_BATTERY, &[0, 0, 0], false, &mut discharge),
             None
         );
+        assert_eq!(
+            parse_hidpp_feature_battery(F_UNIFIED_BATTERY, &[0, 0, 0], true, &mut discharge),
+            None
+        );
+        for (flag, full) in [(1, false), (8, true)] {
+            let sample = parse_hidpp_feature_battery(
+                F_UNIFIED_BATTERY,
+                &[0, flag, 3, 1],
+                false,
+                &mut discharge,
+            )
+            .unwrap();
+            assert_eq!(sample.charging, Some(full));
+        }
         for (flag, expected) in [(8, 90), (4, 50), (2, 20), (1, 5)] {
             assert_eq!(
                 parse_hidpp_feature_battery(
@@ -2218,9 +2452,25 @@ mod tests {
                 ),
                 Some(ParsedBattery {
                     battery: Some(expected),
-                    charging: Some(true),
+                    charging: Some(false),
                     approximate: true,
                 })
+            );
+        }
+        for (level, state, source, charging) in [
+            (100, 3, 1, true),
+            (100, 3, 2, true),
+            (99, 3, 1, false),
+            (100, 3, 0, false),
+            (65, 4, 1, false),
+            (65, 2, 1, true),
+        ] {
+            let data = [level, 8, state, source];
+            assert_eq!(
+                parse_hidpp_feature_battery(F_UNIFIED_BATTERY, &data, true, &mut discharge)
+                    .unwrap()
+                    .charging,
+                Some(charging)
             );
         }
     }
@@ -2246,11 +2496,7 @@ mod tests {
         );
         assert_eq!(
             parse_hidpp_feature_battery(F_BATTERY_STATUS, &[0, 0, 3], false, &mut discharge),
-            Some(ParsedBattery {
-                battery: Some(100),
-                charging: Some(false),
-                approximate: false,
-            })
+            None
         );
         assert_eq!(
             parse_hidpp_feature_battery(F_BATTERY_STATUS, &[0, 0, 0], false, &mut discharge),
@@ -2515,32 +2761,44 @@ mod tests {
 
     #[test]
     fn centurion_frames_and_battery_parsers_match_pro_x2_protocol() {
-        let direct = centurion_direct_frame(0x00, 0x00, &[0x00, 0x01]);
+        let direct = centurion_direct_frame(CENTURION_51, 0x00, 0x00, &[0x00, 0x01]);
         assert_eq!(direct[..7], [0x51, 0x05, 0x00, 0x00, 0x01, 0x00, 0x01]);
         assert_eq!(
-            centurion_payload(&direct),
+            centurion_payload(&direct, CENTURION_51),
             Some(&[0x00, 0x01, 0x00, 0x01][..])
         );
 
-        let bridged = centurion_bridge_frame(0x03, 0x04, 0x00, &[]);
+        let bridged = centurion_bridge_frame(CENTURION_51, 0x03, 0x04, 0x00, &[]);
         assert_eq!(
             bridged[..10],
             [0x51, 0x08, 0x00, 0x03, 0x11, 0x00, 0x03, 0x00, 0x04, 0x01]
         );
-        assert_eq!(centurion_payload(&[0x51, 0x01, 0x00, 0x00]), None);
-        assert_eq!(centurion_payload(&[0x51, 0x40, 0x00, 0x00]), None);
+        assert_eq!(
+            centurion_payload(&[0x51, 0x01, 0x00, 0x00], CENTURION_51),
+            None
+        );
+        assert_eq!(
+            centurion_payload(&[0x51, 0x40, 0x00, 0x00], CENTURION_51),
+            None
+        );
 
         assert_eq!(
-            parse_centurion_battery(&[78, 0, 0]),
+            parse_centurion_battery(&[78, 0, 0], true),
             Some((78, Some(false)))
         );
-        assert_eq!(parse_centurion_battery(&[78, 0, 1]), Some((78, Some(true))));
-        assert_eq!(parse_centurion_battery(&[78, 0, 2]), Some((78, Some(true))));
         assert_eq!(
-            parse_centurion_battery(&[100, 0, 3]),
+            parse_centurion_battery(&[78, 0, 1], true),
+            Some((78, Some(true)))
+        );
+        assert_eq!(
+            parse_centurion_battery(&[78, 0, 2], true),
+            Some((78, Some(true)))
+        );
+        assert_eq!(
+            parse_centurion_battery(&[100, 0, 3], true),
             Some((100, Some(true)))
         );
-        assert_eq!(parse_centurion_battery(&[101, 0, 0]), None);
+        assert_eq!(parse_centurion_battery(&[101, 0, 0], true), None);
 
         let mut legacy = [0u8; 64];
         legacy[..13].copy_from_slice(&[
@@ -2549,6 +2807,94 @@ mod tests {
         assert_eq!(parse_centurion_legacy(&legacy), Some((64, Some(true))));
         legacy[12] = 0x00;
         assert_eq!(parse_centurion_legacy(&legacy), Some((64, Some(false))));
+    }
+
+    #[test]
+    fn centurion_50_routes_and_charge_states_differ_from_51() {
+        let direct =
+            centurion_direct_frame(CENTURION_50, 0, 0, &CENTURION_FEAT_BRIDGE.to_be_bytes());
+        assert_eq!(&direct[..8], &[0x50, 0x23, 5, 0, 0, 1, 0, 3]);
+        let bridge = centurion_bridge_frame(CENTURION_50, 6, 0, 0, &[1, 4]);
+        assert_eq!(
+            centurion_payload(&bridge, CENTURION_50),
+            Some(&[6, 0x11, 0, 5, 0, 0, 1, 1, 4][..])
+        );
+        assert_eq!(centurion_payload(&bridge, CENTURION_51), None);
+        assert_eq!(centurion_payload(&bridge[..12], CENTURION_50), None);
+        assert_eq!(
+            parse_centurion_battery(&[71, 0, 3], false),
+            Some((71, None))
+        );
+        assert_eq!(parse_centurion_battery(&[71], false), Some((71, None)));
+        assert_eq!(parse_centurion_battery(&[0, 0, 1], false), None);
+        assert!(feature_number(&[0]).is_err());
+        assert!(feature_number(&[0xFF]).is_err());
+        assert!(matches!(
+            bridge_response(&[6, 0, 0, 0], 6, 7, 1, true),
+            Err(CenturionError::Offline)
+        ));
+        let mut event = [6, 0x10, 0, 6, 0, 7, 1, 35, 0, 2];
+        assert!(matches!(
+            bridge_response(&event, 6, 7, 1, true),
+            Ok(Some([35, 0, 2]))
+        ));
+        assert!(matches!(bridge_response(&event, 6, 8, 1, true), Ok(None)));
+        event[3] = 7;
+        assert!(matches!(bridge_response(&event, 6, 7, 1, true), Ok(None)));
+    }
+
+    #[test]
+    fn f2_checks_direction_feature_and_software_id() {
+        assert_eq!(&f2_request(0)[16..], &[0, 11, 1, 4]);
+        let mut raw = [0; 271];
+        raw[..20].copy_from_slice(&f2_request(9));
+        assert_eq!(f2_reply(&raw, 9), None);
+        raw[1] = 0;
+        raw[18..21].copy_from_slice(&[66, 0, 2]);
+        let Some(HidppReply::Payload(data)) = f2_reply(&raw, 9) else {
+            panic!()
+        };
+        assert_eq!(parse_centurion_battery(data, false), Some((66, Some(true))));
+        assert_eq!(f2_reply(&raw, 8), None);
+        assert_eq!(f2_reply(&raw[..23], 9), None);
+        raw[17] = 0x0D;
+        assert_eq!(f2_reply(&raw, 9), None);
+        raw[16..20].copy_from_slice(&[0xFF, 9, 11, 7]);
+        assert_eq!(f2_reply(&raw, 9), Some(HidppReply::Error(7)));
+    }
+
+    #[test]
+    fn gen4_requires_live_link_before_battery() {
+        let mut frame = vec![0; 64];
+        frame[..2].copy_from_slice(&[2, 2]);
+        assert_eq!(
+            read_astro_gen4(|req| {
+                assert_eq!(req, [2, 0x54]);
+                Some(frame.clone())
+            }),
+            None
+        );
+        for (value, expected) in [
+            (47, Some((47, false))),
+            (0x80 | 91, Some((91, true))),
+            (128, None),
+            (101, None),
+        ] {
+            assert_eq!(
+                read_astro_gen4(|req| {
+                    frame[3] = match req {
+                        [2, 0x54] => 2,
+                        [2, 0x7C] => value,
+                        _ => panic!(),
+                    };
+                    Some(frame.clone())
+                }),
+                expected
+            );
+        }
+        assert_eq!(astro_gen4_value(&frame[..63]), None);
+        frame[1] = 3;
+        assert_eq!(astro_gen4_value(&frame), None);
     }
 
     #[test]
@@ -2626,6 +2972,13 @@ mod tests {
         assert_eq!(parse_astro_reply(&reply), Some((91, Some(true))));
         reply[8] = 0x00;
         assert_eq!(parse_astro_reply(&reply), Some((91, Some(false))));
+        assert_eq!(parse_astro_reply(&reply[..9]), None);
+        reply[5] = 9;
+        assert_eq!(parse_astro_reply(&reply), None);
+        reply[5] = ASTRO_HANDLE_BATTERY;
+        reply[6] = 0;
+        assert_eq!(parse_astro_reply(&reply), None);
+        reply[6] = 91;
 
         // Unsolicited frame with different command or >100% level is rejected.
         reply[4] = 0x07;

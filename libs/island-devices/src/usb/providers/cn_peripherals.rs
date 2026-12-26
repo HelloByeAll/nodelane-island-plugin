@@ -1,11 +1,12 @@
 //! Domestic / Chinese 2.4G peripheral battery protocols:
 //! Ajazz, Akko/MonsGeek, Angry Miao (AM Infinity), Attack Shark, Aula, Beitong, Dareu,
 //! Darkrim, Darmoshark, 8BitDo, Edifier/Hecate, Eweadn, Flydigi, GameSir, Ganss, Haute42,
-//! Incott, Inphic, IPI, Lofree, Machenike, Moondrop, NuPhy, PMO Wave75, Royal Kludge,
+//! Incott, Inphic, IPI, Lofree, Machenike, Moondrop, PMO Wave75, Royal Kludge,
 //! Royuan, Valkyrie, Xiaomi, and Zornher.
 
 use std::time::{Duration, Instant};
 
+use super::unique_collection;
 use crate::{
     battery::Batch,
     model::Kind,
@@ -32,7 +33,6 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x093A
             | 0x0C45
             | 0x1915
-            | 0x19F5
             | 0x1A2C
             | 0x1D57
             | 0x20BC
@@ -41,7 +41,6 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x25A7
             | 0x260D
             | 0x2717
-            | 0x2D99
             | 0x2DC8
             | 0x2E3C
             | 0x3151
@@ -49,9 +48,7 @@ pub(crate) fn supports_vid(vid: u16) -> bool {
             | 0x3537
             | 0x3554
             | 0x35BB
-            | 0x35D8
             | 0x3654
-            | 0x369B
             | 0x36B0
             | 0x36EB
             | 0x372E
@@ -84,18 +81,16 @@ pub(crate) fn query(
         (0x093A, 0x522C) => query_incott_8k(receiver, batch),
         // Sonix / Huafenda 2.4G keyboard receivers
         (0x0C45, 0xFEF9 | 0xFEFA) => query_eweadn_huafenda(receiver, batch),
-        (0x0C45, 0xFEFC) => query_aula_f87_pro_v2c(receiver, batch),
         (0x0C45, 0xFEFE) => query_shared_0c45_fefe(receiver, batch),
-        // Darmoshark N5
-        (0x1915, 0x0723 | 0x073C) => query_darmoshark(receiver, batch),
-        // NuPhy WH80
-        (0x19F5, 0x8F01) => query_nuphy_wh80(receiver, batch),
+        // Darmoshark / Waizowl
+        (
+            0x1915,
+            0x0723 | 0x0725 | 0x0728 | 0x072D | 0x0734 | 0x073C | 0x073E | 0x073F | 0x0805,
+        ) => query_darmoshark(receiver, batch),
         // AJAZZ AK820 MAX PLUS (passive)
         (0x1A2C, 0x8FFF) => query_ajazz_ak820_max_plus(receiver, batch),
         // Inphic IN10 / IN9 Pro / Delux M900 Pro & Attack Shark X11 / R1 / X3 Max (passive)
-        (0x1D57, 0xFA65) => query_inphic_in10(receiver, batch)
-            .or_else(|| query_inphic_odm(receiver, activity, batch)),
-        (0x1D57, 0xFA60) => query_inphic_odm(receiver, activity, batch),
+        (0x1D57, 0xFA65 | 0xFA60) => query_inphic_odm(receiver, activity, batch),
         // BEITONG KP40D
         (0x20BC, 0x515C) => query_beitong_kp40d(receiver, batch),
         // Machenike L7 Arctic / L7 Mix & AJAZZ AJ179 wired
@@ -108,11 +103,8 @@ pub(crate) fn query(
         (0x260D, 0x1074 | 0x1084) => query_dareu_a950(receiver, batch),
         // Xiaomi Mouse 4 Pro & Xiaomi Gaming Mouse 2
         (0x2717, 0x50FC) => query_xiaomi_mouse_4_pro(receiver, batch),
-        (0x2717, 0x5111) => query_xiaomi_gaming_mouse_2(receiver, batch),
-        // Edifier Halo Space
-        (0x2D99, 0xE049) => query_edifier_halo_space(receiver, batch),
-        // 8BitDo Ultimate 2 XInput dongle & D-Input passive controllers
-        (0x2DC8, 0x310B) => query_eightbitdo_ultimate2(receiver, batch),
+        (0x2717, 0x5110 | 0x5111) => query_xiaomi_gaming_mouse_2(receiver, batch),
+        // 8BitDo D-Input passive controllers
         (0x2DC8, 0x6000 | 0x6100 | 0x6001 | 0x6101 | 0x6003 | 0x6006 | 0x6009 | 0x6012) => {
             query_eightbitdo_dinput(receiver, batch)
         }
@@ -134,19 +126,14 @@ pub(crate) fn query(
         (0x3554, 0xFB4F) => query_ipi_qi_pro(receiver, batch),
         // Edifier HECATE G5 Max
         (0x35BB, 0xA00B) => query_hecate_g5_max(receiver, batch),
-        // Moondrop GM01 Pro
-        (0x35D8, 0x0133) => query_moondrop_gm01(receiver, batch),
         // Darkrim Shadow headset
         (0x3654, 0x6901) => query_darkrim_shadow(receiver, batch),
-        // Machenike L8 Max
-        (0x369B, 0x0044) => query_machenike_l8_max(receiver, batch),
         // PMO Wave 75 (strictly gated on WAVE75-2.4G product string)
         (0x36B0, 0x3002) => query_wave75(receiver, batch),
         // Akko Verge S9 Ultra
         (0x36EB, 0x1087) => query_akko_s9(receiver, batch),
-        // EWEADN S9 Pro (1026 & 103D)
+        // EWEADN S9 Pro (1026)
         (0x372E, 0x1026) => query_eweadn_s9_pro_1026(receiver, batch),
-        (0x372E, 0x103D) => query_eweadn_s9_pro_103d(receiver, batch),
         // Attack Shark R5 Ultra
         (0x373E, 0x0047) => query_attackshark_r5(receiver, batch),
         // Valkyrie VK M5 PRO
@@ -171,18 +158,6 @@ pub(crate) fn query(
 // ---------------------------------------------------------------------------
 // Shared collection & I/O helpers
 // ---------------------------------------------------------------------------
-
-fn unique_collection(
-    receiver: &UsbReceiver,
-    predicate: impl Fn(&Collection) -> bool,
-) -> Option<&Collection> {
-    let mut iter = receiver
-        .collections
-        .iter()
-        .filter(|c| (c.vid, c.pid) == (receiver.vid, receiver.pid) && predicate(c));
-    let first = iter.next()?;
-    iter.next().is_none().then_some(first)
-}
 
 fn drain_bounded(handle: &mut HidHandle, batch: &Batch, max_reports: usize) -> bool {
     if batch.remaining().is_none() {
@@ -317,64 +292,6 @@ fn query_haute_4ds(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> 
 // 2. Inphic IN10 / IN9 Pro / Delux M900 Pro / Attack Shark X11/R1/X3 Max / IN9 NearLink
 // ---------------------------------------------------------------------------
 
-fn parse_in10(report: &[u8]) -> Option<(u8, Option<bool>)> {
-    if report.len() != 5 {
-        return None;
-    }
-    match report {
-        [
-            0x03,
-            0x73 | 0x90 | 0x93 | 0x95 | 0x98 | 0x99,
-            0x40 | 0x41,
-            charge,
-            level @ 0..=100,
-        ] => {
-            let charging = match *charge {
-                1 => Some(false),
-                2 | 3 => Some(true),
-                _ => None,
-            };
-            Some((*level, charging))
-        }
-        _ => None,
-    }
-}
-
-fn query_inphic_in10(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        (c.interface, c.usage_page, c.usage) == (Some(2), 0x000A, 0x0000)
-            && c.input_len == 5
-            && c.supports_input(0x03)
-    })?;
-    let mut handle = col.open_read_only()?;
-    let deadline = Instant::now() + Duration::from_millis(2_200);
-    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        if remaining.is_zero() {
-            break;
-        }
-        let step = remaining.min(Duration::from_millis(300));
-        let Some(reply) = handle.read_raw(batch, step) else {
-            continue;
-        };
-        if let Some((level, charging)) = parse_in10(&reply) {
-            return Some(UsbReading::single(level, charging).with_kind(Kind::Mouse));
-        }
-        // Delux M900 Pro (0x3F) on 1D57:FA65 5-byte status report
-        if let [0x03, 0x3F, 0x40, sub, level] = reply.as_slice()
-            && let Some((Some(pct), chg, _)) =
-                parse_inphic_odm_frame(&[0x03, 0x3F, 0x40, *sub, *level], &[0x3F])
-        {
-            return Some(UsbReading::named(
-                "Delux M900 Pro",
-                Kind::Mouse,
-                pct,
-                Some(chg),
-            ));
-        }
-    }
-    None
-}
-
 /// Returns `(level_opt, charging, approximate_step)` for Inphic / Attack Shark ODM passive frames.
 fn parse_inphic_odm_frame(frame: &[u8], allowed_models: &[u8]) -> Option<(Option<u8>, bool, bool)> {
     let f = frame.strip_prefix(&[0x03]).unwrap_or(frame);
@@ -382,6 +299,9 @@ fn parse_inphic_odm_frame(frame: &[u8], allowed_models: &[u8]) -> Option<(Option
         return None;
     }
     let model = f[0];
+    if f[2] > 3 {
+        return None;
+    }
     if model == 0x10 {
         // Attack Shark R1 / X6: 10% step ticks in f[3], charging when f[2] == 0x03.
         let level = f[3].checked_mul(10)?;
@@ -390,15 +310,9 @@ fn parse_inphic_odm_frame(frame: &[u8], allowed_models: &[u8]) -> Option<(Option
         }
         return None;
     }
-    if f[2] == 0x03 {
+    // 02/03 只证明接电。设备休眠时也可能重复合成的 0% 或 100%。
+    if matches!(f[2], 2 | 3) {
         return Some((None, true, false));
-    }
-    if f[2] == 0x02 {
-        // X3 Max (0x4E) sends 0x02 while charging mid-way; keep last level instead of forcing 100%.
-        if model == 0x4E {
-            return Some((None, true, false));
-        }
-        return Some((Some(100), true, false));
     }
     let level = f[3];
     (1..=100)
@@ -408,7 +322,7 @@ fn parse_inphic_odm_frame(frame: &[u8], allowed_models: &[u8]) -> Option<(Option
 
 #[derive(Default)]
 struct InphicOdmState {
-    last_level: Option<u8>,
+    last_level: Option<(u8, u8)>,
 }
 
 fn query_inphic_odm(
@@ -417,71 +331,41 @@ fn query_inphic_odm(
     batch: &Batch,
 ) -> Option<UsbReading> {
     let (default_name, models): (&str, &[u8]) = match receiver.pid {
-        0xFA65 => ("Inphic In9 Pro", &[0x95, 0x90, 0x93, 0x99, 0x3F]),
+        // 新固件的 73/74、90 与旧版 93 只由 fa6x 校验，不能从通用通道补读。
+        0xFA65 => ("Inphic In9 Pro", &[0x95, 0x98, 0x99, 0x3F]),
         0xFA60 => ("Attack Shark X11 / R1 / X3 Max", &[0x55, 0x10, 0x4E]),
         _ => return None,
     };
-    let mut candidates: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            (c.vid, c.pid) == (receiver.vid, receiver.pid)
-                && c.input_len >= 4
-                && !matches!((c.usage_page, c.usage), (0x0001, 0x0002) | (0x0001, 0x0006))
-        })
-        .collect();
-    candidates.sort_by_key(|c| match (c.usage_page, c.usage) {
-        (0x000A, 0x0000) => 0u8,
-        (0xFF00, 0x0001) => 1,
-        _ => 2,
-    });
-
-    let mut observed: Option<(Option<u8>, bool, bool, u8)> = None;
-    for col in candidates.into_iter().take(4) {
-        let Some(mut handle) = col.open_read_only() else {
-            continue;
-        };
-        let attempts = if (col.usage_page, col.usage) == (0x000A, 0x0000) {
-            6
-        } else {
-            2
-        };
-        let mut pending: Option<(Option<u8>, bool, bool, u8)> = None;
-        for _ in 0..attempts {
-            let Some(raw) = handle.read_hidapi(batch, 100, Duration::from_millis(250)) else {
-                continue;
-            };
-            if let Some((lvl, chg, approx)) = parse_inphic_odm_frame(&raw, models) {
-                let model = if raw.first() == Some(&0x03) {
-                    raw[1]
-                } else {
-                    raw[0]
-                };
-                if lvl.is_some() {
-                    let final_chg = if pending.is_some() { true } else { chg };
-                    observed = Some((lvl, final_chg, approx, model));
-                    break;
-                }
-                pending = Some((None, chg, approx, model));
-            }
-        }
-        if observed.is_none() {
-            observed = pending;
-        }
-        if observed.is_some() {
-            break;
-        }
+    // 旧 ODM 只从唯一状态接口被动收帧，不能让 HS/KP 回复被当作 R1 档位。
+    let col = unique_collection(receiver, |c| (c.usage_page, c.usage) == (0x0A, 0))?;
+    if col.input_len != 5
+        || !(col.supports_input(3) || col.supports_input(0))
+        || col.product == "2.4G 8K HS Receiver"
+        || (receiver.pid == 0xFA65 && col.version & 0xff == 0x16)
+    {
+        return None;
     }
-
-    let (lvl_opt, charging, approx, model) = observed?;
-    let state_key = format!("{}#inphic_odm", receiver.instance);
-    let state = activity.state_mut::<InphicOdmState>(&state_key);
-    if let Some(lvl) = lvl_opt {
-        state.last_level = Some(lvl);
+    let mut handle = col.open_read_only()?;
+    let (level, charging, approx, model) = (0..6).find_map(|_| {
+        let raw = handle.read_hidapi(batch, 5, Duration::from_millis(250))?;
+        let (level, charging, approx) = parse_inphic_odm_frame(&raw, models)?;
+        Some((
+            level,
+            charging,
+            approx,
+            raw.strip_prefix(&[3]).unwrap_or(&raw)[0],
+        ))
+    })?;
+    let state = activity.state_mut::<InphicOdmState>(&format!("{}#inphic_odm", receiver.instance));
+    if let Some(lvl) = level {
+        state.last_level = Some((model, lvl));
     }
+    let battery = state
+        .last_level
+        .filter(|(m, _)| *m == model)
+        .map(|(_, v)| v);
     let name = match (receiver.pid, model) {
         (0xFA65, 0x3F) => "Delux M900 Pro",
-        (0xFA65, 0x93) => "英菲克 8K 无线鼠标",
         (0xFA60, 0x55) => "Attack Shark X11",
         (0xFA60, 0x4E) => "Attack Shark X3 Max",
         (0xFA60, 0x10) => "Attack Shark R1",
@@ -491,9 +375,9 @@ fn query_inphic_odm(
         sub_key: String::new(),
         name: Some(name.to_owned()),
         kind: Some(Kind::Mouse),
-        battery: state.last_level,
+        battery,
         charging: Some(charging),
-        approximate: approx && state.last_level.is_some(),
+        approximate: approx,
         parts: None,
     };
     if reading.battery.is_none() && !charging {
@@ -1489,62 +1373,6 @@ fn query_shared_05ac_024f(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbRe
     query_zornher_zh980(receiver, batch)
 }
 
-fn parse_aula_f87_pro_v2c_reply(r: &[u8]) -> Option<u8> {
-    for (lead, level_at) in [(0usize, 25usize), (1, 26)] {
-        if r.len() > level_at && r[lead] == 0x55 && r[lead + 1] == 0x10 {
-            let level = r[level_at];
-            if (1..=100).contains(&level) {
-                return Some(level);
-            }
-        }
-    }
-    None
-}
-
-fn query_aula_f87_pro_v2c(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    if any_keyboard_key_pressed() {
-        return None;
-    }
-    let col = receiver.collections.iter().find(|c| {
-        (c.vid, c.pid) == (0x0C45, 0xFEFC)
-            && (c.usage_page, c.usage) == (0xFF80, 0x0001)
-            && c.input_len >= 26
-            && c.output_len >= 3
-    })?;
-    let mut handle = col.open_read_write()?;
-    let mut req = [0u8; 33];
-    req[1] = 0xAA;
-    req[2] = 0x10;
-    let deadline = Instant::now() + Duration::from_millis(1_200);
-    for _ in 0..2 {
-        let _ = handle.flush_queue();
-        if !handle.write(
-            batch,
-            &req[..col.output_len.min(33)],
-            Duration::from_millis(300),
-        ) {
-            return None;
-        }
-        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-            if rem.is_zero() {
-                break;
-            }
-            let Some(r) = handle.read_hidapi(batch, 33, rem.min(Duration::from_millis(100))) else {
-                break;
-            };
-            if let Some(level) = parse_aula_f87_pro_v2c_reply(&r) {
-                let name = if col.product.trim().is_empty() {
-                    "狼蛛 F87 Pro V2C"
-                } else {
-                    col.product.trim()
-                };
-                return Some(UsbReading::named(name, Kind::Keyboard, level, None));
-            }
-        }
-    }
-    None
-}
-
 fn parse_aula_f87_pro_v2d_reply(reply: &[u8]) -> Option<u8> {
     let r = if reply.len() == 33 && reply[0] == 0x00 {
         &reply[1..]
@@ -2068,7 +1896,7 @@ fn query_darkrim_shadow(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbRead
 }
 
 // ---------------------------------------------------------------------------
-// 12. Darmoshark N5 (1915:0723 / 073C)
+// 12. Darmoshark / Waizowl (1915)
 // ---------------------------------------------------------------------------
 
 fn make_darmoshark_query(wireless: bool) -> [u8; 64] {
@@ -2080,122 +1908,59 @@ fn make_darmoshark_query(wireless: bool) -> [u8; 64] {
     frame
 }
 
-fn parse_darmoshark_reply(data: &[u8]) -> Option<u8> {
-    let d = if data.len() == 65 && data[0] == 0x00 {
-        &data[1..]
-    } else {
-        data
-    };
-    if d.len() < 12 || (d[0] & 0x3F) != 0x01 || d[3] != 0x01 {
+fn parse_darmoshark_reply(raw: &[u8], wireless: bool) -> Option<(u8, Option<bool>)> {
+    let data = raw.strip_prefix(&[0])?;
+    if data.len() != 64 || data[0] & 0x3F != 1 || data[3] != 1 || sum_u8(data) != 0xA1 {
         return None;
     }
-    let level = if d[6] == 0x15 && d[7] == 0x19 {
-        d[11]
+    // 新布局在旧电量位置放 VID，离线时不能把 0x15 当作 21%。
+    let (level, charging) = if data[6..8] == [0x15, 0x19] {
+        if wireless && data[4] != 1 {
+            return None;
+        }
+        (data[11], Some(data[10] == 1))
     } else {
-        d[6]
+        (data[6], (!wireless).then_some(data[5] & 0xFD == 1))
     };
-    (level <= 100).then_some(level)
+    (1..=100).contains(&level).then_some((level, charging))
 }
 
 fn query_darmoshark(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let wireless = receiver.pid == 0x0723;
-    let payload = make_darmoshark_query(wireless);
-    let mut cols: Vec<&Collection> = receiver
-        .collections
-        .iter()
-        .filter(|c| {
-            (c.vid, c.pid) == (receiver.vid, receiver.pid)
-                && (c.usage_page, c.usage) == (0xFF0A, 0x0001)
-                && c.input_len >= 64
-                && c.output_len >= 64
-        })
-        .collect();
-    cols.sort_by_key(|c| c.interface.unwrap_or(99));
-
-    for col in cols {
-        let Some(mut handle) = col.open_read_write() else {
-            continue;
-        };
-        let _ = handle.flush_queue();
-        let wrote = if col.supports_output(0) && col.output_len >= 65 {
-            let mut prefixed = [0u8; 65];
-            prefixed[1..].copy_from_slice(&payload);
-            handle.write(batch, &prefixed, Duration::from_millis(300))
-        } else {
-            handle.write(batch, &payload, Duration::from_millis(300))
-        };
-        if !wrote {
-            continue;
-        }
-        for _ in 0..4 {
-            let Some(r) = handle.read_hidapi(batch, 64, Duration::from_millis(500)) else {
-                continue;
-            };
-            if let Some(level) = parse_darmoshark_reply(&r) {
-                return Some(UsbReading::named("Darmoshark N5", Kind::Mouse, level, None));
-            }
-        }
-    }
-    None
+    let (wireless, model) = match receiver.pid {
+        0x0723 => (true, "Darmoshark N5 / M3 Pro"),
+        0x0725 | 0x0734 => (true, "Darmoshark M3 Pro"),
+        0x0728 => (true, "Waizowl OGM 8K"),
+        0x0805 => (true, "Darmoshark M3 Ultra"),
+        0x072D => (false, "Darmoshark M3 Pro"),
+        0x073C => (false, "Darmoshark N5"),
+        0x073E => (false, "Darmoshark M3 Micro Pro"),
+        0x073F => (false, "Darmoshark M2 Pro"),
+        _ => return None,
+    };
+    let col = unique_collection(receiver, |c| {
+        (c.usage_page, c.usage) == (0xFF0A, 1)
+            && (c.input_len, c.output_len) == (65, 65)
+            && c.supports_pair(0, 0)
+    })?;
+    let mut request = [0; 65];
+    request[1..].copy_from_slice(&make_darmoshark_query(wireless));
+    let (level, charging) = col.open_read_write()?.write_read_until(
+        batch,
+        &request,
+        Duration::from_millis(500),
+        |raw| parse_darmoshark_reply(raw, wireless),
+    )?;
+    let name = if receiver.pid == 0x0723 && col.product_lower().contains("darmoshark") {
+        &col.product
+    } else {
+        model
+    };
+    Some(UsbReading::named(name, Kind::Mouse, level, charging))
 }
 
 // ---------------------------------------------------------------------------
-// 13. 8BitDo (Ultimate 2 XInput dongle 2DC8:310B & D-Input passive listen)
+// 13. 8BitDo D-Input passive listen
 // ---------------------------------------------------------------------------
-
-fn parse_eightbitdo_ultimate2_answer(data: &[u8]) -> Option<u8> {
-    const ANSWER_PAD: [u8; 6] = [0x02, 0x04, 0x04, 0x00, 0x21, 0x01];
-    if data.len() <= 23 || !data.starts_with(&ANSWER_PAD) {
-        return None;
-    }
-    let level = data[18];
-    (1..=100).contains(&level).then_some(level)
-}
-
-fn query_eightbitdo_ultimate2(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    const QUERY_INFO: [u8; 4] = [0x81, 0x04, 0x00, 0x01];
-    const ANSWER_INFO: [u8; 6] = [0x02, 0x04, 0x04, 0x00, 0x00, 0x01];
-    const QUERY_PAD: [u8; 7] = [0x81, 0x04, 0x21, 0x01, 0x00, 0x00, 0x06];
-
-    for col in &receiver.collections {
-        if (col.vid, col.pid) != (0x2DC8, 0x310B)
-            || (col.usage_page, col.usage) != (0xFF7A, 0x0001)
-            || col.input_len < 24
-            || col.output_len < 7
-        {
-            continue;
-        }
-        let Some(mut handle) = col.open_read_write() else {
-            continue;
-        };
-        let _ = interrupt_query(
-            &mut handle,
-            batch,
-            &QUERY_INFO,
-            16,
-            8,
-            Duration::from_millis(250),
-            |r| r.starts_with(&ANSWER_INFO).then_some(()),
-        );
-        if let Some(level) = interrupt_query(
-            &mut handle,
-            batch,
-            &QUERY_PAD,
-            16,
-            8,
-            Duration::from_millis(250),
-            parse_eightbitdo_ultimate2_answer,
-        ) {
-            return Some(UsbReading::named(
-                "8BitDo Ultimate 2",
-                Kind::Gamepad,
-                level,
-                None,
-            ));
-        }
-    }
-    None
-}
 
 fn parse_eightbitdo_dinput_byte(byte: u8) -> Option<(u8, bool)> {
     let level = byte & 0x7F;
@@ -2265,44 +2030,8 @@ fn query_eightbitdo_dinput(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbR
 }
 
 // ---------------------------------------------------------------------------
-// 14. Edifier Halo Space & HECATE G3M Pro / G4M Pro / G5 Max
+// 14. Edifier HECATE G3M Pro / G4M Pro / G5 Max
 // ---------------------------------------------------------------------------
-
-fn parse_edifier_halo_space_reply(reply: &[u8]) -> Option<u8> {
-    if reply.len() != 64
-        || !reply.starts_with(&[0x2F, 0xBB, 0xEC, 0xD0, 0x00, 0x01])
-        || sum_u8(&reply[1..7]) != reply[7]
-    {
-        return None;
-    }
-    let level = reply[6] ^ 0xA5;
-    (level <= 100).then_some(level)
-}
-
-fn query_edifier_halo_space(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        c.interface == Some(4)
-            && (c.usage_page, c.usage) == (0xFF14, 0x0001)
-            && (c.input_len, c.output_len, c.feature_len) == (64, 64, 0)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = [0x2Eu8, 0xAA, 0xEC, 0xD0, 0x00, 0x00, 0x66];
-    let level = interrupt_query(
-        &mut handle,
-        batch,
-        &req,
-        4,
-        3,
-        Duration::from_millis(400),
-        parse_edifier_halo_space_reply,
-    )?;
-    Some(UsbReading::named(
-        "漫步者花再 Halo Space",
-        Kind::Headphones,
-        level,
-        None,
-    ))
-}
 
 fn parse_hecate_g3m_pro_reply(reply: &[u8]) -> Option<(u8, bool)> {
     (reply.len() == 64
@@ -2425,7 +2154,7 @@ fn query_hecate_g5_max(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
 }
 
 // ---------------------------------------------------------------------------
-// 15. EWEADN Mice (Zhanli 089D:062F, X23 Pro 04F3:026F, S9 Pro 372E:1026/103D)
+// 15. EWEADN Mice (Zhanli 089D:062F, X23 Pro 04F3:026F, S9 Pro 372E:1026)
 // ---------------------------------------------------------------------------
 
 fn make_eweadn_zhanli_request(cmd: u8) -> [u8; 33] {
@@ -2635,39 +2364,6 @@ fn query_eweadn_s9_pro_1026(receiver: &UsbReceiver, batch: &Batch) -> Option<Usb
     }
     let reply = handle.get_feature(batch, 0x03, Duration::from_millis(300))?;
     let (level, charging) = parse_eweadn_s9_pro_1026_reply(&reply)?;
-    Some(UsbReading::named(
-        "前行者 S9 Pro",
-        Kind::Mouse,
-        level,
-        Some(charging),
-    ))
-}
-
-fn parse_eweadn_s9_pro_103d_reply(reply: &[u8]) -> Option<(u8, bool)> {
-    if reply.len() != 64 || !reply.starts_with(&[0x03, 0x50, 0x00, 0x0B, 0x02, 0x01]) {
-        return None;
-    }
-    let level = reply[6] & 0x7F;
-    let charging = (reply[6] & 0x80) != 0;
-    (1..=100).contains(&level).then_some((level, charging))
-}
-
-fn query_eweadn_s9_pro_103d(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        (c.usage_page, c.usage) == (0xFF00, 0x0001)
-            && c.feature_len == 64
-            && c.supports_feature(0x03)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = [0x03u8, 0x22, 0x50, 0x00, 0x02, 0x4F, 0x81];
-    if !handle.set_feature(batch, &req, Duration::from_millis(300)) {
-        return None;
-    }
-    if !batch.sleep(Duration::from_millis(100)) {
-        return None;
-    }
-    let reply = handle.get_feature(batch, 0x03, Duration::from_millis(300))?;
-    let (level, charging) = parse_eweadn_s9_pro_103d_reply(&reply)?;
     Some(UsbReading::named(
         "前行者 S9 Pro",
         Kind::Mouse,
@@ -3417,7 +3113,7 @@ fn query_aula_v9_mouse(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadi
 }
 
 // ---------------------------------------------------------------------------
-// 20. Machenike L7 Arctic / Mix (248A:FF4C/FF4E) & L8 Max (369B:0044)
+// 20. Machenike L7 Arctic / Mix (248A:FF4C/FF4E)
 // ---------------------------------------------------------------------------
 
 fn parse_machenike_l7_status(r: &[u8], cable: bool) -> Option<Option<(u8, bool)>> {
@@ -3471,76 +3167,6 @@ fn query_machenike_l7(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadin
         }
     }
     None
-}
-
-fn parse_machenike_l8_max_reply(reply: &[u8]) -> Option<u8> {
-    if reply.len() != 64 || !reply.starts_with(&[0xA1, 0x02, 0x04, 0x01, 0x00, 0x38]) {
-        return None;
-    }
-    let payload = &reply[6..];
-    let mut offset = 0usize;
-    let mut identified = false;
-    let mut level: Option<u8> = None;
-
-    while offset + 2 <= payload.len() {
-        let marker = [payload[offset], payload[offset + 1]];
-        offset += 2;
-        match marker {
-            [0x02, 0x11] => {
-                if identified || payload.get(offset..offset + 4) != Some(&[0x43, 0x00, 0x9B, 0x36])
-                {
-                    return None;
-                }
-                identified = true;
-                offset += 4;
-            }
-            [0x02, 0x13] => {
-                let start = offset;
-                while offset < payload.len() && (0x20..=0x7E).contains(&payload[offset]) {
-                    offset += 1;
-                }
-                if start == offset {
-                    return None;
-                }
-                if offset < payload.len() && payload[offset] == 0 {
-                    offset += 1;
-                }
-            }
-            [0x02, 0x25 | 0x26] => {
-                let &val = payload.get(offset)?;
-                if marker[1] == 0x25 {
-                    if level.is_some() || val > 100 {
-                        return None;
-                    }
-                    level = Some(val);
-                }
-                offset += 1;
-            }
-            _ => break,
-        }
-    }
-    level.filter(|_| identified)
-}
-
-fn query_machenike_l8_max(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        c.product_lower() == "l8 max"
-            && (c.usage_page, c.usage) == (0xFFA0, 0x0002)
-            && matches!(c.interface, Some(0) | None)
-            && (c.input_len, c.output_len) == (64, 64)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = [0xA0u8, 0x02];
-    let level = interrupt_query(
-        &mut handle,
-        batch,
-        &req,
-        4,
-        8,
-        Duration::from_millis(300),
-        parse_machenike_l8_max_reply,
-    )?;
-    Some(UsbReading::named("机械师 L8 Max", Kind::Mouse, level, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -3689,106 +3315,6 @@ fn query_valkyrie_vk_m5_pro(receiver: &UsbReceiver, batch: &Batch) -> Option<Usb
         level,
         None,
     ))
-}
-
-// ---------------------------------------------------------------------------
-// 22. Moondrop GM01 Pro (35D8:0133)
-// ---------------------------------------------------------------------------
-
-fn parse_moondrop_gm01_reply(report: &[u8]) -> Option<u8> {
-    (report.len() >= 10
-        && report.starts_with(&[0x4B, 0x80, 0x27])
-        && (6..=(report.len() - 4)).contains(&usize::from(report[3]))
-        && report[8] != 0
-        && report[9] <= 100)
-        .then_some(report[9])
-}
-
-fn query_moondrop_gm01(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    let col = unique_collection(receiver, |c| {
-        matches!((c.usage_page, c.usage), (0x000C, 0x0001) | (0xFF02, 0x0002))
-            && (c.input_len, c.output_len) == (64, 64)
-            && c.supports_pair(0x4B, 0x4B)
-    })?;
-    let mut handle = col.open_read_write()?;
-    let req = [0x4Bu8, 0x80, 0x27, 0x00];
-    let level = interrupt_query(
-        &mut handle,
-        batch,
-        &req,
-        4,
-        8,
-        Duration::from_millis(400),
-        parse_moondrop_gm01_reply,
-    )?;
-    Some(UsbReading::named(
-        "MOONDROP GM01 Pro",
-        Kind::Headphones,
-        level,
-        None,
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// 23. NuPhy WH80 (19F5:8F01)
-// ---------------------------------------------------------------------------
-
-fn make_nuphy_wh80_request(command: u8, offset: u16, size: u8) -> [u8; 65] {
-    let low = (offset & 0xFF) as u8;
-    let high = (offset >> 8) as u8;
-    let mut req = [0u8; 65];
-    req[0] = 0x00;
-    req[1] = 0x55;
-    req[2] = command;
-    req[4] = size.wrapping_add(low).wrapping_add(high);
-    req[5] = size;
-    req[6] = low;
-    req[7] = high;
-    req
-}
-
-fn parse_nuphy_wh80_value(reply: &[u8], command: u8, req: &[u8; 65]) -> Option<u8> {
-    let r = if reply.len() == 65 && reply[0] == 0x00 {
-        &reply[1..]
-    } else {
-        reply
-    };
-    (r.len() == 64 && matches!(r[0], 0xAA | 0x55) && r[1] == command && r != &req[1..])
-        .then_some(r[8])
-}
-
-fn query_nuphy_wh80(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    if any_keyboard_key_pressed() {
-        return None;
-    }
-    let col = unique_collection(receiver, |c| {
-        c.interface == Some(1)
-            && (c.usage_page, c.usage) == (0x0001, 0x0000)
-            && (c.input_len, c.output_len) == (65, 65)
-            && c.supports_pair(0, 0)
-    })?;
-    let mut handle = col.open_read_write()?;
-
-    let mut read_val = |cmd: u8, offset: u16, size: u8| -> Option<u8> {
-        let req = make_nuphy_wh80_request(cmd, offset, size);
-        interrupt_query(
-            &mut handle,
-            batch,
-            &req,
-            4,
-            8,
-            Duration::from_millis(300),
-            |reply| parse_nuphy_wh80_value(reply, cmd, &req),
-        )
-    };
-
-    let mode = read_val(0x04, 0, 16)?;
-    if mode > 3 {
-        return None;
-    }
-    let raw_val = read_val(0x05, u16::from(mode) * 64 + 32, 1)?;
-    let level = raw_val & 0x7F;
-    (level <= 100).then(|| UsbReading::named("NuPhy WH80", Kind::Keyboard, level, None))
 }
 
 // ---------------------------------------------------------------------------
@@ -4002,6 +3528,9 @@ fn parse_xiaomi_gaming_mouse_2_reply(reply: &[u8]) -> Option<(u8, Option<bool>)>
     let charging = match reply[level_index - 1] {
         1 => Some(false),
         2 => Some(true),
+        3 if level_index == 5 => Some(false),
+        4 if level_index == 5 => Some(true),
+        _ if level_index == 5 => return None,
         _ => None,
     };
     Some((level, charging))
@@ -4009,7 +3538,7 @@ fn parse_xiaomi_gaming_mouse_2_reply(reply: &[u8]) -> Option<(u8, Option<bool>)>
 
 fn query_xiaomi_gaming_mouse_2(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
     let col = unique_collection(receiver, |c| {
-        (c.usage_page, c.usage) == (0xFFEF, 0x0000)
+        matches!((c.usage_page, c.usage), (0xFFEF, 0 | 1))
             && c.feature_len == 64
             && c.supports_feature(0x05)
     })?;
@@ -4017,7 +3546,7 @@ fn query_xiaomi_gaming_mouse_2(receiver: &UsbReceiver, batch: &Batch) -> Option<
     if !handle.set_feature(batch, &[0x05, 0x01, 0x16], Duration::from_millis(300)) {
         return None;
     }
-    if !batch.sleep(Duration::from_millis(100)) {
+    if !batch.sleep(Duration::from_millis(120)) {
         return None;
     }
     let reply = handle.get_feature(batch, 0x05, Duration::from_millis(300))?;
@@ -4048,12 +3577,63 @@ mod tests {
     }
 
     #[test]
+    fn darmoshark_checksum_and_version_specific_charge_flag() {
+        let mut r = [0; 65];
+        r[1..].copy_from_slice(&make_darmoshark_query(false));
+        assert_eq!(sum_u8(&r), 0xA1);
+        assert_eq!(parse_darmoshark_reply(&r, false), None);
+        r[6..8].copy_from_slice(&[3, 81]);
+        r[64] = 0xA1u8.wrapping_sub(sum_u8(&r[..64]));
+        assert_eq!(parse_darmoshark_reply(&r, false), Some((81, Some(true))));
+        r[7..9].copy_from_slice(&[0x15, 0x19]);
+        r[11..13].copy_from_slice(&[3, 42]);
+        r[64] = 0xA1u8.wrapping_sub(sum_u8(&r[..64]));
+        assert_eq!(parse_darmoshark_reply(&r, false), Some((42, Some(false))));
+        r[64] ^= 0x80;
+        assert_eq!(parse_darmoshark_reply(&r, false), None);
+    }
+
+    #[test]
+    fn nordic_checks_checksum_and_never_uses_vid_as_level() {
+        let mut raw = [0; 65];
+        for wireless in [true, false] {
+            raw[1..].copy_from_slice(&make_darmoshark_query(wireless));
+            assert_eq!(sum_u8(&raw), 0xA1);
+            assert!(parse_darmoshark_reply(&raw, wireless).is_none());
+        }
+        raw.fill(0);
+        raw[1] = 0x41;
+        raw[4] = 1;
+        raw[7] = 52;
+        raw[64] = 0xA1 - 0x41 - 1 - 52;
+        assert_eq!(parse_darmoshark_reply(&raw, true), Some((52, None)));
+        assert_eq!(parse_darmoshark_reply(&raw, false), Some((52, Some(false))));
+        raw[64] ^= 1;
+        assert_eq!(parse_darmoshark_reply(&raw, true), None);
+
+        raw[7..9].copy_from_slice(&0x1915u16.to_le_bytes());
+        for (link, status, level, expected) in [
+            (1, 1, 32, Some((32, Some(true)))),
+            (1, 3, 81, Some((81, Some(false)))),
+            (1, 0, 0, None),
+            (0, 0, 91, None),
+            (1, 0, 101, None),
+        ] {
+            raw[5] = link;
+            raw[11] = status;
+            raw[12] = level;
+            raw[64] = 0xA1u8.wrapping_sub(sum_u8(&raw[1..64]));
+            assert_eq!(parse_darmoshark_reply(&raw, true), expected);
+        }
+    }
+
+    #[test]
     fn supports_all_domestic_vendor_ids() {
         for vid in [
-            0x045E, 0x04B4, 0x04F3, 0x054C, 0x05AC, 0x089D, 0x093A, 0x0C45, 0x1915, 0x19F5, 0x1A2C,
-            0x1D57, 0x20BC, 0x248A, 0x249A, 0x25A7, 0x260D, 0x2717, 0x2D99, 0x2DC8, 0x2E3C, 0x3151,
-            0x320F, 0x3537, 0x3554, 0x35BB, 0x35D8, 0x3654, 0x369B, 0x36B0, 0x36EB, 0x372E, 0x373E,
-            0x374A, 0x37D7, 0x388D, 0x38A6, 0x7768,
+            0x045E, 0x04B4, 0x04F3, 0x054C, 0x05AC, 0x089D, 0x093A, 0x0C45, 0x1915, 0x1A2C, 0x1D57,
+            0x20BC, 0x248A, 0x249A, 0x25A7, 0x260D, 0x2717, 0x2DC8, 0x2E3C, 0x3151, 0x320F, 0x3537,
+            0x3554, 0x35BB, 0x3654, 0x36B0, 0x36EB, 0x372E, 0x373E, 0x374A, 0x37D7, 0x388D, 0x38A6,
+            0x7768,
         ] {
             assert!(supports_vid(vid), "missing VID {vid:04X}");
         }
@@ -4230,24 +3810,18 @@ mod tests {
         haute[12] = 70;
         assert_eq!(parse_haute_4ds(&haute), None);
 
-        // Windows 11 captured 1D57:FA65 IN10 samples from inphic.rs
         assert_eq!(
-            parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x32]),
-            Some((50, Some(false)))
+            parse_inphic_odm_frame(&[3, 0x3F, 0x40, 2, 100], &[0x3F]),
+            Some((None, true, false))
         );
         assert_eq!(
-            parse_in10(&[0x03, 0x93, 0x41, 0x02, 0x64]),
-            Some((100, Some(true)))
+            parse_inphic_odm_frame(&[3, 0x3F, 0x40, 1, 0], &[0x3F]),
+            None
         );
         assert_eq!(
-            parse_in10(&[0x03, 0x98, 0x40, 0x03, 0x50]),
-            Some((80, Some(true)))
+            parse_inphic_odm_frame(&[3, 0x10, 0x40, 1, 11], &[0x10]),
+            None
         );
-        assert_eq!(parse_in10(&[0x03, 0x95, 0x40, 0x00, 0x00]), Some((0, None)));
-        assert_eq!(parse_in10(&[0x04, 0x93, 0x40, 0x01, 0x32]), None);
-        assert_eq!(parse_in10(&[0x03, 0x80, 0x40, 0x01, 0x32]), None);
-        assert_eq!(parse_in10(&[0x03, 0x93, 0x40, 0x01, 0x65]), None);
-
         // Inphic ODM / Attack Shark X11, X3 Max, R1, Delux M900 Pro, and IN9 NearLink
         assert_eq!(
             parse_inphic_odm_frame(&[0x03, 0x3F, 0x40, 0x01, 0x4A], &[0x3F]),
@@ -4344,7 +3918,20 @@ mod tests {
             parse_xiaomi_gaming_mouse_2_reply(&hex_padded("05 01 16 03 02 2F 1C", 64)),
             Some((47, Some(true)))
         );
-        for invalid in ["05 51 16 01 00", "05 01 16 00 00 2E", "05 01 16 03 01 FF"] {
+        for state in [3, 4] {
+            let mut reply = hex_padded("05 01 16 03 00 23", 64);
+            reply[4] = state;
+            assert_eq!(
+                parse_xiaomi_gaming_mouse_2_reply(&reply),
+                Some((35, Some(state == 4)))
+            );
+        }
+        for invalid in [
+            "05 51 16 01 00",
+            "05 01 16 00 00 2E",
+            "05 01 16 03 01 FF",
+            "05 01 16 03 FF 23",
+        ] {
             assert_eq!(
                 parse_xiaomi_gaming_mouse_2_reply(&hex_padded(invalid, 64)),
                 None
@@ -4601,12 +4188,6 @@ mod tests {
 
     #[test]
     fn feedback_headsets_mice_keyboards_and_gamepads_parse_real_vectors() {
-        // Edifier Halo Space (35%)
-        assert_eq!(
-            parse_edifier_halo_space_reply(&hex_padded("2F BB EC D0 00 01 86 FE 5A A3 A1 A5", 64)),
-            Some(35)
-        );
-
         // Darkrim Shadow (90%, CRC-16/CCITT-FALSE 0x98B4)
         assert_eq!(
             parse_darkrim_shadow_reply(&hex_padded(
@@ -4641,47 +4222,13 @@ mod tests {
             Some((70, Some(true)))
         );
 
-        // Moondrop GM01 Pro (50%)
-        assert_eq!(
-            parse_moondrop_gm01_reply(&hex_padded("4B 80 27 06 00 00 00 00 01 32", 64)),
-            Some(50)
-        );
-
-        // Machenike L8 Max TLV & L7 status
-        assert_eq!(
-            parse_machenike_l8_max_reply(&hex_padded(
-                "A1 02 04 01 00 38 02 11 43 00 9B 36 02 13 41 42 43 00 02 25 64 02 26 01",
-                64
-            )),
-            Some(100)
-        );
+        // Machenike L7 status
         assert_eq!(
             parse_machenike_l7_status(
                 &hex_padded("51 06 00 00 8A 24 4E FF 00 00 09 4B 01", 21),
                 false
             ),
             Some(Some((75, true)))
-        );
-
-        // NuPhy WH80 requests & responses
-        let wh80_mode_req = make_nuphy_wh80_request(0x04, 0, 16);
-        assert_eq!(
-            &wh80_mode_req[..9],
-            &[0x00, 0x55, 0x04, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00]
-        );
-        let wh80_batt_req = make_nuphy_wh80_request(0x05, 2 * 64 + 32, 1);
-        assert_eq!(
-            &wh80_batt_req[..9],
-            &[0x00, 0x55, 0x05, 0x00, 0xA1, 0x01, 0xA0, 0x00, 0x00]
-        );
-        assert_eq!(
-            parse_nuphy_wh80_value(
-                &hex_padded("AA 05 00 00 00 00 00 00 B9", 64),
-                0x05,
-                &wh80_batt_req
-            )
-            .map(|v| v & 0x7F),
-            Some(57)
         );
 
         // Dareu EM905, EK87 Pro, A950
@@ -4708,17 +4255,13 @@ mod tests {
             Some((90, false))
         );
 
-        // EWEADN S9 Pro (1026 & 103D), X23 Pro passive, YDX, Zhanli
+        // EWEADN S9 Pro (1026), X23 Pro passive, YDX, Zhanli
         assert_eq!(
             parse_eweadn_s9_pro_1026_reply(&hex_padded("03 50 00 00 00 01 C9", 16)),
             Some((73, true))
         );
         assert_eq!(
             parse_eweadn_s9_pro_1026_reply(&hex_padded("03 50 00 07 00 01 49", 64)),
-            Some((73, false))
-        );
-        assert_eq!(
-            parse_eweadn_s9_pro_103d_reply(&hex_padded("03 50 00 0B 02 01 49", 64)),
             Some((73, false))
         );
         assert_eq!(
@@ -4797,17 +4340,6 @@ mod tests {
             Some((80, true))
         );
         assert_eq!(parse_eightbitdo_dinput_byte(0x94), Some((20, true)));
-        let mut ult2 = hex_padded("02 04 04 00 21 01", 32);
-        ult2[18] = 88;
-        assert_eq!(parse_eightbitdo_ultimate2_answer(&ult2), Some(88));
-
-        // Darmoshark, Royal Kludge MG6 Pro, Lofree Flow Lite84, Attack Shark R5 & R11 hold
-        let darmo_q = make_darmoshark_query(true);
-        assert_eq!(sum_u8(&darmo_q), 0xA1);
-        assert_eq!(
-            parse_darmoshark_reply(&hex_padded("41 00 81 01 00 00 15 19 00 00 00 3F", 64)),
-            Some(63)
-        );
         assert_eq!(
             parse_royal_kludge_mg6_reply(&hex_padded("01 01 02 10 D4 0F 52 00 00 00 01", 64)),
             Some((82, true))

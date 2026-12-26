@@ -1,8 +1,7 @@
-//! Apple AirPods Continuity Proximity Pairing (`0x004C` / TLV `0x07`) passive BLE monitor.
+//! AirPods / Beats Continuity (`0x004C`) 与 JoyBuds Plus (`0x05D6`) 共用的被动 BLE 监听器。
 //!
-//! Starts a dedicated non-agile STA `BluetoothLEAdvertisementWatcher` lazily *only* while paired,
-//! connected AirPods (verified via Windows PnP `BTHENUM` / `BTHLEDEVICE` Apple Bluetooth SIG
-//! `VID&0001004C` / `VID&01004C` model PIDs) are present in `base`. Activates all WinRT objects
+//! 仅已连接且 PnP 确认型号的 Apple 耳机或在位的黑鲨接收器可启动监听。
+//! Activates all WinRT objects
 //! via `RoActivateInstance` / `windows::core::factory` without static `OnceLock` factory caches,
 //! and disconnects all COM proxies via `CoDisconnectObject` before STA teardown and `FreeLibrary`.
 
@@ -58,7 +57,7 @@ use windows::{
     },
 };
 
-use super::{BtDeviceOverride, Overrides};
+use super::{BtDeviceOverride, Overrides, joybuds};
 use crate::{
     apartment::{Event, Mta, Worker, completion, dispatch_until},
     battery::{Batch, endpoint_mac},
@@ -72,6 +71,7 @@ const PAIRING_STATUS_PREFIX: u8 = 0x01;
 
 /// Continuity battery observations expire after 3 minutes without refresh.
 const FRESH_FOR: Duration = Duration::from_secs(180);
+const SIDE_KEEP: Duration = Duration::from_secs(60);
 /// Backoff before retrying watcher startup if Bluetooth radio or WinRT rejected `Start()`.
 const WATCHER_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 /// 只缓存已排除的地址；仅配对经典蓝牙的 Pro 需要在下次刷新重新检查广播。
@@ -94,6 +94,7 @@ const BASE_CONTAINER: GUID = GUID::from_u128(0x00000000_0000_0000_ffff_fffffffff
 struct Battery {
     percent: u8,
     charging: bool,
+    in_case: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -108,6 +109,10 @@ impl Batteries {
     fn has_any(self) -> bool {
         self.left.is_some() || self.right.is_some() || self.case.is_some() || self.headset.is_some()
     }
+
+    fn slots(&mut self) -> [&mut Option<Battery>; 3] {
+        [&mut self.left, &mut self.right, &mut self.case]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,9 +121,23 @@ struct Advertisement {
     batteries: Batteries,
 }
 
-/// AirPods Max models report a single over-ear headset battery rather than left/right/case.
+/// AirPods Max 和单电池 Beats 共用一个电量字段。
 fn is_headset(model: u16) -> bool {
-    matches!(model, 0x200a | 0x201f | 0x202d)
+    matches!(
+        model,
+        0x200a
+            | 0x201f
+            | 0x202d
+            | 0x2003
+            | 0x2005
+            | 0x2006
+            | 0x2009
+            | 0x200c
+            | 0x200d
+            | 0x2010
+            | 0x2017
+            | 0x2025
+    )
 }
 
 fn is_pro(model: u16) -> bool {
@@ -142,6 +161,8 @@ fn is_pro(model: u16) -> bool {
 fn supports_model(model: u16) -> bool {
     is_headset(model)
         || is_pro(model)
+        // Powerbeats Pro、Studio Buds / Buds +、Fit Pro、Solo Buds。
+        || matches!(model, 0x200b | 0x2011 | 0x2012 | 0x2016 | 0x2026)
         || matches!(
             model,
             0x2002 | 0x200f | 0x2013 | 0x2019 | 0x201b | 0x2030 | 0x2036
@@ -162,6 +183,7 @@ fn level(step: u8, charging: bool) -> Option<Battery> {
     (step <= 10).then_some(Battery {
         percent: step * 10,
         charging,
+        in_case: false,
     })
 }
 
@@ -191,24 +213,35 @@ fn parse_pairing(body: &[u8]) -> Option<Advertisement> {
 
     let earbud_levels = body[4];
     let charging_and_case_level = body[5];
-    let first = level(earbud_levels & 0x0f, charging_and_case_level & 0x10 != 0);
-    let second = level(earbud_levels >> 4, charging_and_case_level & 0x20 != 0);
+    let mut first = level(earbud_levels & 0x0f, charging_and_case_level & 0x10 != 0);
+    let mut second = level(earbud_levels >> 4, charging_and_case_level & 0x20 != 0);
     let batteries = if is_headset(model) {
+        // 单电池也可能用高半字节，电量与充电位须取自同一侧。
+        let headset = match earbud_levels & 0x0f {
+            0 | 15 => second.filter(|b| b.percent != 0).or(first),
+            _ => first,
+        };
         Batteries {
-            headset: first.or(second),
+            headset,
             ..Batteries::default()
         }
     } else {
+        let case = level(
+            charging_and_case_level & 0x0f,
+            charging_and_case_level & 0x40 != 0,
+        );
+        // 入盒标记按广播主从排列；未充电时另需盒电量有效、无对应入耳标记。
+        for (slot, mask, docked) in [(&mut first, 0x06, 0x04), (&mut second, 0x48, 0x40)] {
+            if let Some(b) = slot {
+                b.in_case = b.charging || (case.is_some() && body[3] & mask == docked);
+            }
+        }
         // Low nibble describes the broadcasting earbud; bit 0x20 of body[3] is 1 when Left broadcasts.
         let (left, right) = if body[3] & 0x20 != 0 {
             (first, second)
         } else {
             (second, first)
         };
-        let case = level(
-            charging_and_case_level & 0x0f,
-            charging_and_case_level & 0x40 != 0,
-        );
         Batteries {
             left,
             right,
@@ -239,23 +272,17 @@ fn to_override(batteries: Batteries) -> Option<BtDeviceOverride> {
         right: to_part(batteries.right),
         case: to_part(batteries.case),
     };
-    if parts.is_empty() {
-        return None;
-    }
-    let (battery, charging) = match (batteries.left, batteries.right) {
-        (Some(l), Some(r)) => (
-            Some(l.percent.min(r.percent)),
-            Some(l.charging && r.charging),
-        ),
-        (Some(b), None) | (None, Some(b)) => (Some(b.percent), Some(b.charging)),
-        (None, None) => {
-            let c = batteries.case?;
-            (Some(c.percent), Some(c.charging))
-        }
-    };
+    // 总电量先看盒外耳机；均已收起时用盒，盒无读数才回退到耳机。
+    let buds = batteries.left.into_iter().chain(batteries.right);
+    let selected = buds
+        .clone()
+        .filter(|b| !b.in_case)
+        .min_by_key(|b| b.percent)
+        .or(batteries.case)
+        .or_else(|| buds.min_by_key(|b| b.percent))?;
     Some(BtDeviceOverride {
-        battery,
-        charging,
+        battery: Some(selected.percent),
+        charging: Some(selected.charging),
         approximate: true,
         parts: Some(parts),
     })
@@ -615,6 +642,19 @@ struct Observation {
     batteries: Batteries,
     observed: Instant,
     close_packets: u8,
+    // 只给历史补齐的槽保留原始时刻，防止另一只耳机反复广播延长旧值寿命。
+    carried: [Option<Instant>; 3],
+}
+
+impl Observation {
+    fn current(mut self, now: Instant) -> Batteries {
+        for (slot, at) in self.batteries.slots().into_iter().zip(self.carried) {
+            if at.is_some_and(|t| now.saturating_duration_since(t) > SIDE_KEEP) {
+                *slot = None;
+            }
+        }
+        self.batteries
+    }
 }
 
 // Windows 只配对经典蓝牙时，Pro 的轮换广播地址通常没有独立的 LE 配对记录。
@@ -639,10 +679,21 @@ fn unique_nearby_address(pending: &[Observation], now: Instant) -> Option<u64> {
     (candidate.close_packets >= 2 && recent.next().is_none()).then_some(candidate.address)
 }
 
-fn record_latest(slot: &mut Option<Observation>, observation: Observation) {
-    if slot.is_none_or(|prev| observation.observed >= prev.observed) {
-        *slot = Some(observation);
+fn record_latest(slot: &mut Option<Observation>, mut observation: Observation) {
+    if let Some(prev) = slot {
+        if observation.observed < prev.observed {
+            return;
+        }
+        // 此处只处理路由到同一个已验证设备的广播，未确认身份的近场帧不拼接。
+        let old = prev.batteries.slots();
+        for (i, part) in observation.batteries.slots().into_iter().enumerate() {
+            if part.is_none() && old[i].is_some() {
+                *part = *old[i];
+                observation.carried[i] = Some(prev.carried[i].unwrap_or(prev.observed));
+            }
+        }
     }
+    *slot = Some(observation);
 }
 
 struct SharedInbox {
@@ -650,6 +701,7 @@ struct SharedInbox {
     matched: Vec<Option<Observation>>,
     unresolved: VecDeque<Observation>,
     rejected_rpas: VecDeque<(u64, Instant)>,
+    joybuds: joybuds::Nearby,
 }
 
 impl SharedInbox {
@@ -660,6 +712,7 @@ impl SharedInbox {
             matched: vec![None; count],
             unresolved: VecDeque::new(),
             rejected_rpas: VecDeque::new(),
+            joybuds: joybuds::Nearby::default(),
         }
     }
 
@@ -866,7 +919,7 @@ fn watcher_handler<T: Interface + RuntimeType>(
     unsafe { BleDelegate::into_interface(move |arg: *mut c_void| call(T::from_raw_borrowed(&arg))) }
 }
 
-fn activate_apple_watcher() -> Result<BluetoothLEAdvertisementWatcher> {
+fn activate_watcher(company: Option<u16>) -> Result<BluetoothLEAdvertisementWatcher> {
     // Activate directly via RoActivateInstance rather than projected `::new()` so no static
     // FactoryCache survives across RoUninitialize and subsequent plugin DLL reloads.
     // SAFETY: Called on an initialized WinRT STA with a live HSTRING class name.
@@ -875,10 +928,14 @@ fn activate_apple_watcher() -> Result<BluetoothLEAdvertisementWatcher> {
             .cast()?;
     watcher.SetScanningMode(BluetoothLEScanningMode::Passive)?;
 
+    // 两种设备同时在线时，两个厂商条件不能作为同一帧的联合过滤器，改由回调按公司号分流。
+    let Some(company) = company else {
+        return Ok(watcher);
+    };
     // SAFETY: Called on an initialized WinRT STA with a live HSTRING class name.
     let mfg: BluetoothLEManufacturerData =
         unsafe { RoActivateInstance(&HSTRING::from(BluetoothLEManufacturerData::NAME)) }?.cast()?;
-    mfg.SetCompanyId(APPLE_COMPANY_ID)?;
+    mfg.SetCompanyId(company)?;
     watcher
         .AdvertisementFilter()?
         .Advertisement()?
@@ -910,18 +967,13 @@ fn read_ibuffer_bytes(buffer: &IBuffer, out: &mut [u8]) -> Option<usize> {
 fn handle_received_advertisement(
     inbox: &Mutex<SharedInbox>,
     packet_event: &Event,
+    company: Option<u16>,
     args: &BluetoothLEAdvertisementReceivedEventArgs,
 ) {
-    let Ok(address) = args.BluetoothAddress() else {
-        return;
-    };
-    let Ok(addr_type) = args.BluetoothAddressType() else {
-        return;
-    };
     let Ok(adv) = args.Advertisement() else {
         return;
     };
-    let Ok(sections) = adv.GetManufacturerDataByCompanyId(APPLE_COMPANY_ID) else {
+    let Ok(sections) = adv.ManufacturerData() else {
         return;
     };
     let Ok(count) = sections.Size() else {
@@ -937,7 +989,10 @@ fn handle_received_advertisement(
         let Ok(section) = sections.GetAt(i) else {
             continue;
         };
-        if section.CompanyId().ok() != Some(APPLE_COMPANY_ID) {
+        let Ok(id @ (APPLE_COMPANY_ID | joybuds::COMPANY)) = section.CompanyId() else {
+            continue;
+        };
+        if company.is_some_and(|filter| filter != id) {
             continue;
         }
         let Ok(buffer) = section.Data() else {
@@ -946,6 +1001,19 @@ fn handle_received_advertisement(
         let Some(len) = read_ibuffer_bytes(&buffer, &mut buf) else {
             continue;
         };
+        if id == joybuds::COMPANY {
+            // 黑鲨包只按近场信号和载荷分组，不能进入 Apple 地址解析或配对查询。
+            if let Ok(rssi) = args.RawSignalStrengthInDBm()
+                && let Ok(mut state) = inbox.lock()
+            {
+                let now = Instant::now();
+                state.joybuds.observe(&buf[..len], rssi, now);
+                if state.joybuds.reading(now).is_some() {
+                    let _ = packet_event.signal();
+                }
+            }
+            continue;
+        }
         if let Some(msg) = parse(&buf[..len])
             && msg.batteries.has_any()
         {
@@ -956,12 +1024,17 @@ fn handle_received_advertisement(
     let Some(message) = parsed else {
         return;
     };
+    let (Ok(address), Ok(addr_type)) = (args.BluetoothAddress(), args.BluetoothAddressType())
+    else {
+        return;
+    };
 
     let observation = Observation {
         address,
         model: message.model,
         batteries: message.batteries,
         observed: Instant::now(),
+        carried: [None; 3],
         // 至少两次近距离广播，忽略 Windows 的无效 RSSI（-127 或 0）。
         close_packets: u8::from(
             args.RawSignalStrengthInDBm()
@@ -989,8 +1062,9 @@ impl WatcherRegistration {
         inbox: Arc<Mutex<SharedInbox>>,
         packet_event: Event,
         aborted: Arc<AtomicBool>,
+        company: Option<u16>,
     ) -> Result<Self> {
-        let watcher = activate_apple_watcher()?;
+        let watcher = activate_watcher(company)?;
         let stopped = Event::new()?;
         let mut reg = Self {
             watcher,
@@ -1002,7 +1076,7 @@ impl WatcherRegistration {
         let on_received = watcher_handler(
             move |args: Option<&BluetoothLEAdvertisementReceivedEventArgs>| {
                 let args = args.ok_or_else(|| Error::from(E_POINTER))?;
-                handle_received_advertisement(&inbox, &packet_event, args);
+                handle_received_advertisement(&inbox, &packet_event, company, args);
                 Ok(())
             },
         );
@@ -1042,6 +1116,7 @@ impl Drop for WatcherRegistration {
 }
 
 struct WatcherSession {
+    receiver: Option<String>,
     inbox: Arc<Mutex<SharedInbox>>,
     packet_event: Event,
     aborted: Arc<AtomicBool>,
@@ -1050,13 +1125,19 @@ struct WatcherSession {
 }
 
 impl WatcherSession {
-    fn start(groups: Vec<PairedAirPods>, batch: &Batch) -> Result<Self> {
+    fn start(groups: Vec<PairedAirPods>, receiver: Option<&str>, batch: &Batch) -> Result<Self> {
         let remaining = batch.remaining().ok_or_else(|| Error::from(E_UNEXPECTED))?;
         let startup_ms = remaining.as_millis().min(u128::from(WATCHER_START_MAX_MS)) as u32;
         if startup_ms == 0 {
             return Err(Error::from(E_UNEXPECTED));
         }
 
+        let company = match (groups.is_empty(), receiver) {
+            (true, None) => return Err(Error::from(E_UNEXPECTED)),
+            (true, Some(_)) => Some(joybuds::COMPANY),
+            (false, None) => Some(APPLE_COMPANY_ID),
+            (false, Some(_)) => None,
+        };
         let mta = Mta::acquire()?;
         let inbox = Arc::new(Mutex::new(SharedInbox::new(groups)));
         let packet_event = Event::new()?;
@@ -1074,7 +1155,8 @@ impl WatcherSession {
         let worker = Worker::spawn(mta, move |initialized| {
             let mut reg = None;
             let result = initialized.and_then(|()| {
-                let r = WatcherRegistration::new(worker_inbox, worker_packet, worker_aborted)?;
+                let r =
+                    WatcherRegistration::new(worker_inbox, worker_packet, worker_aborted, company)?;
                 let started = r.watcher.Start();
                 reg = Some(r);
                 started
@@ -1094,6 +1176,7 @@ impl WatcherSession {
         })?;
 
         let session = Self {
+            receiver: receiver.map(str::to_owned),
             inbox,
             packet_event,
             aborted,
@@ -1122,7 +1205,9 @@ impl WatcherSession {
     }
 
     fn ready(&self) -> bool {
-        self.inbox.lock().is_ok_and(|s| s.ready())
+        self.inbox
+            .lock()
+            .is_ok_and(|mut s| s.ready() || s.joybuds.reading(Instant::now()).is_some())
     }
 
     fn take_pending(&self) -> (Vec<Option<Observation>>, Vec<Observation>) {
@@ -1328,30 +1413,41 @@ impl Monitor {
         self.retry_after = None;
     }
 
-    pub fn collect(&mut self, base: &[Device], out: &mut Overrides, batch: &Batch) {
+    pub fn collect(
+        &mut self,
+        base: &[Device],
+        receiver: Option<&str>,
+        out: &mut Overrides,
+        batch: &Batch,
+    ) {
+        // 即使本轮预算已耗尽，也不能让旧接收器继续收包或把缓存带到新设备。
+        if self
+            .watcher
+            .as_ref()
+            .is_some_and(|s| s.receiver.as_deref() != receiver || s.is_aborted())
+        {
+            self.watcher = None;
+        }
         if batch.remaining().is_none() {
             return;
         }
 
-        // Fast exit: do zero PnP or BLE watcher work when no connected Bluetooth devices exist.
-        if !base.iter().any(|d| d.connected && d.bluetooth) {
+        let discovered: Vec<_> = if base.iter().any(|d| d.connected && d.bluetooth) {
+            let Some(nodes) = scan_pnp_nodes(batch) else {
+                return;
+            };
+            base.iter()
+                .filter_map(|dev| PairedAirPods::from_device(dev, &nodes))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if discovered.is_empty() && receiver.is_none() {
             self.reset();
             return;
         }
-
-        let Some(nodes) = scan_pnp_nodes(batch) else {
-            return;
-        };
-
-        let discovered: Vec<PairedAirPods> = base
-            .iter()
-            .filter_map(|dev| PairedAirPods::from_device(dev, &nodes))
-            .collect();
-
-        // Stop watcher immediately and free background STA when no connected AirPods remain.
-        if discovered.is_empty() {
-            self.reset();
-            return;
+        if self.tracked.is_empty() != discovered.is_empty() {
+            self.watcher = None;
         }
 
         let mut old_tracked = std::mem::take(&mut self.tracked);
@@ -1377,37 +1473,36 @@ impl Monitor {
             })
             .collect();
 
-        if self
-            .watcher
-            .as_ref()
-            .is_some_and(WatcherSession::is_aborted)
-        {
-            self.watcher = None;
-        }
-
         let mut effective_groups: Vec<PairedAirPods> = self
             .tracked
             .iter()
             .map(TrackedAirPods::effective_group)
             .collect();
 
+        let first_joybuds = self.watcher.is_none() && receiver.is_some();
         if let Some(session) = &self.watcher {
             session.sync_groups(&effective_groups);
         } else if self.retry_after.is_none_or(|at| Instant::now() >= at) {
-            match WatcherSession::start(effective_groups.clone(), batch) {
+            match WatcherSession::start(effective_groups.clone(), receiver, batch) {
                 Ok(session) => {
                     self.watcher = Some(session);
                     self.retry_after = None;
                 }
                 Err(_) => {
-                    self.retry_after = Some(Instant::now() + WATCHER_RETRY_BACKOFF);
+                    let backoff = if receiver.is_some() {
+                        Duration::from_secs(60)
+                    } else {
+                        WATCHER_RETRY_BACKOFF
+                    };
+                    self.retry_after = Some(Instant::now() + backoff);
                 }
             }
         }
 
         // When a newly connected AirPods has no cached reading yet, listen briefly on the STA
         // (waking early when a reading is ready or `batch.stop` fires).
-        let needs_initial_reading = self.tracked.iter().any(|t| t.reading.is_none());
+        let needs_initial_reading =
+            first_joybuds || self.tracked.iter().any(|t| t.reading.is_none());
         if needs_initial_reading
             && let Some(session) = &self.watcher
             && let Some(remaining) = batch.remaining()
@@ -1415,7 +1510,13 @@ impl Monitor {
             // SAFETY: `session.packet_event` is a live manual-reset event handle.
             let _ = unsafe { ResetEvent(session.packet_event.handle()) };
             if !session.ready() {
-                let wait_ms = remaining.as_millis().min(u128::from(INITIAL_LISTEN_MS)) as u32;
+                // 黑鲨约每秒一帧，仅首次启动在共用预算内等两帧。
+                let initial_ms = if first_joybuds {
+                    2200
+                } else {
+                    INITIAL_LISTEN_MS
+                };
+                let wait_ms = remaining.as_millis().min(u128::from(initial_ms)) as u32;
                 if wait_ms > 0 {
                     let _ = dispatch_until(
                         &[batch.stop.handle(), session.packet_event.handle()],
@@ -1426,6 +1527,12 @@ impl Monitor {
         }
 
         if let Some(session) = &self.watcher {
+            if let Some(id) = receiver
+                && let Ok(mut state) = session.inbox.lock()
+                && let Some((until, reading)) = state.joybuds.reading(Instant::now())
+            {
+                out.joybuds = Some((id.to_owned(), until, reading));
+            }
             let (matched, unresolved) = session.take_pending();
             for (item, obs) in self.tracked.iter_mut().zip(matched) {
                 if let Some(obs) = obs {
@@ -1490,7 +1597,7 @@ impl Monitor {
                 item.reading = None;
             }
             if let Some(obs) = item.reading
-                && let Some(ov) = to_override(obs.batteries)
+                && let Some(ov) = to_override(obs.current(now))
             {
                 out.by_id.insert(item.base_group.key.clone(), ov);
             }
@@ -1535,14 +1642,17 @@ mod tests {
                 left: Some(Battery {
                     percent: 80,
                     charging: true,
+                    in_case: true,
                 }),
                 right: Some(Battery {
                     percent: 40,
                     charging: false,
+                    in_case: false,
                 }),
                 case: Some(Battery {
                     percent: 100,
                     charging: true,
+                    in_case: false,
                 }),
                 headset: None,
             },
@@ -1567,6 +1677,7 @@ mod tests {
                 left: Some(Battery {
                     percent: 0,
                     charging: false,
+                    in_case: false,
                 }),
                 right: None,
                 case: None,
@@ -1581,6 +1692,7 @@ mod tests {
                     Some(Battery {
                         percent: step * 10,
                         charging,
+                        in_case: false,
                     })
                 );
             }
@@ -1600,6 +1712,7 @@ mod tests {
                     headset: Some(Battery {
                         percent: 70,
                         charging: true,
+                        in_case: false,
                     }),
                     ..Batteries::default()
                 }
@@ -1620,8 +1733,12 @@ mod tests {
     fn supports_all_airpods_pids_and_rejects_short_or_unsupported_frames() {
         let earbud_models = [
             0x2002, 0x200e, 0x200f, 0x2013, 0x2014, 0x2019, 0x201b, 0x2024, 0x2027, 0x2030, 0x2036,
+            0x200b, 0x2011, 0x2012, 0x2016, 0x2026,
         ];
-        let headset_models = [0x200a, 0x201f, 0x202d];
+        let headset_models = [
+            0x200a, 0x201f, 0x202d, 0x2003, 0x2005, 0x2006, 0x2009, 0x200c, 0x200d, 0x2010, 0x2017,
+            0x2025,
+        ];
 
         for model in earbud_models {
             assert!(
@@ -1637,7 +1754,12 @@ mod tests {
                 "expected supported headset PID {model:#06x}"
             );
             assert!(is_headset(model));
-            assert!(parse(&pairing(model, 0x00, 0xf8, 0x20)).is_some());
+            let high = parse(&pairing(model, 0x00, 0x90, 0x20)).unwrap();
+            let reading = to_override(high.batteries).unwrap();
+            assert_eq!(
+                (reading.battery, reading.charging, reading.parts),
+                (Some(90), Some(true), None)
+            );
         }
 
         assert!(same_model(0x201f, 0x202d));
@@ -1661,7 +1783,7 @@ mod tests {
         wrong_prefix[2] = 0x00;
         assert_eq!(parse(&wrong_prefix), None);
 
-        for unsupported in [0x0000, 0x2001, 0x2003, 0x2009, 0x2037, 0xFFFF] {
+        for unsupported in [0x0000, 0x2001, 0x2004, 0x2008, 0x2037, 0xFFFF] {
             assert!(!supports_model(unsupported));
             assert_eq!(parse(&pairing(unsupported, 0, 0x80, 0)), None);
         }
@@ -1810,22 +1932,15 @@ mod tests {
     #[test]
     fn override_mapping_prioritizes_lowest_earbud_and_merges_into_overrides() {
         // Both earbuds active + lower case battery: overall battery picks lowest earbud (40%), NOT case (20%).
-        let both_worn = Batteries {
-            left: Some(Battery {
-                percent: 70,
-                charging: false,
-            }),
-            right: Some(Battery {
-                percent: 40,
-                charging: false,
-            }),
-            case: Some(Battery {
-                percent: 20,
-                charging: true,
-            }),
-            headset: None,
+        let read = |flags, levels, charge| {
+            to_override(
+                parse(&pairing(0x2014, flags, levels, charge))
+                    .unwrap()
+                    .batteries,
+            )
+            .unwrap()
         };
-        let ov = to_override(both_worn).unwrap();
+        let ov = read(0x20, 0x47, 0x42);
         assert_eq!(
             ov,
             BtDeviceOverride {
@@ -1849,52 +1964,22 @@ mod tests {
             }
         );
 
-        // One earbud charging in case (30%), one worn in ear (80%): overall charging is false while actively worn.
-        let one_in_case = Batteries {
-            left: Some(Battery {
-                percent: 30,
-                charging: true,
-            }),
-            right: Some(Battery {
-                percent: 80,
-                charging: false,
-            }),
-            case: Some(Battery {
-                percent: 90,
-                charging: false,
-            }),
-            headset: None,
-        };
-        let ov_mixed = to_override(one_in_case).unwrap();
-        assert_eq!(ov_mixed.battery, Some(30));
+        // 左耳充电时只用右耳；满电停充后仍按入盒标志判断，入耳标志优先。
+        let ov_mixed = read(0x20, 0x83, 0x19);
+        assert_eq!(ov_mixed.battery, Some(80));
         assert_eq!(ov_mixed.charging, Some(false));
+        assert_eq!(ov_mixed.parts.unwrap().left.unwrap().battery, 30);
+        assert_eq!(read(0x04, 0x72, 0x06).battery, Some(70));
+        assert_eq!(read(0x40, 0x27, 0x06).battery, Some(70));
+        assert_eq!(read(0x46, 0x72, 0x06).battery, Some(20));
+        assert_eq!(read(0x44, 0xaa, 0x06).battery, Some(60));
+        assert_eq!(read(0x20, 0x65, 0x32).battery, Some(20));
 
-        // Both earbuds charging in case: overall charging is true.
-        let both_charging = Batteries {
-            left: Some(Battery {
-                percent: 50,
-                charging: true,
-            }),
-            right: Some(Battery {
-                percent: 60,
-                charging: true,
-            }),
-            case: None,
-            headset: None,
-        };
-        let ov_charging = to_override(both_charging).unwrap();
+        let ov_charging = read(0x20, 0x65, 0x3f);
         assert_eq!(ov_charging.battery, Some(50));
         assert_eq!(ov_charging.charging, Some(true));
 
-        // Fallback to case only when neither earbud reports.
-        let case_only = Batteries {
-            case: Some(Battery {
-                percent: 60,
-                charging: true,
-            }),
-            ..Batteries::default()
-        };
-        let ov_case = to_override(case_only).unwrap();
+        let ov_case = read(0x20, 0xff, 0x46);
         assert_eq!(ov_case.battery, Some(60));
         assert_eq!(ov_case.charging, Some(true));
 
@@ -1917,6 +2002,33 @@ mod tests {
         assert_eq!(applied[0].charging, Some(false));
         assert!(applied[0].approximate);
         assert_eq!(applied[0].parts, ov.parts);
+    }
+
+    #[test]
+    fn verified_partial_frames_keep_each_side_only_for_its_own_window() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let frame = |secs, levels, charge| Observation {
+            observed: at(secs),
+            address: 0x111222333444,
+            model: 0x2012,
+            batteries: parse(&pairing(0x2012, 0x20, levels, charge))
+                .unwrap()
+                .batteries,
+            close_packets: 0,
+            carried: [None; 3],
+        };
+        let mut slot = None;
+        record_latest(&mut slot, frame(0, 0xf3, 0x14));
+        record_latest(&mut slot, frame(20, 0x6f, 0x0f));
+        record_latest(&mut slot, frame(50, 0x7f, 0x0f));
+        let merged = slot.unwrap().current(at(60));
+        assert_eq!(merged.left.unwrap().percent, 30);
+        assert_eq!(merged.case.unwrap().percent, 40);
+        assert_eq!(to_override(merged).unwrap().battery, Some(70));
+        let expired = slot.unwrap().current(at(61));
+        assert!(expired.left.is_none() && expired.case.is_none());
+        assert_eq!(expired.right.unwrap().percent, 70);
     }
 
     #[test]
@@ -1953,6 +2065,7 @@ mod tests {
             batteries: adv.batteries,
             observed: now,
             close_packets: 1,
+            carried: [None; 3],
         };
         let random = BluetoothAddressType::Random;
         let candidate = |inbox: &mut SharedInbox, at| {
@@ -2025,10 +2138,12 @@ mod tests {
             address: rpa,
             model: 0x2024,
             close_packets: 0,
+            carried: [None; 3],
             batteries: Batteries {
                 left: Some(Battery {
                     percent: 90,
                     charging: false,
+                    in_case: false,
                 }),
                 ..Batteries::default()
             },

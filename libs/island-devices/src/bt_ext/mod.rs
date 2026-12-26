@@ -3,9 +3,11 @@
 pub(crate) mod airpods;
 pub(crate) mod bas_gatt;
 pub(crate) mod huawei;
+pub(crate) mod joybuds;
+pub(crate) mod phone_link;
 pub(crate) mod xbox;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use crate::{
     battery::Batch,
@@ -29,6 +31,8 @@ pub(crate) struct Overrides {
     by_classic: BTreeMap<u64, BtDeviceOverride>,
     // 仅有经典蓝牙配对时推断的 Pro 广播，不能覆盖 Windows 或已确认身份的读数。
     nearby_pro: Option<(String, BtDeviceOverride)>,
+    // USB 音频端点可能在耳机关机后仍启用；即使未再触发后台采集，也要让广播读数到期。
+    joybuds: Option<(String, Instant, BtDeviceOverride)>,
 }
 
 impl Overrides {
@@ -37,6 +41,7 @@ impl Overrides {
             && self.by_id.is_empty()
             && self.by_mac.is_empty()
             && self.nearby_pro.is_none()
+            && self.joybuds.is_none()
         {
             return base;
         }
@@ -49,6 +54,14 @@ impl Overrides {
                 .by_id
                 .get(&dev.id.to_ascii_uppercase())
                 .or_else(|| dev.macs.iter().find_map(|m| self.by_mac.get(m)))
+                .or_else(|| {
+                    let (id, until, reading) = self.joybuds.as_ref()?;
+                    (dev.connected
+                        && !dev.bluetooth
+                        && id.eq_ignore_ascii_case(&dev.id)
+                        && Instant::now() < *until)
+                        .then_some(reading)
+                })
                 .or_else(|| {
                     let (id, reading) = self.nearby_pro.as_ref()?;
                     (dev.connected && dev.battery.is_none() && id.eq_ignore_ascii_case(&dev.id))
@@ -86,6 +99,7 @@ impl Overrides {
 
 pub(crate) fn collect_overrides(
     base: &[Device],
+    joybuds: Option<&str>,
     airpods_monitor: &mut airpods::Monitor,
     gatt_cache: &mut bas_gatt::Cache,
     huawei_cache: Option<&mut huawei::Cache>,
@@ -93,7 +107,7 @@ pub(crate) fn collect_overrides(
 ) -> Overrides {
     let mut out = Overrides::default();
     gatt_cache.collect(base, &mut out, batch);
-    airpods_monitor.collect(base, &mut out, batch);
+    airpods_monitor.collect(base, joybuds, &mut out, batch);
     // 失败时可用旧快照展示系统电量，但不能据此发起连接。
     if let Some(cache) = huawei_cache {
         cache.collect(base, &mut out, batch);

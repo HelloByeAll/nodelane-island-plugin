@@ -82,8 +82,19 @@ fn query_interrupt_battery<T>(
     for _ in 0..max_reports {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let reply = handle.read_raw(batch, remaining)?;
+        // 休眠、错误或本次查询的无效回复均结束本轮，不能再从队列里捡旧电量。
+        if reply.iter().all(|&b| b == 0)
+            || reply.first() == request.first()
+                && (reply.get(1..3) == Some(&[0xFF, 0xAA])
+                    || reply.first() == Some(&0xCC) && reply.get(5..7) == Some(&[0xFF, 0xAA]))
+        {
+            return None;
+        }
         if let Some(sample) = decode(&reply) {
             return Some(sample);
+        }
+        if reply.starts_with(request) {
+            return None;
         }
     }
     None
@@ -94,7 +105,6 @@ fn query_interrupt_battery<T>(
 // ===========================================================================
 
 const ASUS_ECHO_12_07: (u8, u8) = (0x12, 0x07);
-const ASUS_ECHO_12_01: (u8, u8) = (0x12, 0x01);
 const ASUS_ERROR_FF_AA: (u8, u8) = (0xFF, 0xAA);
 const ASUS_REQUEST_12_07: [u8; 3] = [0x00, 0x12, 0x07];
 const ASUS_PACKET_LEN: usize = 65;
@@ -103,15 +113,15 @@ const OMNI_PID: u16 = 0x1ACE;
 const OMNI_INTERFACE: u8 = 2;
 const OMNI_PAGE_KEYBOARD: u16 = 0xFF00;
 const OMNI_PAGE_MOUSE: u16 = 0xFF01;
-const OMNI_PAGE_CONTROL: u16 = 0xFF02;
 const OMNI_PACKET_LEN: usize = 64;
 const OMNI_PAIRS_REQUEST: [u8; 4] = [0x01, 0xA0, 0x00, 0x00];
 const OMNI_MOUSE_REQUEST: [u8; 3] = [0x03, 0x12, 0x07];
 const OMNI_KEYBOARD_REQUEST: [u8; 3] = [0x02, 0x12, 0x01];
 
-const HARPE_II_RECEIVER_PID: u16 = 0x1AD0;
+const SPEEDNOVA_PID: u16 = 0x1AD0;
+const GLADIUS_IV_PID: u16 = 0x1DBF;
+const AZOTH_PID: u16 = 0x1A85;
 const HARPE_II_CABLE_PID: u16 = 0x1C69;
-const SPEEDNOVA_AZOTH_96_HE_PID: u16 = 0x1C12;
 
 const ROG_FALCHION_WIRELESS_PID: u16 = 0x193E;
 const ROG_DELTA_II_PID: u16 = 0x1AFA;
@@ -136,11 +146,13 @@ fn query_asus(
 ) -> Option<Vec<UsbReading>> {
     match receiver.pid {
         ROG_FALCHION_WIRELESS_PID => query_rog_falchion_wireless(receiver, batch),
-        ROG_DELTA_II_PID => query_rog_delta_ii(receiver, batch),
+        ROG_DELTA_II_PID => query_rog_delta_ii(receiver, "ROG Delta II", batch),
+        0x1D41 => query_rog_delta_ii(receiver, "ROG Delta II KJP", batch),
+        0x1B82 | 0x1B84 => query_rog_delta_ii(receiver, "ROG Pelta", batch),
         ROG_CETRA_SPEEDNOVA_PID => query_rog_cetra_speednova(receiver, batch),
         ROG_RAIKIRI_II_PID => query_rog_raikiri_ii(receiver, batch),
-        OMNI_PID => query_rog_omni(receiver, batch),
-        HARPE_II_RECEIVER_PID => query_rog_speednova_receiver(receiver, batch),
+        AZOTH_PID => query_azoth(receiver, batch),
+        OMNI_PID | SPEEDNOVA_PID | GLADIUS_IV_PID => query_rog_omni(receiver, batch),
         HARPE_II_CABLE_PID => query_rog_harpe_ii_cable(receiver, batch),
         ROG_STRIX_GO_PID | ROG_STRIX_GO_WIRED_PID => query_rog_strix_go(receiver, batch),
         TUF_H3_PID => query_tuf_h3(receiver, activity, batch),
@@ -161,6 +173,11 @@ fn asus_known_mouse(pid: u16) -> Option<(&'static str, bool)> {
         0x1A1A | 0x1A18 => Some(("ROG Chakram X", false)),
         0x1A94 | 0x1A92 => Some(("ROG Harpe Ace Aim Lab Edition", false)),
         0x1A68 | 0x1A66 => Some(("ROG Keris Wireless Aimpoint", false)),
+        0x1B16 => Some(("ROG Keris II Ace", false)),
+        0x1C0C => Some(("ROG Keris II Origin", false)),
+        0x1D4C => Some(("ROG Keris II Origin KJP", false)),
+        0x1B63 => Some(("ROG Harpe Ace Mini", false)),
+        0x1B67 => Some(("ROG Harpe Ace Extreme", false)),
         0x1979 | 0x1977 => Some(("ROG Spatha X", false)),
         0x19F4 => Some(("TUF Gaming M4 Wireless", false)),
         0x1A8D => Some(("TX Gaming Mouse", false)),
@@ -195,7 +212,7 @@ fn omni_mouse_name(pid: u16) -> Option<&'static str> {
 /// Returns `(keyboard_name, battery_byte_index)` for keyboards paired to ROG Omni (`0B05:1ACE`).
 fn omni_keyboard_info(pid: u16) -> Option<(&'static str, usize)> {
     match pid {
-        0x1A85 => Some(("ROG Azoth", 6)),
+        AZOTH_PID => Some(("ROG Azoth", 6)),
         0x1B42 => Some(("ROG Azoth Extreme", 6)),
         0x1CF1 => Some(("ROG Azoth Extreme SE", 6)),
         0x1C25 => Some(("ROG Azoth X", 6)),
@@ -203,6 +220,15 @@ fn omni_keyboard_info(pid: u16) -> Option<(&'static str, usize)> {
         0x1B7A => Some(("ROG Strix Scope II 96 RX Wireless", 6)),
         0x1B06 => Some(("ROG Falchion RX Low Profile", 11)),
         0x1CEA => Some(("ROG Strix Morph 96 Wireless", 6)),
+        0x1E0C => Some(("ROG Strix Morph 96 X Wireless", 6)),
+        0x1E5D => Some(("ROG Strix Morph 96 Wireless PBZ", 6)),
+        0x1C12 | 0x1EC3 => Some(("ROG Azoth 96 HE", 6)),
+        0x1DA0 => Some(("ROG Azoth II", 6)),
+        0x1DA4 => Some(("ROG Azoth Extreme Edition 20", 6)),
+        0x1C31 => Some(("ROG Falcata", 6)),
+        0x1DF1 | 0x1E3D | 0x1E3E => Some(("ROG Falchion Ace 65 HE Wireless", 6)),
+        0x1E05 | 0x1E41 | 0x1E42 => Some(("ROG Falchion Ace TKL HE Wireless", 6)),
+        0x1D6A => Some(("ASUS TX75 Analog Gaming Keyboard", 6)),
         _ => None,
     }
 }
@@ -250,47 +276,67 @@ fn parse_asus_12_07(r: &[u8], steps_scale: bool) -> Option<(u8, bool, bool)> {
 }
 
 fn parse_omni_pairs(r: &[u8]) -> Vec<u16> {
-    if r.len() < 2 || (r[0], r[1]) != (OMNI_PAIRS_REQUEST[0], OMNI_PAIRS_REQUEST[1]) {
+    if r.len() != OMNI_PACKET_LEN || !r.starts_with(&OMNI_PAIRS_REQUEST[..2]) {
         return Vec::new();
     }
-    let mut pids = Vec::new();
-    let mut i = 5;
-    while i + 1 < r.len() {
-        let pid = u16::from_le_bytes([r[i], r[i + 1]]);
+    // 键盘电量偏移取决于型号。只接受零结尾、至多一鼠一键的已知配对表。
+    let mut pids = Vec::with_capacity(2);
+    for &[low, high, _, _] in r[5..].as_chunks::<4>().0 {
+        let pid = u16::from_le_bytes([low, high]);
         if pid == 0 {
-            break;
+            return pids;
+        }
+        let keyboard = omni_keyboard_info(pid).is_some();
+        let mouse = omni_mouse_name(pid).is_some()
+            || matches!(
+                pid,
+                0x1C6B
+                    | 0x1D7C
+                    | GLADIUS_IV_PID
+                    | 0x1DC2
+                    | 0x1DE0
+                    | 0x1E32
+                    | 0x1E4B
+                    | 0x1E4F
+                    | 0x1E52
+            );
+        if (!mouse && !keyboard)
+            || pids
+                .iter()
+                .any(|&other| omni_keyboard_info(other).is_some() == keyboard)
+        {
+            return Vec::new();
         }
         pids.push(pid);
-        i += 4;
     }
-    pids
-}
-
-fn is_omni_mouse_reply(r: &[u8]) -> bool {
-    r.len() >= 3 && r[0] == OMNI_MOUSE_REQUEST[0] && (r[1], r[2]) == ASUS_ECHO_12_07
-}
-
-fn is_omni_keyboard_reply(r: &[u8]) -> bool {
-    r.len() >= 3 && r[0] == OMNI_KEYBOARD_REQUEST[0] && (r[1], r[2]) == ASUS_ECHO_12_01
+    Vec::new()
 }
 
 fn parse_omni_mouse(r: &[u8]) -> Option<(u8, bool)> {
-    if !is_omni_mouse_reply(r) {
+    if r.len() != OMNI_PACKET_LEN || !r.starts_with(&OMNI_MOUSE_REQUEST) {
         return None;
     }
-    let (level, charging, _) = parse_asus_12_07(&r[1..], false)?;
-    Some((level, charging))
+    (1..=100).contains(&r[5]).then_some((r[5], r[10] != 0))
 }
 
-fn parse_omni_keyboard(r: &[u8], battery_byte: usize) -> Option<(u8, bool)> {
-    if !is_omni_keyboard_reply(r) || r.len() <= battery_byte.max(9) {
+fn parse_omni_keyboard(r: &[u8], pid: u16) -> Option<(u8, Option<bool>)> {
+    let (_, battery_byte) = omni_keyboard_info(pid)?;
+    // Win32 的未编号报告带前导 00，原版 Azoth 余下字段与 OMNI 的 02 报告对齐。
+    if !(r.len() == OMNI_PACKET_LEN && r.starts_with(&OMNI_KEYBOARD_REQUEST)
+        || pid == AZOTH_PID && r.len() == ASUS_PACKET_LEN && r.starts_with(&[0, 0x12, 1]))
+    {
         return None;
     }
     let level = r[battery_byte];
-    let charging = r[9] != 0;
-    if level > 100 || (level == 0 && !charging) {
+    if !(1..=100).contains(&level) {
         return None;
     }
+    // 仅这两款确认了充电字段，其他键盘只报电量。
+    let charging = match (pid, r[9]) {
+        (AZOTH_PID | 0x1B06, flag @ 0..=1) => Some(flag == 1),
+        (AZOTH_PID | 0x1B06, _) => return None,
+        _ => None,
+    };
     Some((level, charging))
 }
 
@@ -343,27 +389,32 @@ fn query_asus_12_07_mouse(
     steps_scale: bool,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    for col in &receiver.collections {
-        if col.interface != Some(0) || col.usage_page < 0xFF00 {
-            continue;
-        }
-        let Some(reply) = asus_ask(
-            col,
-            batch,
-            &ASUS_REQUEST_12_07,
-            ASUS_PACKET_LEN,
-            has_asus_echo,
-        ) else {
-            continue;
-        };
-        if let Some((level, charging, approx)) = parse_asus_12_07(&reply, steps_scale) {
-            return Some(vec![
-                UsbReading::named(name, Kind::Mouse, level, Some(charging))
-                    .with_approximate(approx),
-            ]);
-        }
+    let matches = |c: &Collection| {
+        (c.vid, c.pid) == (ASUS_VID, receiver.pid)
+            && c.interface == Some(0)
+            && c.usage_page >= 0xFF00
+            && (c.input_len, c.output_len) == (ASUS_PACKET_LEN, ASUS_PACKET_LEN)
+            && c.supports_pair(0, 0)
+    };
+    // 优先鼠标专用集合；旧固件的其他厂商用途只在通道唯一时使用。
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.usage_page, c.usage) == (0xFF01, 1) && matches(c)
+    })
+    .or_else(|| unique_collection(&receiver.collections, matches))?;
+    let reply = asus_ask(
+        col,
+        batch,
+        &ASUS_REQUEST_12_07,
+        ASUS_PACKET_LEN,
+        has_asus_echo,
+    )?;
+    if reply.len() != ASUS_PACKET_LEN - 1 {
+        return None;
     }
-    None
+    let (level, charging, approx) = parse_asus_12_07(&reply, steps_scale)?;
+    Some(vec![
+        UsbReading::named(name, Kind::Mouse, level, Some(charging)).with_approximate(approx),
+    ])
 }
 
 fn harpe_ii_model_name(receiver: &UsbReceiver, col: &Collection) -> &'static str {
@@ -399,133 +450,147 @@ fn query_rog_harpe_ii_cable(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec
     None
 }
 
-fn query_rog_speednova_receiver(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    // 1. Check SpeedNova control channel (MI_02, FF02:0001) for paired ROG Azoth 96 HE (0x1C12).
-    if let Some(ctrl) = receiver.collections.iter().find(|c| {
-        c.interface == Some(OMNI_INTERFACE) && (c.usage_page, c.usage) == (OMNI_PAGE_CONTROL, 1)
-    }) {
-        let pairs_reply = asus_ask(ctrl, batch, &OMNI_PAIRS_REQUEST, OMNI_PACKET_LEN, |r| {
-            !parse_omni_pairs(r).is_empty()
-        });
-        let pids = match pairs_reply {
-            Some(ref r) if r.len() == OMNI_PACKET_LEN => parse_omni_pairs(r),
-            _ => Vec::new(),
-        };
-        if pids.contains(&SPEEDNOVA_AZOTH_96_HE_PID) {
-            // Positively identified as Azoth 96 HE receiver; never fall through to Harpe II mouse query.
-            if any_keyboard_key_pressed() {
-                return None;
-            }
-            let kb_col = receiver.collections.iter().find(|c| {
-                c.interface == Some(OMNI_INTERFACE)
-                    && (c.usage_page, c.usage) == (OMNI_PAGE_KEYBOARD, 1)
-            })?;
-            let reply = asus_ask(
-                kb_col,
-                batch,
-                &OMNI_KEYBOARD_REQUEST,
-                OMNI_PACKET_LEN,
-                is_omni_keyboard_reply,
-            )?;
-            let (level, charging) = parse_omni_keyboard(&reply, 6)?;
-            return Some(vec![UsbReading::named(
-                "ROG Azoth 96 HE",
-                Kind::Keyboard,
-                level,
-                Some(charging),
-            )]);
-        }
-    }
+fn azoth_product(pid: u16, product: &str) -> bool {
+    product.eq_ignore_ascii_case(match pid {
+        AZOTH_PID => "ROG AZOTH",
+        OMNI_PID => "ROG OMNI RECEIVER",
+        SPEEDNOVA_PID => "ROG SPEEDNOVA 8K RECEIVER",
+        _ => return false,
+    })
+}
 
-    // 2. Otherwise query Harpe II Ace / Extreme on MI_02 & Col03 (FF01:0001).
-    for col in &receiver.collections {
-        if col.interface != Some(OMNI_INTERFACE)
-            || col.col != Some(3)
-            || (col.usage_page, col.usage) != (OMNI_PAGE_MOUSE, 1)
-        {
-            continue;
-        }
-        let Some(reply) = asus_ask(
-            col,
-            batch,
-            &OMNI_MOUSE_REQUEST,
-            OMNI_PACKET_LEN,
-            is_omni_mouse_reply,
-        ) else {
-            continue;
-        };
-        if let Some((level, charging)) = parse_omni_mouse(&reply) {
-            let name = harpe_ii_model_name(receiver, col);
-            return Some(vec![UsbReading::named(
-                name,
-                Kind::Mouse,
-                level,
-                Some(charging),
-            )]);
-        }
+fn query_azoth(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (ASUS_VID, AZOTH_PID)
+            && c.interface == Some(1)
+            && (c.usage_page, c.usage) == (OMNI_PAGE_KEYBOARD, 1)
+    })?;
+    if !azoth_product(AZOTH_PID, &col.product)
+        || (col.input_len, col.output_len) != (ASUS_PACKET_LEN, ASUS_PACKET_LEN)
+        || !col.supports_pair(0, 0)
+        || any_keyboard_key_pressed()
+    {
+        return None;
     }
-    None
+    let (level, charging) = query_interrupt_battery(
+        &mut col.open_read_write()?,
+        batch,
+        &[0, 0x12, 1],
+        4,
+        4,
+        Duration::from_millis(350),
+        |r| parse_omni_keyboard(r, AZOTH_PID),
+    )?;
+    Some(vec![UsbReading::named(
+        "ROG Azoth",
+        Kind::Keyboard,
+        level,
+        charging,
+    )])
+}
+
+fn omni_collection(receiver: &UsbReceiver, id: u8) -> Option<&Collection> {
+    // OMNI 每个报告独占一个同号集合，Gladius IV 仅在 MI_03 上提供鼠标通道。
+    let interface = match (receiver.pid, id) {
+        (OMNI_PID | SPEEDNOVA_PID, 1..=3) => OMNI_INTERFACE,
+        (GLADIUS_IV_PID, 3) => 3,
+        _ => return None,
+    };
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (ASUS_VID, receiver.pid)
+            && c.interface == Some(interface)
+            && c.col == Some(id)
+            && match id {
+                1 => c.usage_page >= 0xFF00,
+                2 => (c.usage_page, c.usage) == (OMNI_PAGE_KEYBOARD, 1),
+                _ => (c.usage_page, c.usage) == (OMNI_PAGE_MOUSE, 1),
+            }
+    })?;
+    ((col.input_len, col.output_len) == (OMNI_PACKET_LEN, OMNI_PACKET_LEN)
+        && col.unique_input_id() == Some(id)
+        && col.unique_output_id() == Some(id))
+    .then_some(col)
+}
+
+fn omni_read<T>(
+    col: &Collection,
+    batch: &Batch,
+    request: &[u8],
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    query_interrupt_battery(
+        &mut col.open_read_write()?,
+        batch,
+        request,
+        4,
+        4,
+        Duration::from_millis(350),
+        parse,
+    )
 }
 
 fn query_rog_omni(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let ctrl = receiver
-        .collections
-        .iter()
-        .find(|c| c.interface == Some(OMNI_INTERFACE) && c.usage_page == OMNI_PAGE_CONTROL)?;
-    let pairs_reply = asus_ask(ctrl, batch, &OMNI_PAIRS_REQUEST, OMNI_PACKET_LEN, |r| {
-        !parse_omni_pairs(r).is_empty()
-    })?;
-    let pids = parse_omni_pairs(&pairs_reply);
-    if pids.is_empty() {
-        return None;
-    }
-
+    // 鼠标有独立的电量通道，缺少配对表时仍可读取，但不能据共享 PID 猜测具体型号。
+    let mouse = omni_collection(receiver, 3).and_then(|col| {
+        let (level, charging) = omni_read(col, batch, &OMNI_MOUSE_REQUEST, parse_omni_mouse)?;
+        Some((col, level, charging))
+    });
+    let keyboard = omni_collection(receiver, 2)
+        .filter(|c| azoth_product(receiver.pid, &c.product) && !any_keyboard_key_pressed());
+    let ctrl = omni_collection(receiver, 1);
+    let pids = ctrl
+        .filter(|c| {
+            mouse.is_some() || keyboard.is_some() && azoth_product(receiver.pid, &c.product)
+        })
+        .and_then(|c| {
+            omni_read(c, batch, &OMNI_PAIRS_REQUEST, |r| {
+                r.starts_with(&OMNI_PAIRS_REQUEST[..2])
+                    .then(|| parse_omni_pairs(r))
+            })
+        })
+        .unwrap_or_default();
     let mut readings = Vec::new();
-
-    if let Some(mouse_name) = pids.iter().copied().find_map(omni_mouse_name)
-        && let Some(mouse_col) = receiver
-            .collections
+    if let Some((col, level, charging)) = mouse {
+        let name = pids
             .iter()
-            .find(|c| c.interface == Some(OMNI_INTERFACE) && c.usage_page == OMNI_PAGE_MOUSE)
-        && let Some(reply) = asus_ask(
-            mouse_col,
-            batch,
-            &OMNI_MOUSE_REQUEST,
-            OMNI_PACKET_LEN,
-            is_omni_mouse_reply,
-        )
-        && let Some((level, charging)) = parse_omni_mouse(&reply)
-    {
+            .copied()
+            .find_map(omni_mouse_name)
+            .unwrap_or_else(|| match receiver.pid {
+                GLADIUS_IV_PID => "ROG Gladius IV Ace",
+                SPEEDNOVA_PID
+                    if col.product_lower().contains("harpe")
+                        || receiver.product_lower().contains("harpe") =>
+                {
+                    harpe_ii_model_name(receiver, col)
+                }
+                SPEEDNOVA_PID => "ROG SpeedNova 8K 无线鼠标",
+                _ => "ROG Omni 无线鼠标",
+            });
         readings.push(UsbReading::slot(
             "mouse",
-            mouse_name,
+            name,
             Kind::Mouse,
             level,
             Some(charging),
         ));
     }
 
-    if let Some((kb_name, battery_byte)) = pids.iter().copied().find_map(omni_keyboard_info)
-        && !any_keyboard_key_pressed()
-        && let Some(kb_col) = receiver
-            .collections
+    if let Some(kb) = keyboard
+        && ctrl.is_some_and(|c| azoth_product(receiver.pid, &c.product))
+        && let Some((pid, name)) = pids
             .iter()
-            .find(|c| c.interface == Some(OMNI_INTERFACE) && c.usage_page == OMNI_PAGE_KEYBOARD)
-        && let Some(reply) = asus_ask(
-            kb_col,
-            batch,
-            &OMNI_KEYBOARD_REQUEST,
-            OMNI_PACKET_LEN,
-            is_omni_keyboard_reply,
-        )
-        && let Some((level, charging)) = parse_omni_keyboard(&reply, battery_byte)
+            .find_map(|&pid| omni_keyboard_info(pid).map(|(name, _)| (pid, name)))
+        && !any_keyboard_key_pressed()
+        && let Some((level, charging)) = omni_read(kb, batch, &OMNI_KEYBOARD_REQUEST, |r| {
+            parse_omni_keyboard(r, pid)
+        })
     {
         readings.push(UsbReading::slot(
             "kb",
-            kb_name,
+            name,
             Kind::Keyboard,
             level,
-            Some(charging),
+            charging,
         ));
     }
 
@@ -581,39 +646,41 @@ fn query_rog_falchion_wireless(receiver: &UsbReceiver, batch: &Batch) -> Option<
     )])
 }
 
-// --- ROG Delta II (`0B05:1AFA`) & ROG Cetra SpeedNova (`0B05:1AD3`) ---
+// --- ROG Delta II / Pelta / Cetra SpeedNova ---
 
 fn parse_rog_delta_ii_level(reply: &[u8]) -> Option<u8> {
-    if reply.len() == 64
-        && reply.starts_with(&[0xCC, 0x12, 0x07])
-        && reply[5..7] != [0xFF, 0xAA]
-        && (1..=100).contains(&reply[6])
-    {
-        Some(reply[6])
-    } else {
-        None
-    }
+    let level = *reply.get(6)?;
+    (reply.starts_with(&[0xCC, 0x12, 0x07, 0, 0]) && (1..=100).contains(&level)).then_some(level)
 }
 
 fn parse_rog_delta_ii_charging(reply: &[u8]) -> Option<bool> {
-    if reply.len() == 64 && reply.starts_with(&[0xCC, 0x12, 0x08]) {
-        match reply[5] {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }
-    } else {
-        None
+    match reply {
+        [0xCC, 0x12, 0x08, 0, 0, flag @ 0..=1, ..] => Some(*flag == 1),
+        _ => None,
     }
 }
 
-fn query_rog_delta_ii(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
+fn gearlink_headset_collection(receiver: &UsbReceiver) -> Option<&Collection> {
     let col = unique_collection(&receiver.collections, |c| {
-        c.interface == Some(3)
-            && (c.usage_page, c.usage) == (0xFF00, 0x0001)
-            && (c.input_len, c.output_len) == (64, 64)
-            && c.supports_pair(0xCC, 0xCC)
+        (c.vid, c.pid) == (ASUS_VID, receiver.pid) && (c.usage_page, c.usage) == (0xFF00, 0x0001)
     })?;
+    // GearLink 按集合实际长度填充；多报告集合不能用别的报告长度替代 CC。
+    if !(7..=4096).contains(&col.input_len)
+        || !(5..=4096).contains(&col.output_len)
+        || col.unique_input_id() != Some(0xCC)
+        || col.unique_output_id() != Some(0xCC)
+    {
+        return None;
+    }
+    Some(col)
+}
+
+fn query_rog_delta_ii(
+    receiver: &UsbReceiver,
+    name: &str,
+    batch: &Batch,
+) -> Option<Vec<UsbReading>> {
+    let col = gearlink_headset_collection(receiver)?;
     let mut handle = col.open_read_write()?;
     let level = query_interrupt_battery(
         &mut handle,
@@ -622,7 +689,7 @@ fn query_rog_delta_ii(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbRe
         4,
         8,
         Duration::from_millis(300),
-        parse_rog_delta_ii_level,
+        |r| parse_rog_delta_ii_level(r).filter(|_| r.len() == col.input_len),
     )?;
     let charging = query_interrupt_battery(
         &mut handle,
@@ -631,10 +698,10 @@ fn query_rog_delta_ii(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbRe
         4,
         8,
         Duration::from_millis(300),
-        parse_rog_delta_ii_charging,
+        |r| parse_rog_delta_ii_charging(r).filter(|_| r.len() == col.input_len),
     );
     Some(vec![UsbReading::named(
-        "ROG Delta II",
+        name,
         Kind::Headphones,
         level,
         charging,
@@ -664,11 +731,10 @@ fn parse_rog_cetra_charging_mask(reply: &[u8]) -> Option<u8> {
 }
 
 fn query_rog_cetra_speednova(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    let col = unique_collection(&receiver.collections, |c| {
-        (c.usage_page, c.usage) == (0xFF00, 0x0001)
-            && (c.input_len, c.output_len) == (64, 64)
-            && c.supports_pair(0xCC, 0xCC)
-    })?;
+    let col = gearlink_headset_collection(receiver)?;
+    if (col.input_len, col.output_len) != (64, 64) {
+        return None;
+    }
     let mut handle = col.open_read_write()?;
     let (overall, left, right) = query_interrupt_battery(
         &mut handle,
@@ -1001,7 +1067,20 @@ const VOID_LEGACY_MARKER: u8 = 0xB1;
 fn query_corsair(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
     match receiver.pid {
         HS80_USB_PID => query_corsair_hs80(receiver, BRAGI_ROUTE_DONGLE, Some(true), batch),
-        HS80_RECEIVER_PID => query_corsair_hs80(receiver, BRAGI_ROUTE_SUB1, None, batch),
+        HS80_RECEIVER_PID => {
+            let col = unique_collection(&receiver.collections, |c| {
+                (c.vid, c.pid) == (CORSAIR_VID, HS80_RECEIVER_PID)
+                    && (c.interface, c.col) == (Some(HS80_INTERFACE), Some(4))
+                    && (c.usage_page, c.usage) == (CORSAIR_VENDOR_PAGE, CORSAIR_CONTROL_USAGE)
+            })?;
+            if (col.input_len, col.output_len) != (BRAGI_MSG_SIZE, BRAGI_MSG_SIZE)
+                || col.unique_input_id() != Some(1)
+                || col.unique_output_id() != Some(2)
+            {
+                return None;
+            }
+            query_corsair_bragi_collection(receiver, col, batch)
+        }
         HS80_CHARGING_CABLE_PID => Some(vec![UsbReading {
             sub_key: String::new(),
             name: Some("Corsair HS80 RGB Wireless".to_owned()),
@@ -1124,7 +1203,8 @@ fn corsair_bragi_model(pid: u16) -> Option<(&'static str, Kind)> {
 fn is_bragi_bare_pid(pid: u16) -> bool {
     matches!(
         pid,
-        VIRTUOSO_SLIPSTREAM_PID
+        HS80_RECEIVER_PID
+            | VIRTUOSO_SLIPSTREAM_PID
             | VIRTUOSO_SE_RECEIVER_PID
             | VIRTUOSO_SE_CABLE_PID
             | VIRTUOSO_XT_RECEIVER_PID
@@ -1168,15 +1248,14 @@ fn write_corsair_report02_or_00(
     sub: u8,
     command: u8,
 ) -> bool {
-    let bare = [0x02, endpoint, sub, command];
     let framed = [0x00, 0x02, endpoint, sub, command];
-    let (first, second): (&[u8], &[u8]) = if col.output_len == 64 || col.supports_output(0x02) {
-        (&bare, &framed)
-    } else {
-        (&framed, &bare)
+    // 64 字节的 02 报告与带 00 槽的 65 字节报告共用负载，只按描述符选择一种。
+    let request = match col.output_len {
+        64 if col.supports_output(2) => &framed[1..],
+        65 if col.supports_output(0) => &framed[..],
+        _ => return false,
     };
-    handle.write(batch, first, Duration::from_millis(300))
-        || handle.write(batch, second, Duration::from_millis(300))
+    handle.write(batch, request, Duration::from_millis(300))
 }
 
 // --- 1. Corsair HS80 RGB Wireless (`0A69` direct USB / `0A6B` wireless receiver) ---
@@ -1188,11 +1267,11 @@ fn parse_hs80_usb_battery(report: &[u8], target: u8) -> Option<u8> {
     } else {
         report
     };
-    if r.len() < 6 || r[0] != 0x01 || r[1] != child || r[2] != BRAGI_CMD_GET || r[3] != 0x00 {
+    if r.len() != BRAGI_MSG_SIZE || !r.starts_with(&[1, child, BRAGI_CMD_GET, 0]) {
         return None;
     }
     let tenths = u16::from_le_bytes([r[4], r[5]]);
-    if tenths > BRAGI_LEVEL_MAX {
+    if !(10..=BRAGI_LEVEL_MAX).contains(&tenths) {
         return None;
     }
     Some((tenths / 10) as u8)
@@ -1251,22 +1330,7 @@ fn query_corsair_hs80(
 // --- 2. Corsair Void v2 / Virtuoso Max / HS80 Max (`2A08`, `2A02`, `0A97`) ---
 
 fn parse_void_v2_level(reply: &[u8]) -> Option<u8> {
-    let r = if reply.len() == BRAGI_MSG_SIZE + 1 && reply[0] == 0x00 {
-        &reply[1..]
-    } else {
-        reply
-    };
-    if r.len() < 6 {
-        return None;
-    }
-    if r.starts_with(&[0x01, 0x01, BRAGI_CMD_GET]) && r[3] != 0x00 {
-        return None;
-    }
-    let vendor = u16::from_le_bytes([r[4], r[5]]);
-    if vendor == 0 || vendor > BRAGI_LEVEL_MAX {
-        return None;
-    }
-    Some((vendor / 10) as u8)
+    parse_hs80_usb_battery(reply, BRAGI_ROUTE_SUB1)
 }
 
 fn query_corsair_void_v2(
@@ -1274,12 +1338,16 @@ fn query_corsair_void_v2(
     name: &'static str,
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
-    let col = receiver.collections.iter().find(|c| {
-        c.interface == Some(VOID_V2_CONTROL_INTERFACE)
+    let col = unique_collection(&receiver.collections, |c| {
+        (c.vid, c.pid) == (CORSAIR_VID, receiver.pid)
+            && c.interface == Some(VOID_V2_CONTROL_INTERFACE)
             && (c.usage_page, c.usage) == (CORSAIR_VENDOR_PAGE, CORSAIR_CONTROL_USAGE)
-            && c.input_len >= BRAGI_MSG_SIZE
-            && matches!(c.output_len, 64 | 65)
     })?;
+    match col.input_len {
+        64 if col.supports_input(1) => (),
+        65 if col.supports_input(0) => (),
+        _ => return None,
+    }
     let mut handle = col.open_read_write()?;
 
     // Minimal wake handshake (no software-mode switch, avoiding audible headset pop).
@@ -1600,12 +1668,32 @@ fn parse_bragi_reply_for_route(
     None
 }
 
+fn hs80_receiver_value(raw: &[u8], route: u8) -> Option<u16> {
+    if raw.len() != BRAGI_MSG_SIZE || !matches!(route, BRAGI_ROUTE_DONGLE | BRAGI_ROUTE_SUB1) {
+        return None;
+    }
+    // 两条路由均可能返回短头 01 02 00；长头多一个来源字节，须与请求的子设备一致。
+    match raw {
+        [1, BRAGI_CMD_GET, 0, lo, hi, ..] => Some(u16::from_le_bytes([*lo, *hi])),
+        [1, child, BRAGI_CMD_GET, 0, lo, hi, ..] if *child == route - BRAGI_ROUTE_DONGLE => {
+            Some(u16::from_le_bytes([*lo, *hi]))
+        }
+        _ => None,
+    }
+}
+
 fn parse_bragi_battery_for_route(
     raw: &[u8],
     pid: u16,
     route: u8,
     numbered_input: Option<bool>,
 ) -> Option<u8> {
+    if pid == HS80_RECEIVER_PID {
+        let value = hs80_receiver_value(raw, route)?;
+        return (10..=BRAGI_LEVEL_MAX)
+            .contains(&value)
+            .then_some((value / 10) as u8);
+    }
     if pid == VIRTUOSO_XT_CABLE_PID && route == BRAGI_ROUTE_DONGLE {
         let data = if raw.len() == BRAGI_MSG_SIZE + 1 && raw[0] == 0x00 {
             &raw[1..]
@@ -1632,6 +1720,13 @@ fn parse_bragi_charge_for_route(
     route: u8,
     numbered_input: Option<bool>,
 ) -> Option<bool> {
+    if pid == HS80_RECEIVER_PID {
+        return match hs80_receiver_value(raw, route)? {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+    }
     if pid == VIRTUOSO_XT_CABLE_PID && route == BRAGI_ROUTE_DONGLE {
         let data = if raw.len() == BRAGI_MSG_SIZE + 1 && raw[0] == 0x00 {
             &raw[1..]
@@ -1678,7 +1773,7 @@ fn bragi_fallback_routes(pid: u16) -> &'static [u8] {
     match pid {
         M65_CABLE_PID => &[BRAGI_ROUTE_DONGLE],
         VIRTUOSO_SE_CABLE_PID | VIRTUOSO_XT_CABLE_PID => &[BRAGI_ROUTE_DONGLE, BRAGI_ROUTE_SUB1],
-        VIRTUOSO_SE_RECEIVER_PID | VIRTUOSO_XT_RECEIVER_PID => {
+        VIRTUOSO_SE_RECEIVER_PID | VIRTUOSO_XT_RECEIVER_PID | HS80_RECEIVER_PID => {
             &[BRAGI_ROUTE_SUB1, BRAGI_ROUTE_DONGLE]
         }
         _ => &[BRAGI_ROUTE_SUB1],
@@ -1882,7 +1977,9 @@ fn query_corsair_bragi_collection(
 
     // 1. On wireless Slipstream dongles, probe `PROP_SUBDEVICES (0x36)` on dongle endpoint `0x08`
     //    to discover all active subdevices `1..=7` (`0x09..=0x0F`).
-    if !is_bragi_wired_pid(receiver.pid)
+    // HS80 仅查询 09/08 两条路径的电量和充电属性，不向接收器枚举子设备。
+    if receiver.pid != HS80_RECEIVER_PID
+        && !is_bragi_wired_pid(receiver.pid)
         && let Some(mask_reply) = session.ask_raw(
             BRAGI_ROUTE_DONGLE,
             BRAGI_PROP_SUBDEVICES,
@@ -2041,16 +2138,25 @@ mod tests {
 
         // Omni keyboard reply: Azoth family (level at byte 6, charging at byte 9).
         let azoth_reply = hex_report("02 12 01 00 00 00 5C 00 00 01", 64);
-        assert_eq!(parse_omni_keyboard(&azoth_reply, 6), Some((92, true)));
+        assert_eq!(
+            parse_omni_keyboard(&azoth_reply, AZOTH_PID),
+            Some((92, Some(true)))
+        );
 
         // Omni Falchion RX Low Profile reply (byte 6 is 0..10 gauge, byte 11 is exact %).
         let falchion_omni = hex_report("02 12 01 00 00 00 08 00 00 00 00 53", 64);
-        assert_eq!(parse_omni_keyboard(&falchion_omni, 11), Some((83, false)));
+        assert_eq!(
+            parse_omni_keyboard(&falchion_omni, 0x1B06),
+            Some((83, Some(false)))
+        );
 
         // Omni sleeping keyboard error (`02 FF AA`) and standby `0%` rejected.
-        assert_eq!(parse_omni_keyboard(&hex_report("02 FF AA 00", 64), 6), None);
         assert_eq!(
-            parse_omni_keyboard(&hex_report("02 12 01 00 00 00 00 00 00 00", 64), 6),
+            parse_omni_keyboard(&hex_report("02 FF AA 00", 64), AZOTH_PID),
+            None
+        );
+        assert_eq!(
+            parse_omni_keyboard(&hex_report("02 12 01 00 00 00 00 00 00 00", 64), AZOTH_PID),
             None
         );
 
@@ -2079,6 +2185,97 @@ mod tests {
         .unwrap();
         assert_eq!(dual[0].sub_key, "mouse");
         assert_eq!(dual[1].sub_key, "kb");
+    }
+
+    #[test]
+    fn azoth_direct_and_omni_require_distinct_reports_and_known_pairs() {
+        assert!(azoth_product(0x1A85, "Rog Azoth"));
+        assert!(!azoth_product(0x1AD0, "ROG OMNI RECEIVER"));
+        assert!(!azoth_product(0x1DBF, "ROG AZOTH"));
+        let mut direct = hex_report("00 12 01 00 00 00 30 00 00 01", 65);
+        assert_eq!(parse_omni_keyboard(&direct, 0x1A85), Some((48, Some(true))));
+        assert_eq!(parse_omni_keyboard(&direct, 0x1EC3), None);
+        direct[9] = 2;
+        assert_eq!(parse_omni_keyboard(&direct, 0x1A85), None);
+        let mut reply = hex_report("02 12 01 00 00 00 29 00 00 FF", 64);
+        for pid in [
+            0x1E0C, 0x1E5D, 0x1C12, 0x1EC3, 0x1DA0, 0x1DA4, 0x1C31, 0x1DF1, 0x1E3D, 0x1E3E, 0x1E05,
+            0x1E41, 0x1E42, 0x1D6A,
+        ] {
+            assert_eq!(parse_omni_keyboard(&reply, pid), Some((41, None)));
+        }
+        reply[6] = 0;
+        assert_eq!(parse_omni_keyboard(&reply, 0x1C12), None);
+        let mut pairs = hex_report("01 A0 00 00 00 31 1C 00 00 52 1E", 64);
+        assert_eq!(parse_omni_pairs(&pairs), [0x1C31, 0x1E52]);
+        assert!(parse_omni_pairs(&pairs[..63]).is_empty());
+        for pid in [0x1C31u16, 0x1DA0, 0xFFFE] {
+            pairs[9..11].copy_from_slice(&pid.to_le_bytes());
+            assert!(parse_omni_pairs(&pairs).is_empty());
+        }
+    }
+
+    #[test]
+    fn asus_wired_mouse_and_omni_paths_are_distinct() {
+        for pid in [0x1B16, 0x1C0C, 0x1D4C, 0x1B63, 0x1B67] {
+            assert!(matches!(asus_known_mouse(pid), Some((_, false))));
+        }
+        assert_eq!(asus_known_mouse(GLADIUS_IV_PID), None);
+        let mut frame = hex_report("03 12 07 00 00 1B 00 00 00 00 01", 64);
+        assert_eq!(parse_omni_mouse(&frame), Some((27, true)));
+        assert_eq!(parse_omni_mouse(&frame[..63]), None);
+        frame[5] = 0;
+        assert_eq!(parse_omni_mouse(&frame), None);
+    }
+
+    #[test]
+    fn pelta_rejects_sleep_error_and_unrelated_gearlink_frames() {
+        let mut frame = hex_report("CC 12 07 00 00 09 3A", 64);
+        assert_eq!(parse_rog_delta_ii_level(&frame), Some(58));
+        assert_eq!(parse_rog_delta_ii_level(&frame[..6]), None);
+        frame[3] = 9;
+        assert_eq!(parse_rog_delta_ii_level(&frame), None);
+        frame[3] = 0;
+        for value in [0, 0xFE, 0xFF] {
+            frame[6] = value;
+            assert_eq!(parse_rog_delta_ii_level(&frame), None);
+        }
+        assert_eq!(parse_rog_delta_ii_charging(&frame), None);
+    }
+
+    #[test]
+    fn hs80_receiver_checks_child_and_separates_charge_from_percent() {
+        assert_eq!(bragi_fallback_routes(HS80_RECEIVER_PID), &[9, 8]);
+        assert!(is_bragi_bare_pid(HS80_RECEIVER_PID));
+        let level = |r: &[u8], route| {
+            parse_bragi_battery_for_route(r, HS80_RECEIVER_PID, route, Some(true))
+        };
+        let state = |r: &[u8]| parse_bragi_charge_for_route(r, HS80_RECEIVER_PID, 9, Some(true));
+        let mut raw = hex_report("01 01 02 00 9A 01", 64);
+        assert_eq!(level(&raw, 9), Some(41));
+        assert_eq!(level(&raw, 8), None);
+        assert_eq!(level(&raw[..6], 9), None);
+        assert_eq!(state(&raw), None);
+        raw[4..6].copy_from_slice(&[1, 0]);
+        assert_eq!(level(&raw, 9), None);
+        assert_eq!(state(&raw), Some(true));
+        raw[4] = 2;
+        assert_eq!(state(&raw), Some(false));
+        raw[4] = 3;
+        assert_eq!(state(&raw), None);
+        raw[4] = 0;
+        assert_eq!(level(&raw, 9), None);
+        raw[1] = 0;
+        raw[4] = 120;
+        assert_eq!(level(&raw, 8), Some(12));
+        let mut compact = hex_report("01 02 00 21 02", 64);
+        for route in [8, 9] {
+            assert_eq!(level(&compact, route), Some(54));
+        }
+        compact[3..5].copy_from_slice(&[2, 0]);
+        assert_eq!(state(&compact), Some(false));
+        compact[2] = 5;
+        assert_eq!(state(&compact), None);
     }
 
     #[test]
@@ -2358,8 +2555,13 @@ mod tests {
             parse_void_v2_level(&hex_report("01 01 02 00 2A 03", 64)),
             Some(81)
         );
+        assert_eq!(parse_void_v2_level(&[1, 1, 2, 0, 42, 3]), None);
         assert_eq!(
             parse_void_v2_level(&hex_report("01 01 02 06 2A 03", 64)),
+            None
+        );
+        assert_eq!(
+            parse_void_v2_level(&hex_report("01 00 02 00 2A 03", 64)),
             None
         );
 

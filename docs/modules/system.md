@@ -19,20 +19,26 @@ island.on("unload", function() watch:cancel() end)
 
 `list(true)` 开启后台采集，立即返回当前快照（首次可能为空）。先监听 `island.devices.battery`，收到事件后调用 `list()` 读取缓存，不需要调用 `poll()`。短时间内的刷新请求会合并；`watch()` 失败或尚无快照时，后台也会补查设备列表。未开启后台采集的宿主调用者仍可用 `list()` 同步枚举。独立 LuaJIT 没有宿主事件队列，`list()` 会限时等待采集结果。
 
-「显示与设备」在启动、连接状态变化、手动刷新及按设置间隔（默认 30 秒，可关闭自动刷新）请求采集。刷新期间保留上次的电量和充电状态，收到回执后再一起更新面板、偏好页和低电量提醒。读取失败时保留原读数。
+「显示与设备」在启动、连接状态变化、手动刷新及按设置间隔（默认 30 秒，可关闭自动刷新）请求采集。刷新期间保留上次的电量和充电状态，收到回执后再一起更新面板、偏好页和低电量提醒。八爪鱼 6 查询失败、推送设备明确关机或读数过期时清除相应电量。
 
 `battery` 为 0–100 的整数，未知时为 `nil`；已知充电状态时附带布尔字段 `charging`，由档位或电压曲线估算时附带 `approximate = true`，分体耳机（如 AirPods、ROG Cetra、Sony PULSE Explore）附带 `parts = { left?, right?, case? }`（每项含 `battery` 与可选 `charging`）。设备 `kind` 含 `headphones`、`speaker`、`microphone`、`phone`、`camera`、`bluetooth`、`mouse`、`keyboard`、`gamepad`、`wireless`。
 
 「显示与设备」在胶囊、展开卡片和连接提示中使用双耳塞图标表示真无线耳机。优先根据分体读数判断，只有总电量时按 FreeClip、AirPods 等常见名称识别。头戴式耳机和无法判断的普通耳机仍使用原图标。电量卡片和偏好页按图标类型标注「真无线耳机」或「头戴式耳机」，卡片顶栏只显示设备数量。展开后，左侧图标外的电量环显示设备总电量，总电量未知时只显示图标。分体耳机右侧按左耳（L）、右耳（R）、充电盒分三列显示电量，各列按自身电量显示预警和告警颜色。闪电标在正在充电的部件旁，仅有整机充电状态时标在设备类型旁。缺少读数时显示灰色 `--`，设备明确上报的 `0%` 仍按零电量显示。收起时沿用耳机总电量，偏好页保留分体文字明细。
 
-连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器与 338+ 款已核实 2.4G USB 接收器：
+连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器、USB 接收器和部分有线设备。0.5.4 的 USB 接收器目录有 773 组 VID/PID。多个型号可能共用一组编号，同一型号也可能有多个接口。识别出接收器后，仍需外设在线、接口和回复符合协议才能显示电量。
+
+本版对照 [MyFinder 设备电量读取器 v2.0.9](https://github.com/wushuai0802/myfinder-device-battery/tree/43ea590cacabd3f365cf6c39f88ce43cf407ed07) 的 134 个读取器、2 个原生配置和 64 份内置方案核对协议，在 Rust 模块内实现。新增路径以公开协议、回包样本和离线测试验证，未逐台实测。固件差异、厂商软件独占、描述符不完整或无法区分同名设备时可能没有读数。
+
 - **蓝牙与分体耳机**：优先合并 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` 与 AEP 属性；支持 BLE GATT 电池服务（BAS 1.1 `0x180F`：`0x2A19` 电量与 `0x2BED` 充电状态）以及已配对 AirPods 的 Apple `0x004C` 连续互通被动广播（左耳、右耳、充电盒独立电量与充电标记）。
+- **Beats 和黑鲨耳机**：支持 14 个 Beats 型号标识，已确认身份的 Apple 耳机缺失部件读数最多沿用 60 秒。JoyBuds Plus 需匹配接收器、产品名和音频端点，连续收到同一近距离来源的广播后才显示。附近有其他同型号耳机时仍可能误匹配。
+- **手机连接**：只读 Microsoft Phone Link 在本地生成的 `StartMenuCompanion.json`，仅取已连接状态、电量和充电信息，不上传文件。支持中、英、日文卡片，文件超过 2 MiB 或距更新已满 30 分钟时跳过。无法可靠关联同一手机的蓝牙条目时，可能同时出现两项。
+- **蓝牙键鼠和手柄**：仅补充 Windows 已连接且容器匹配的设备。罗技 `046D:Bxxx` 通过 HID++ 2.0 查询；DualSense、DualShock 4、Joy-Con、Switch Pro 和部分八位堂手柄只监听已有报告。手柄只发送简化帧时保留系统读数，不主动切换模式。
 - **华为真无线耳机**：对已连接且名称匹配的经典蓝牙耳机（如 HUAWEI FreeClip 2、FreeClip、FreeArc、FreeBuds Pro 2 等）通过标准串口服务短暂查询电量。按设备报告的顺序展示左耳、右耳、充电盒和各自的充电状态，不推断实际佩戴方向。总电量优先用耳机报告值，缺失时采用有读数的耳机中较低的电量。盒电量不参与耳机低电量提醒。仅返回总电量或通道被其他程序占用时可回退到系统读数。FreeBuds 5i 不启用此查询。
   - 随设备刷新复用后台线程，同一连接每分钟最多查询一次，单次最多等待 3 秒并受整轮预算限制。失败后至少间隔 2 分钟重试，连续失败 3 次后暂停到重新连接。采集时不再复用 3 分钟前的分体数据，观察到断开时清除。若控制通道打开后 10 秒内检测到断开，本次插件加载期间不再探测该耳机。手动刷新也遵循以上限制。
   - 协议参考 [BrimDeck 的华为耳机解析](https://github.com/MoFeng2223/BrimDeck/blob/5b2deaef870b5387518df7e44d2f7468b61e68f5/src/BrimDeck.Core/Buds/HuaweiBuds.cs) 和 [EZBuds 的 FreeClip 2 协议记录](https://github.com/CenSher/EZBuds/blob/main/PROTOCOL.md)。在已连接 FreeClip 2 的 Windows 电脑上可运行 `cargo test -p island-devices live_freeclip_2 -- --ignored --nocapture` 核对实机读数。
 - **AirPods Pro**：支持一代、二代（Lightning、USB-C）和三代，广播电量按 10% 一档显示。优先按配对身份匹配。Windows 只配对经典蓝牙且没有电量读数时，若仅连接一副经系统确认型号的 AirPods Pro，尝试用同型号、近期唯一且连续收到的近距离广播估算。附近有多副同型号耳机时可能无法读取或误匹配。
 - **ATK N9 V2 大师版（Ultimate）耳机**：通过 2.4G 接收器（`373B:1262`）或 USB 数据线直连（`373B:1261`）读取电量百分比和充电状态。一个接收器与一个直连口同时接入时，保留接收器的设备设置，优先显示直连读数。蓝牙模式依赖 Windows 上报电量。
-- **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。
+- **Xbox 无线适配器**：识别 `045E:02E6/02FE` 并通过 `Windows.Gaming.Input` / `XInput` 映射实际在线的无线手柄及分段近似电量。仅在本轮没有已识别手柄时补充匿名无线 XInput 槽位，混接时可能少显示手柄。
 - **飞智八爪鱼 6 系列**：`37D7:2502` 支持 2.4G 接收器和 USB 直连。只对唯一的 `FFA0:0001` 厂商接口发送 `GET_INFO`。无编号报告的负载为 32 字节，Windows 输入、输出缓冲区各为 33 字节。电量每档约 10%；仅有充电状态时不显示百分比。休眠、无响应、档位未知或校验失败不会产生新的百分比。仅识别到游戏控制器接口时无法读取。
   - 协议依据：[Linux HID 补丁](https://lkml.iu.edu/2612.1/14208.html)与 [Apex 6 Pro 固件 9.0.6.8 的接收器及有线回包](https://github.com/mkaliaha/openflydigi/blob/db102f67af42e3d48bc4510a63571a4e1d8e2855/tests/fixtures/apex6-hardware.json)。插件端用上述回包做离线测试，仍需 Windows 实机确认。
 - **其他飞智手柄**：黑武士 4/5 Pro（`37D7:2401`）、冰原狼 4（`37D7:2414/2601`）和八爪鱼 5（`37D7:2501`）每档约 20%。黑武士 3 Pro、黑武士 4 Pro、八爪鱼 4 和冰原狼 1–3 代还可用 2.4G 接收器的 DInput 模式（`04B4:2412`），按回包区分型号。部分 XInput 固件隐藏厂商接口，无法读取电量。
@@ -48,11 +54,12 @@ island.on("unload", function() watch:cancel() end)
   - 启明星 2、Nova Vision、T3XS、风行者 2（Cyclone 2）、Cyclone 3、N3S 和 G7 Pro 8K 按型号读取 HID 厂商报告。普通 G7 Pro 的 Xbox 模式接收器（`3537:105E/106B/109C/10BB`）只使用能唯一匹配的 `Windows.Gaming.Input` 电量。
   - 超新星等手柄充电时可能只报告状态（`charging = true`、`battery = nil`）。此时面板显示充电图标和“充电中”，不显示上次的百分比，也不触发低电量提醒。
 - **2.4G 物理接收器热插拔与多协议引擎**：按 `cfgmgr32` 根 `USB\VID_XXXX&PID_XXXX\<实例>` 归并复合 HID 集合，并监听 `GUID_DEVINTERFACE_USB_DEVICE` 热插拔事件，同口重插按 `DEVPKEY_Device_LastArrivalDate` 立即刷新。内置纯 Rust 厂商协议覆盖：
-  - 四大多槽位无线总线：罗技 HID++ 2.0 / 1.0（Unifying、Bolt、Lightspeed、Centurion、G435/G325、Astro，多设备展开为 `usb:...#<slot>`）、雷蛇 OpenRazer 90 字节特征报告与全系无线耳机、华硕 ROG（G-Helper `12 07`、ROG Omni 多槽位键鼠、SpeedNova 耳机、Raikiri 手柄）、海盗船 Slipstream Bragi 多子设备与全系无线耳机。
-  - 耳机与键鼠手柄协议簇：HyperX 与赛睿全系无线耳机/外设、CompX 17/20 字节帧、ATK / VGN / VXE（含 BitMouse、NearLink、Evision 与 Bytech 键盘）、迈从 MCHOSE 与雷柏 Rapoo（含只读被动输入报告机型）、以及达尔优、狼蛛、黑爵、前行者、漫步者/HECATE、飞智、盖世小鸡、八位堂、雷神、机械师、小米、努比亚/NuPhy、水月雨、怒喵、外星人、卓威、Pulsar、Lamzu、WLmouse、Finalmouse、Keychron、JBL、Jabra、Audeze、索尼 INZONE H5/H9 II/PULSE Explore、乌龟海岸、Steam 手柄接收器等厂商协议，未命中时回退至标准 HID 电池用途页（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64..0x66`）。
-  - 非 HID 专用传输：索尼 INZONE H9（`054C:0E53` 父接收器限定 USB CDC 串口）与大疆 DJI Mic / Mic Mini / Mic Mini 2（`2CA3:4011` `MI_06` WinUSB 只读 DUML 流，支持 TX1/TX2 双发射器）。
+  - 多槽接收器：罗技 HID++ 2.0 / 1.0（Unifying、Bolt、Lightspeed、Centurion、G435/G325、Astro，多设备展开为 `usb:...#<slot>`）、雷蛇 OpenRazer、华硕 ROG（Omni 多槽位键鼠、SpeedNova 耳机、Raikiri 手柄）、海盗船 Slipstream Bragi 等。
+  - 耳机、键鼠和手柄：HyperX、赛睿、CompX、ATK / VGN / VXE、迈从、雷柏、达尔优、狼蛛、黑爵、前行者、漫步者/HECATE、飞智、盖世小鸡、北通、八位堂、雷神、机械师、小米、NuPhy、水月雨、怒喵、外星人、卓威、Pulsar、Lamzu、WLmouse、Finalmouse、Keychron、JBL、Jabra、Audeze、索尼 INZONE、乌龟海岸、Steam 手柄接收器等。部分设备也可通过标准 HID 电池用途（`0x06/0x20`、`0x0D/0x3B`、`0x85/0x64..0x66`）读取。
+  - 非 HID 专用传输：索尼 INZONE H9 和初代 ATK N9 Pro / Ultra 限定同一 USB 父设备的串口；大疆 DJI Mic / Mic Mini / Mic Mini 2 使用 `2CA3:4011` `MI_06` WinUSB 只读 DUML 流，支持 TX1/TX2 双发射器。
+  - 雷蛇 Barracuda X `1532:0550` 和 Audeze Maxwell Xbox 直连候选 `3329:4B1E` 仅被动接收已有的完整电量回复，未收到时无读数。部分雷蛇耳机固件依赖远程模式，部分 ATK `373B:1278` 固件可能依赖额外握手。西伯利亚 T7/K06S 会过滤疑似固定的满电值，可能漏掉真实满电。
 
-仅在 VID/PID、接口号、用途页、用途、预解析报告描述符（`HidP_InitializeReportForID`）及产品串匹配时发送厂商查询帧，被动上报机型只读打开，键盘配置帧在检测到按键按下时跳过以避免吞键。每轮共用 6 秒可取消采集预算；休眠无回复时保留上次读数直至物理拔出，至少 5 秒后才重试。
+厂商查询按协议核对 VID/PID、接口号、用途页、用途、报告 ID 和长度，共用编号还需核对产品名或其它接口。被动上报机型只读打开；部分键盘检测到按键按下会跳过查询，以免吞键。每轮共用 6 秒可取消采集预算；一般 USB 设备休眠无回复时保留上次读数，至少 5 秒后才重试。
 
 **`island.power`**：随包文件 `island/power.dll`。收到事件后调用 `status()` 读取电池是否存在、供电、充电与节电状态。系统报告电量时提供 `percent`（0–100），能估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。失败返回 `nil, err`。
 

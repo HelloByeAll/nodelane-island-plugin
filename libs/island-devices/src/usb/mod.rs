@@ -213,9 +213,11 @@ fn read_standard_from_collections(collections: &[Collection], batch: &Batch) -> 
         let Some(mut handle) = col.open_metadata() else {
             continue;
         };
-        if let Some(percent) = handle.read_standard_battery(batch, col) {
+        if let Some((percent, approximate)) = handle.read_standard_battery(batch, col) {
             let kind = infer_collection_kind(std::slice::from_ref(col));
-            let mut reading = UsbReading::single(percent, None).with_kind(kind);
+            let mut reading = UsbReading::single(percent, None)
+                .with_kind(kind)
+                .with_approximate(approximate);
             if !col.product.is_empty() {
                 reading = reading.with_name(col.product.clone());
             }
@@ -223,6 +225,11 @@ fn read_standard_from_collections(collections: &[Collection], batch: &Batch) -> 
         }
     }
     None
+}
+
+// 八爪鱼 6 只认已校验的 GET_INFO；常驻监听器自行处理过期和关机，外层不能再缓存旧电量。
+fn requires_live_reading(vid: u16, pid: u16) -> bool {
+    (vid, pid) == (0x37D7, 0x2502) || providers::audio_brands::push_only(vid, pid)
 }
 
 fn probe_usb_receiver(
@@ -278,8 +285,14 @@ fn probe_usb_receiver(
     let mut readings = providers::query_receiver(&receiver, activity, batch).unwrap_or_default();
     readings.retain(|r| r.battery.is_none_or(|b| b <= 100));
     if readings.is_empty()
-        // 八爪鱼 6 的电量只认已校验的 GET_INFO，不能把游戏输入接口当作电池。
-        && (vid, pid) != (0x37D7, 0x2502)
+        && !requires_live_reading(vid, pid)
+        && !matches!(
+            (vid, pid),
+            (0x05AC, 0x024F)
+                | (0x1D57, 0xFA60 | 0xFA65)
+                | (0x054C, 0x0E53 | 0x0EBF | 0x0FA8)
+                | (0x3554, 0xFA09)
+        )
         && let Some(std_reading) = read_standard_from_collections(&receiver.collections, batch)
     {
         readings.push(std_reading);
@@ -410,11 +423,12 @@ fn probe_standalone_hid(path: &str, batch: &Batch) -> Option<Device> {
         return None;
     }
     let col = Collection::from_path(path, None)?;
-    if col.standard.is_empty() {
+    // 插拔时父节点查询可能失败；这些设备仍必须通过各自的厂商回包校验。
+    if col.standard.is_empty() || requires_live_reading(col.vid, col.pid) {
         return None;
     }
     let mut handle = col.open_metadata()?;
-    let percent = handle.read_standard_battery(batch, &col)?;
+    let (percent, approximate) = handle.read_standard_battery(batch, &col)?;
     let kind = infer_collection_kind(std::slice::from_ref(&col));
     let name = if col.product.is_empty() {
         fallback_name(kind).to_owned()
@@ -423,6 +437,7 @@ fn probe_standalone_hid(path: &str, batch: &Batch) -> Option<Device> {
     };
     let mut dev = Device::new(format!("hid:{}", group_key(path)), name, kind, true, false);
     dev.battery = Some(percent);
+    dev.approximate = approximate;
     Some(dev)
 }
 
@@ -485,7 +500,7 @@ impl Cache {
                     entry.next_try = Instant::now() + MIN_INTERVAL;
                 } else {
                     // 八爪鱼 6 接收器在手柄休眠后仍在，避免把上次的电量当成当前读数。
-                    if (vid, pid) == (0x37D7, 0x2502) {
+                    if requires_live_reading(vid, pid) {
                         entry.readings.clear();
                     }
                     entry.next_try = Instant::now() + RETRY_AFTER;
@@ -563,16 +578,38 @@ pub(crate) struct UsbSnapshot {
     standalone: Vec<Device>,
 }
 
-fn cable_target(inst: &str, device: &Device) -> Option<(u16, u16, &'static str)> {
+fn cable_target(inst: &str, device: &Device) -> Option<(u16, u16, Option<&'static str>)> {
     let (_, vid, pid) = parse_root_usb_instance(inst)?;
+    // 专用接收器的目录名和运行时型号可能不同，匹配固定的直连/无线 PID 对。
+    let dedicated = match (vid, pid) {
+        (0x3329, 0x4B1A) => Some(0x4B19),
+        (0x03F0, 0x0795) => Some(0x0995),
+        (0x0B05, 0x1B82) => Some(0x1B84),
+        (0x046D, 0xC0A9) => Some(0xC54F),
+        (0x373B, 0x11CA) => Some(0x11CB),
+        (0x373B, 0x1203) => Some(0x1204),
+        (0x373B, 0x12D3) => Some(0x12D4),
+        (0x373B, 0x12D5) => Some(0x12D6),
+        (0x391D, 0x1005) if device.kind == Kind::Mouse => Some(0x1A05),
+        _ => None,
+    };
+    if let Some(dongle) = dedicated {
+        return device.battery.is_some().then_some((vid, dongle, None));
+    }
     let (dongle, name) = match (device.kind, vid, pid) {
+        (Kind::Mouse, 0x3554, 0xF58F) if device.name == providers::compx_atk::R1_SE_PLUS => {
+            return Some((0x373B, 0x1085, Some(providers::compx_atk::R1_SE_PLUS)));
+        }
         (Kind::Headphones, ..) => catalog::atk_n9_v2_receiver(vid, pid)?,
         // 5055 也可能是狼蛛接收器，必须核对厂商报告对应的型号。
-        (Kind::Keyboard, 0x320F, 0x5055) => (0x5088, catalog::VGN_V98_PRO_V2),
+        (Kind::Keyboard, 0x320F, 0x5055) => (
+            0x5088,
+            providers::compx_atk::wired_320f_keyboard(&device.name)?,
+        ),
         (Kind::Keyboard, ..) => catalog::vgn_beiying_receiver(vid, pid)?,
         _ => return None,
     };
-    (pid != dongle && device.name == name).then_some((vid, dongle, name))
+    (pid != dongle && device.name == name).then_some((vid, dongle, Some(name)))
 }
 
 impl UsbSnapshot {
@@ -614,7 +651,11 @@ impl UsbSnapshot {
                 && let Some(target) = cable_target(inst, device)
             {
                 cables.entry(target).or_default().push(device);
-            } else if catalog::lookup_static_name_by_instance(inst).is_none() {
+            } else if catalog::lookup_static_name_by_instance(inst).is_none()
+                // 共享 024F 的部分键盘需要第二个 HID 接口或型号应答才能确定身份，发现阶段尚无卡片。
+                || (matches!(parse_root_usb_instance(inst),Some((_,0x05AC,0x024F)))
+                    && matches!(devices.as_slice(),[d] if d.kind==Kind::Keyboard && d.battery.is_some()))
+            {
                 out.extend(devices.iter().cloned());
             }
         }
@@ -623,12 +664,13 @@ impl UsbSnapshot {
             let prefix = format!(r"usb:USB\VID_{vid:04X}&PID_{pid:04X}\");
             let mut receivers = out
                 .iter_mut()
-                .filter(|d| d.name == name && d.id.starts_with(&prefix));
+                .filter(|d| name.is_none_or(|n| d.name == n) && d.id.starts_with(&prefix));
             if let ([cable], Some(receiver), None) =
                 (wired.as_slice(), receivers.next(), receivers.next())
             {
                 receiver.battery = cable.battery;
                 receiver.charging = cable.charging;
+                receiver.approximate = cable.approximate;
             } else {
                 out.extend(wired.into_iter().cloned());
             }
@@ -705,6 +747,91 @@ mod tests {
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col05#7&238db7cf&0&0004#{guid}"),
             group_key(r"\\?\hid#vid_373b&pid_12da&mi_01&col06#7&238db7cf&0&0005#{guid}")
         );
+    }
+
+    #[test]
+    fn verified_shared_keyboard_and_dedicated_cables_survive_snapshot_filtering() {
+        let mut snapshot = UsbSnapshot::default();
+        let key = r"USB\VID_05AC&PID_024F\K";
+        let mut keyboard = Device::new(
+            format!("usb:{key}"),
+            "Sonix".into(),
+            Kind::Keyboard,
+            true,
+            false,
+        );
+        snapshot
+            .by_instance
+            .insert(key.into(), vec![keyboard.clone()]);
+        assert!(snapshot.apply(Arc::default()).is_empty());
+        keyboard.battery = Some(62);
+        snapshot
+            .by_instance
+            .insert(key.into(), vec![keyboard.clone()]);
+        assert_eq!(*snapshot.apply(Arc::default()), [keyboard]);
+        for (vid, pid, dongle) in [
+            (0x3329, 0x4B1A, 0x4B19),
+            (0x03F0, 0x0795, 0x0995),
+            (0x0B05, 0x1B82, 0x1B84),
+            (0x046D, 0xC0A9, 0xC54F),
+            (0x373B, 0x11CA, 0x11CB),
+            (0x373B, 0x1203, 0x1204),
+            (0x373B, 0x12D3, 0x12D4),
+            (0x373B, 0x12D5, 0x12D6),
+            (0x391D, 0x1005, 0x1A05),
+        ] {
+            let mut snapshot = UsbSnapshot::default();
+            let cable = format!(r"USB\VID_{vid:04X}&PID_{pid:04X}\A");
+            let kind = if matches!(vid, 0x046D | 0x391D) {
+                Kind::Mouse
+            } else {
+                Kind::Headphones
+            };
+            let mut wired = Device::new(format!("usb:{cable}"), "直连".into(), kind, true, false);
+            wired.battery = Some(43);
+            snapshot.by_instance.insert(cable, vec![wired]);
+            let mut receiver = Device::new(
+                format!(r"usb:USB\VID_{vid:04X}&PID_{dongle:04X}\B"),
+                "无线".into(),
+                kind,
+                true,
+                false,
+            );
+            let rows = snapshot.apply(Arc::new(vec![receiver.clone()]));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].battery, Some(43));
+            let first = receiver.clone();
+            receiver.id.push('2');
+            assert_eq!(snapshot.apply(Arc::new(vec![first, receiver])).len(), 3);
+        }
+    }
+
+    #[test]
+    fn shared_compx_cables_require_the_same_model_on_both_ends() {
+        let cable = r"USB\VID_3554&PID_F58F\A";
+        let name = providers::compx_atk::R1_SE_PLUS;
+        let mut wired = Device::new(
+            format!("usb:{cable}"),
+            name.into(),
+            Kind::Mouse,
+            true,
+            false,
+        );
+        wired.battery = Some(47);
+        let mut snapshot = UsbSnapshot::default();
+        snapshot.by_instance.insert(cable.into(), vec![wired]);
+        let mut receiver = Device::new(
+            r"usb:USB\VID_373B&PID_1085\B".into(),
+            "ATK 1K".into(),
+            Kind::Mouse,
+            true,
+            false,
+        );
+        assert_eq!(snapshot.apply(Arc::new(vec![receiver.clone()])).len(), 2);
+        receiver.name = name.into();
+        let rows = snapshot.apply(Arc::new(vec![receiver]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].battery, Some(47));
     }
 
     #[test]

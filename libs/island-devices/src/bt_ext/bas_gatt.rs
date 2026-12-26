@@ -260,9 +260,15 @@ impl CacheEntry {
         }
     }
 
-    fn to_override(self, now: Instant) -> Option<BtDeviceOverride> {
+    fn to_override(self, now: Instant, need_level: bool) -> Option<BtDeviceOverride> {
         match self.outcome {
             ProbeOutcome::NoBas | ProbeOutcome::NoStatusOnly => None,
+            // 系统百分比恢复后，先前用于补缺的单电池缓存不能反过来覆盖它。
+            ProbeOutcome::Reading {
+                has_status: false,
+                multi_service: false,
+                ..
+            } if !need_level => None,
             ProbeOutcome::Reading {
                 battery, charging, ..
             } => {
@@ -391,7 +397,7 @@ impl Cache {
                 };
 
                 if let Some(entry) = entry
-                    && let Some(ov) = entry.to_override(now)
+                    && let Some(ov) = entry.to_override(now, need_level)
                 {
                     active_targets.push(target);
                     device_overrides.push(ov);
@@ -1198,6 +1204,15 @@ mod tests {
         );
         assert_eq!(calls, 2);
         assert_eq!(out.by_mac.get("AA1122334455").unwrap().battery, Some(79));
+        let mut restored = Overrides::default();
+        cache.collect_with(
+            &[dev_with_pnp],
+            &mut restored,
+            &batch,
+            t0 + Duration::from_secs(92),
+            |_, _, _, _| unreachable!(),
+        );
+        assert!(restored.by_mac.is_empty());
     }
 
     #[test]

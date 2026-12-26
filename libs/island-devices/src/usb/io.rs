@@ -40,6 +40,7 @@ use crate::{apartment::Event, battery::Batch};
 
 pub(crate) const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 pub(crate) const IOCTL_HID_SET_FEATURE: u32 = 0x000B_0191;
+const IOCTL_HID_SET_OUTPUT_REPORT: u32 = 0x000B_0195;
 pub(crate) const IOCTL_HID_GET_FEATURE: u32 = 0x000B_0192;
 pub(crate) const IOCTL_HID_GET_INPUT_REPORT: u32 = 0x000B_01A2;
 
@@ -106,6 +107,7 @@ pub(crate) struct Collection {
     wide_path: Arc<[u16]>,
     pub vid: u16,
     pub pid: u16,
+    pub version: u16,
     pub interface: Option<u8>,
     pub col: Option<u8>,
     pub usage_page: u16,
@@ -113,6 +115,8 @@ pub(crate) struct Collection {
     pub input_len: usize,
     pub output_len: usize,
     pub feature_len: usize,
+    pub number_input_value_caps: u16,
+    pub number_input_button_caps: u16,
     pub number_output_value_caps: u16,
     pub number_output_button_caps: u16,
     pub number_feature_value_caps: u16,
@@ -219,6 +223,7 @@ impl Collection {
             wide_path: wide,
             vid: attributes.VendorID,
             pid: attributes.ProductID,
+            version: attributes.VersionNumber,
             interface,
             col,
             usage_page: caps.UsagePage,
@@ -226,6 +231,8 @@ impl Collection {
             input_len: usize::from(caps.InputReportByteLength),
             output_len: usize::from(caps.OutputReportByteLength),
             feature_len: usize::from(caps.FeatureReportByteLength),
+            number_input_value_caps: caps.NumberInputValueCaps,
+            number_input_button_caps: caps.NumberInputButtonCaps,
             number_output_value_caps: caps.NumberOutputValueCaps,
             number_output_button_caps: caps.NumberOutputButtonCaps,
             number_feature_value_caps: caps.NumberFeatureValueCaps,
@@ -308,6 +315,10 @@ impl Collection {
         self.open_with_access(GENERIC_READ.0)
     }
 
+    pub fn open_write_only(&self) -> Option<HidHandle> {
+        self.open_with_access(GENERIC_WRITE.0)
+    }
+
     pub fn open_metadata(&self) -> Option<HidHandle> {
         self.open_with_access(0)
     }
@@ -338,7 +349,7 @@ pub(crate) struct HidHandle {
 enum IoOp<'a> {
     Read(&'a mut [u8]),
     Write(&'a [u8]),
-    SetFeature(&'a [u8]),
+    SetReport(u32, &'a [u8]),
     GetReport(u32, &'a mut [u8]),
 }
 
@@ -367,9 +378,9 @@ fn execute_overlapped(
         match op {
             IoOp::Read(buf) => ReadFile(handle, Some(buf), None, Some(&mut ov)),
             IoOp::Write(buf) => WriteFile(handle, Some(buf), None, Some(&mut ov)),
-            IoOp::SetFeature(buf) => DeviceIoControl(
+            IoOp::SetReport(code, buf) => DeviceIoControl(
                 handle,
-                IOCTL_HID_SET_FEATURE,
+                code,
                 Some(buf.as_ptr().cast::<c_void>()),
                 buf.len() as u32,
                 None,
@@ -490,7 +501,26 @@ impl HidHandle {
         }
         let mut padded = vec![0u8; self.feature_len];
         padded[..data.len()].copy_from_slice(data);
-        execute_overlapped(batch, self.file.0, IoOp::SetFeature(&padded), timeout).is_ok()
+        execute_overlapped(
+            batch,
+            self.file.0,
+            IoOp::SetReport(IOCTL_HID_SET_FEATURE, &padded),
+            timeout,
+        )
+        .is_ok()
+    }
+
+    // 部分接收器不响应中断 OUT，按原报告长度改用控制传输，沿用同一句柄和取消事件。
+    pub fn set_output_report(&mut self, batch: &Batch, data: &[u8], timeout: Duration) -> bool {
+        !data.is_empty()
+            && data.len() == self.output_len
+            && execute_overlapped(
+                batch,
+                self.file.0,
+                IoOp::SetReport(IOCTL_HID_SET_OUTPUT_REPORT, data),
+                timeout,
+            )
+            .is_ok()
     }
 
     pub fn get_feature(
@@ -574,7 +604,11 @@ impl HidHandle {
         }
     }
 
-    pub fn read_standard_battery(&mut self, batch: &Batch, collection: &Collection) -> Option<u8> {
+    pub fn read_standard_battery(
+        &mut self,
+        batch: &Batch,
+        collection: &Collection,
+    ) -> Option<(u8, bool)> {
         for field in &collection.standard {
             let report = match field.report {
                 BatteryReport::Input => {
@@ -680,21 +714,15 @@ fn standard_fields(preparsed: PHIDP_PREPARSED_DATA, caps: &HIDP_CAPS) -> Vec<Std
     fields
 }
 
-pub(crate) fn standard_percent(value: i64, min: i32, max: i32) -> Option<u8> {
-    let low = min as i64;
-    let mut high = max as i64;
-    if high <= low {
-        high = low + 100;
-    }
-    if value < low || value > high {
+fn standard_percent(value: i64, min: i32, max: i32) -> Option<(u8, bool)> {
+    // 只按有效的无符号逻辑区间换算，避免把缺失范围或越界哨兵当成满电。
+    let (low, high) = (i64::from(min), i64::from(max));
+    if low < 0 || high <= low || high > 65535 || !(low..=high).contains(&value) {
         return None;
     }
-    let percent = if low == 0 && high == 100 {
-        value
-    } else {
-        ((value - low) as f64 * 100.0 / (high - low) as f64).round() as i64
-    };
-    Some(percent.clamp(0, 100) as u8)
+    let span = high - low;
+    let percent = ((value - low) * 100 + span / 2) / span;
+    Some((percent as u8, span < 100))
 }
 
 pub(crate) fn any_keyboard_key_pressed() -> bool {
@@ -848,8 +876,12 @@ mod tests {
         frame[1] = 0x04;
         frame[16] = compx_checksum(&frame[..16]);
         assert_eq!(frame[16], 0x49);
-        assert_eq!(standard_percent(50, 0, 100), Some(50));
-        assert_eq!(standard_percent(5, 0, 10), Some(50));
+        assert_eq!(standard_percent(50, 0, 100), Some((50, false)));
+        assert_eq!(standard_percent(5, 0, 10), Some((50, true)));
+        assert_eq!(standard_percent(3, 1, 4), Some((67, true)));
+        assert_eq!(standard_percent(0, 0, 0), None);
+        assert_eq!(standard_percent(0, -1, 100), None);
+        assert_eq!(standard_percent(0, 0, 65536), None);
         assert_eq!(standard_percent(101, 0, 100), None);
     }
 }

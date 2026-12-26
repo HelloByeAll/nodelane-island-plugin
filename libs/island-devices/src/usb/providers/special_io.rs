@@ -1,6 +1,4 @@
-//! Non-HID USB battery transports:
-//! - Sony INZONE H9 (`054C:0E53`) USB CDC virtual serial (`GUID_DEVINTERFACE_COMPORT`, OVERLAPPED `ReadFile`/`WriteFile`).
-//! - DJI Mic / Mic Mini / Mic Mini 2 Wireless Receiver (`2CA3:4011` `MI_06`) WinUSB passive DUML bulk-IN stream (`0x86`).
+//! DJI Mic 系列接收器的 WinUSB 被动监听。
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,19 +11,13 @@ use std::{
 use windows::{
     Win32::{
         Devices::{
-            Communication::{
-                COMMTIMEOUTS, DCB, GetCommState, NOPARITY, ONESTOPBIT, PURGE_RXCLEAR,
-                PURGE_TXCLEAR, PurgeComm, SetCommState, SetCommTimeouts,
-            },
             DeviceAndDriverInstallation::{
                 CM_DRP_SERVICE, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_Child,
                 CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_IDW,
-                CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
-                CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Get_Sibling,
+                CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW, CM_Get_Sibling,
                 CM_Open_DevNode_Key, CM_REGISTRY_HARDWARE, CR_BUFFER_SMALL, CR_SUCCESS,
                 MAX_DEVICE_ID_LEN, RegDisposition_OpenExisting,
             },
-            Properties::{DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING, DEVPROPTYPE},
             Usb::{
                 PIPE_TRANSFER_TIMEOUT, USB_INTERFACE_DESCRIPTOR, UsbdPipeTypeBulk,
                 WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION, WinUsb_Free,
@@ -35,16 +27,16 @@ use windows::{
             },
         },
         Foundation::{
-            CloseHandle, DEVPROPKEY, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_SEM_TIMEOUT,
-            ERROR_SUCCESS, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE,
-            INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_SEM_TIMEOUT, ERROR_SUCCESS,
+            ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, FILE_SHARE_NONE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile, WriteFile,
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
         },
         System::{
-            IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
+            IO::{CancelIoEx, OVERLAPPED},
             Registry::{
                 HKEY, KEY_QUERY_VALUE, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
                 RegQueryValueExW,
@@ -64,15 +56,11 @@ use crate::{
 
 // --- Vendor / Product IDs ----------------------------------------------------
 
-const SONY_VID: u16 = 0x054C;
-const SONY_INZONE_H9_PID: u16 = 0x0E53;
-const SONY_INZONE_H9_NAME: &str = "Sony INZONE H9";
-
 const DJI_VID: u16 = 0x2CA3;
 const DJI_MIC_PID: u16 = 0x4011;
 
 pub(crate) fn supports_vid(vid: u16) -> bool {
-    matches!(vid, SONY_VID | DJI_VID)
+    vid == DJI_VID
 }
 
 pub(crate) fn query(
@@ -81,7 +69,6 @@ pub(crate) fn query(
     batch: &Batch,
 ) -> Option<Vec<UsbReading>> {
     match (receiver.vid, receiver.pid) {
-        (SONY_VID, SONY_INZONE_H9_PID) => query_sony_inzone_h9(receiver, batch),
         (DJI_VID, DJI_MIC_PID) => query_dji_mic(receiver, activity, batch),
         _ => None,
     }
@@ -175,19 +162,6 @@ fn is_dji_mi06_instance(raw: &str) -> bool {
 }
 
 /// Strictly match `^COM[1-9][0-9]{0,4}$` (ASCII case-insensitive).
-fn is_valid_com_port_name(name: &str) -> bool {
-    if !name.is_ascii() || !(4..=8).contains(&name.len()) {
-        return false;
-    }
-    let (prefix, digits) = name.split_at(3);
-    if !prefix.eq_ignore_ascii_case("COM") {
-        return false;
-    }
-    let bytes = digits.as_bytes();
-    (b'1'..=b'9').contains(&bytes[0]) && bytes[1..].iter().all(u8::is_ascii_digit)
-}
-
-/// Parse `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` or `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
 fn parse_guid_str(raw: &str) -> Option<GUID> {
     let trimmed = raw.trim();
     let hex = if let Some(inner) = trimmed.strip_prefix('{') {
@@ -274,12 +248,6 @@ fn devnode_device_id(node: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-fn devnode_parent(node: u32) -> Option<u32> {
-    let mut parent = 0u32;
-    // SAFETY: Queries parent DevNode of `node` in PnP device tree.
-    (unsafe { CM_Get_Parent(&mut parent, node, 0) } == CR_SUCCESS).then_some(parent)
-}
-
 fn open_devnode_hw_key(node: u32) -> Option<RegKey> {
     let mut hkey = HKEY::default();
     // SAFETY: Opens existing hardware registry key of `node` with read-only query permissions.
@@ -346,342 +314,6 @@ fn query_reg_strings(key: &RegKey, name: PCWSTR) -> Option<(REG_VALUE_TYPE, Vec<
         REG_MULTI_SZ => Some((REG_MULTI_SZ, parse_multi_sz_words(slice))),
         _ => None,
     }
-}
-
-// =============================================================================
-// 1. Sony INZONE H9 USB CDC Virtual Serial (`054C:0E53`)
-// =============================================================================
-
-const GUID_DEVINTERFACE_COMPORT: GUID = GUID::from_u128(0x86e0d1e0_8089_11d0_9ce4_08003e301f73);
-const DEVPKEY_DEVICEINTERFACE_SERIAL_PORTNAME: DEVPROPKEY = DEVPROPKEY {
-    fmtid: GUID::from_u128(0x4c6bf15c_4c03_4aac_91f5_64c0f852bcf4),
-    pid: 4,
-};
-
-const SONY_INIT_1: [u8; 12] = [
-    0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, 0x21, 0x01, 0x01, 0x01, 0x00, 0x7D,
-];
-const SONY_INIT_2: [u8; 12] = [
-    0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, 0x41, 0x02, 0x01, 0x01, 0x00, 0x9E,
-];
-const SONY_QUERY: [u8; 12] = [
-    0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, 0x41, 0x04, 0x01, 0x01, 0x00, 0xA0,
-];
-const SONY_SIGNATURE: [u8; 8] = [0x04, 0xFF, 0x0B, 0x00, 0x96, 0xC3, 0x14, 0x04];
-const SONY_FRAME_LEN: usize = 14;
-
-const SONY_OPEN_SETTLE: Duration = Duration::from_millis(500);
-const SONY_CMD_SETTLE: Duration = Duration::from_millis(250);
-const SONY_READ_WINDOW: Duration = Duration::from_millis(800);
-const SONY_WRITE_TIMEOUT: Duration = Duration::from_millis(300);
-
-/// Build a Sony INZONE battery GET frame for transaction `tid` (`make_sony_query(1) == SONY_QUERY`).
-#[cfg(test)]
-fn make_sony_query(tid: u16) -> [u8; 12] {
-    let body = [
-        0x96,
-        0xC3,
-        0x41,
-        0x04,
-        0x01,
-        (tid & 0xFF) as u8,
-        (tid >> 8) as u8,
-    ];
-    let checksum = body.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
-    [
-        0x01, 0x00, 0xFC, 0x08, body[0], body[1], body[2], body[3], body[4], body[5], body[6],
-        checksum,
-    ]
-}
-
-/// Locate the first valid 14-byte Sony INZONE H9 battery status frame in `data`.
-fn find_sony_frame(data: &[u8]) -> Option<[u8; SONY_FRAME_LEN]> {
-    for window in data.windows(SONY_FRAME_LEN) {
-        if window.starts_with(&SONY_SIGNATURE) && matches!(window[11], 0 | 1) && window[12] <= 100 {
-            let mut frame = [0u8; SONY_FRAME_LEN];
-            frame.copy_from_slice(window);
-            return Some(frame);
-        }
-    }
-    None
-}
-
-/// Append `chunk` to `tail`, scan for a complete Sony frame, and retain at most `SONY_FRAME_LEN - 1` trailing bytes.
-fn reassemble_sony_chunk(tail: &mut Vec<u8>, chunk: &[u8]) -> Option<[u8; SONY_FRAME_LEN]> {
-    if !chunk.is_empty() {
-        tail.extend_from_slice(chunk);
-    }
-    if let Some(frame) = find_sony_frame(tail) {
-        return Some(frame);
-    }
-    let keep = SONY_FRAME_LEN - 1;
-    if tail.len() > keep {
-        tail.drain(..tail.len() - keep);
-    }
-    None
-}
-
-fn interface_string_property(wide_path: &[u16], key: &DEVPROPKEY) -> Option<String> {
-    let mut buf = [0u16; 512];
-    let mut kind = DEVPROPTYPE::default();
-    let mut byte_size = size_of_val(&buf) as u32;
-    // SAFETY: `wide_path` is null-terminated UTF-16 and `buf` has `byte_size` writable bytes.
-    let cr = unsafe {
-        CM_Get_Device_Interface_PropertyW(
-            PCWSTR(wide_path.as_ptr()),
-            key,
-            &mut kind,
-            Some(buf.as_mut_ptr().cast::<u8>()),
-            &mut byte_size,
-            0,
-        )
-    };
-    if cr != CR_SUCCESS || kind != DEVPROP_TYPE_STRING {
-        return None;
-    }
-    let slice = buf.get(..(byte_size as usize) / 2)?;
-    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-    let value = String::from_utf16_lossy(&slice[..end]);
-    (!value.is_empty()).then_some(value)
-}
-
-fn ancestor_usb_root(mut node: u32) -> Option<String> {
-    for _ in 0..16 {
-        let instance = devnode_device_id(node)?;
-        if let Some((canonical, _, _)) = parse_exact_usb_root(&instance) {
-            return Some(canonical);
-        }
-        node = devnode_parent(node)?;
-    }
-    None
-}
-
-fn serial_port_name(wide_path: &[u16], node: u32) -> Option<String> {
-    if let Some(name) =
-        interface_string_property(wide_path, &DEVPKEY_DEVICEINTERFACE_SERIAL_PORTNAME)
-    {
-        return Some(name);
-    }
-    let key = open_devnode_hw_key(node)?;
-    let (reg_type, mut values) = query_reg_strings(&key, w!("PortName"))?;
-    if reg_type == REG_SZ && values.len() == 1 {
-        values.pop()
-    } else {
-        None
-    }
-}
-
-/// Select the unique device interface path whose verified USB ancestor matches `expected_root`
-/// and whose `PortName` matches `^COM[1-9][0-9]{0,4}$`.
-fn select_unique_com_interface<'a, I>(expected_root: &str, candidates: I) -> Option<String>
-where
-    I: IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
-{
-    let mut matching = BTreeMap::<String, String>::new();
-    for (path, usb_root, port_name) in candidates {
-        let Some(root) = usb_root else { continue };
-        if !root.eq_ignore_ascii_case(expected_root) {
-            continue;
-        }
-        let Some(port) = port_name else { continue };
-        if is_valid_com_port_name(port) {
-            matching.insert(path.to_ascii_lowercase(), path.to_owned());
-        }
-    }
-    if matching.len() == 1 {
-        matching.into_values().next()
-    } else {
-        None
-    }
-}
-
-fn find_sony_serial_path(expected_root: &str) -> Option<String> {
-    let interfaces = present_device_interfaces(&GUID_DEVINTERFACE_COMPORT, None, 65_536);
-    let mut resolved = Vec::with_capacity(interfaces.len());
-    for path in &interfaces {
-        let wide_path = to_wide(path);
-        let node = interface_string_property(&wide_path, &DEVPKEY_Device_InstanceId)
-            .and_then(|inst| locate_devnode(&inst));
-        let root = node.and_then(ancestor_usb_root);
-        let port = node.and_then(|n| serial_port_name(&wide_path, n));
-        resolved.push((path.as_str(), root, port));
-    }
-    select_unique_com_interface(
-        expected_root,
-        resolved
-            .iter()
-            .map(|(p, r, port)| (*p, r.as_deref(), port.as_deref())),
-    )
-}
-
-fn configure_sony_serial(handle: HANDLE) -> Option<()> {
-    let mut dcb = DCB {
-        DCBlength: size_of::<DCB>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `handle` is an open serial comm handle and `dcb.DCBlength` is initialized.
-    unsafe { GetCommState(handle, &mut dcb) }.ok()?;
-    dcb.BaudRate = 115_200;
-    dcb.ByteSize = 8;
-    dcb.Parity = NOPARITY;
-    dcb.StopBits = ONESTOPBIT;
-    dcb.XonChar = 0x11;
-    dcb.XoffChar = 0x13;
-    // fBinary (bit 0) | DTR_CONTROL_ENABLE (1 << 4) | RTS_CONTROL_ENABLE (1 << 12), no flow control.
-    dcb._bitfield = 1 | (1 << 4) | (1 << 12);
-
-    let timeouts = COMMTIMEOUTS {
-        ReadIntervalTimeout: u32::MAX,
-        ReadTotalTimeoutMultiplier: u32::MAX,
-        ReadTotalTimeoutConstant: 80,
-        WriteTotalTimeoutMultiplier: 0,
-        WriteTotalTimeoutConstant: 250,
-    };
-    // SAFETY: Configures 115200 8N1 DTR+RTS DCB and bounded non-blocking read/write comm timeouts.
-    unsafe {
-        SetCommState(handle, &dcb).ok()?;
-        SetCommTimeouts(handle, &timeouts).ok()?;
-    }
-    Some(())
-}
-
-fn serial_write_overlapped(batch: &Batch, handle: HANDLE, data: &[u8]) -> bool {
-    let Some(remaining) = batch.remaining() else {
-        return false;
-    };
-    let ms = remaining
-        .min(SONY_WRITE_TIMEOUT)
-        .as_millis()
-        .min(u128::from(u32::MAX - 1)) as u32;
-    let Ok(event) = Event::new() else {
-        return false;
-    };
-    let mut ov = OVERLAPPED {
-        hEvent: event.handle(),
-        ..Default::default()
-    };
-    // SAFETY: `data` and `ov` stay live on stack until `GetOverlappedResult(..., true)` completes.
-    let submitted = unsafe { WriteFile(handle, Some(data), None, Some(&mut ov)) };
-    let mut transferred = 0u32;
-    if let Err(err) = submitted {
-        if err.code() != HRESULT::from_win32(ERROR_IO_PENDING.0) {
-            return false;
-        }
-        let events = [batch.stop.handle(), event.handle()];
-        // SAFETY: Both event handles remain valid across `WaitForMultipleObjects`.
-        if unsafe { WaitForMultipleObjects(&events, false, ms) }.0 != WAIT_OBJECT_0.0 + 1 {
-            // SAFETY: Cancel pending write IRP and wait for completion before stack frame returns.
-            unsafe {
-                let _ = CancelIoEx(handle, Some(&ov));
-                let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
-            }
-            return false;
-        }
-    }
-    // SAFETY: `ov` write operation has completed on `handle`.
-    unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) }.is_ok()
-        && transferred as usize == data.len()
-}
-
-fn serial_read_overlapped(
-    batch: &Batch,
-    handle: HANDLE,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> Option<usize> {
-    let remaining = batch.remaining()?;
-    let ms = remaining
-        .min(timeout)
-        .as_millis()
-        .min(u128::from(u32::MAX - 1)) as u32;
-    let event = Event::new().ok()?;
-    let mut ov = OVERLAPPED {
-        hEvent: event.handle(),
-        ..Default::default()
-    };
-    // SAFETY: `buf` and `ov` stay live on stack until `GetOverlappedResult(..., true)` completes.
-    let submitted = unsafe { ReadFile(handle, Some(buf), None, Some(&mut ov)) };
-    let mut transferred = 0u32;
-    if let Err(err) = submitted {
-        if err.code() != HRESULT::from_win32(ERROR_IO_PENDING.0) {
-            return None;
-        }
-        let events = [batch.stop.handle(), event.handle()];
-        // SAFETY: Both event handles remain valid across `WaitForMultipleObjects`.
-        if unsafe { WaitForMultipleObjects(&events, false, ms) }.0 != WAIT_OBJECT_0.0 + 1 {
-            // SAFETY: Cancel pending read IRP and wait for kernel completion before freeing stack `buf`.
-            unsafe {
-                let _ = CancelIoEx(handle, Some(&ov));
-                let _ = GetOverlappedResult(handle, &ov, &mut transferred, true);
-            }
-            return None;
-        }
-    }
-    // SAFETY: `ov` read operation has completed on `handle`.
-    unsafe { GetOverlappedResult(handle, &ov, &mut transferred, true) }.ok()?;
-    Some((transferred as usize).min(buf.len()))
-}
-
-fn read_sony_frame(batch: &Batch, handle: HANDLE) -> Option<[u8; SONY_FRAME_LEN]> {
-    if !batch.sleep(SONY_OPEN_SETTLE) {
-        return None;
-    }
-    // SAFETY: Purges stale RX/TX bytes on open serial handle prior to INZONE H9 handshake.
-    unsafe { PurgeComm(handle, PURGE_RXCLEAR | PURGE_TXCLEAR) }.ok()?;
-
-    for command in [&SONY_INIT_1, &SONY_INIT_2, &SONY_QUERY] {
-        if !serial_write_overlapped(batch, handle, command) {
-            return None;
-        }
-        if !batch.sleep(SONY_CMD_SETTLE) {
-            return None;
-        }
-    }
-
-    let deadline = Instant::now() + SONY_READ_WINDOW;
-    let mut tail = Vec::with_capacity(SONY_FRAME_LEN - 1 + 128);
-    let mut chunk = [0u8; 128];
-    while Instant::now() < deadline {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let started = Instant::now();
-        let count = serial_read_overlapped(batch, handle, &mut chunk, remaining)?;
-        if Instant::now() < deadline
-            && let Some(frame) = reassemble_sony_chunk(&mut tail, &chunk[..count])
-        {
-            return Some(frame);
-        }
-        if count == 0
-            && started.elapsed() < Duration::from_millis(5)
-            && !batch.sleep(Duration::from_millis(10))
-        {
-            return None;
-        }
-    }
-    None
-}
-
-fn query_sony_inzone_h9(receiver: &UsbReceiver, batch: &Batch) -> Option<Vec<UsbReading>> {
-    if (receiver.vid, receiver.pid) != (SONY_VID, SONY_INZONE_H9_PID) {
-        return None;
-    }
-    let (canonical_root, vid, pid) = parse_exact_usb_root(&receiver.instance)?;
-    if (vid, pid) != (SONY_VID, SONY_INZONE_H9_PID) {
-        return None;
-    }
-    batch.remaining()?;
-    let path = find_sony_serial_path(&canonical_root)?;
-    // Exclusive share mode (`FILE_SHARE_NONE`) avoids colliding with INZONE Hub or another open terminal.
-    let port = open_overlapped_device(&path, FILE_SHARE_NONE)?;
-    configure_sony_serial(port.0)?;
-    let frame = read_sony_frame(batch, port.0)?;
-    let charging = frame[11] == 1;
-    let level = frame[12];
-    Some(vec![UsbReading::named(
-        SONY_INZONE_H9_NAME,
-        Kind::Headphones,
-        level,
-        Some(charging),
-    )])
 }
 
 // =============================================================================
@@ -1502,12 +1134,6 @@ mod tests {
             .collect()
     }
 
-    fn sony_battery_frame(level: u8, charging: u8) -> Vec<u8> {
-        let mut frame = SONY_SIGNATURE.to_vec();
-        frame.extend_from_slice(&[0x10, 1, 0, charging, level, 0]);
-        frame
-    }
-
     fn sign_dji_v2(mut body_without_crc: Vec<u8>) -> Vec<u8> {
         let total_len = body_without_crc.len() + 2;
         body_without_crc[1] = u8::try_from(total_len).unwrap();
@@ -1530,24 +1156,16 @@ mod tests {
     );
 
     #[test]
-    fn supports_vid_scopes_to_sony_and_dji() {
-        assert!(supports_vid(0x054C));
+    fn supports_vid_scopes_to_dji() {
+        assert!(!supports_vid(0x054C));
         assert!(supports_vid(0x2CA3));
         assert!(!supports_vid(0x1532));
         assert!(!supports_vid(0x046D));
     }
 
     #[test]
-    fn usb_instance_com_port_guid_and_abi_validators() {
-        assert_eq!(
-            (
-                size_of::<DCB>(),
-                size_of::<COMMTIMEOUTS>(),
-                size_of::<DEVPROPKEY>(),
-                size_of::<USB_INTERFACE_DESCRIPTOR>(),
-            ),
-            (28, 20, 20, 9)
-        );
+    fn usb_instance_guid_and_abi_validators() {
+        assert_eq!(size_of::<USB_INTERFACE_DESCRIPTOR>(), 9);
 
         assert_eq!(
             parse_exact_usb_root(r"usb\vid_054c&pid_0e53\First_01"),
@@ -1574,13 +1192,6 @@ mod tests {
             r"USB\VID_2CA3&PID_4010&MI_06\A_CHILD"
         ));
 
-        for valid in ["COM1", "com3", "COM10", "COM99999"] {
-            assert!(is_valid_com_port_name(valid), "{valid}");
-        }
-        for invalid in ["", "COM", "COM0", "COM03", "COM100000", "LPT1", "COM3A"] {
-            assert!(!is_valid_com_port_name(invalid), "{invalid}");
-        }
-
         let expected_guid = GUID::from_u128(0x87654321_4321_4321_b456_123456789abc);
         assert_eq!(
             parse_guid_str("87654321-4321-4321-b456-123456789abc"),
@@ -1594,84 +1205,6 @@ mod tests {
         assert!(parse_guid_str("87654321-4321-4321-b456-123456789abc}").is_none());
         assert!(parse_guid_str("876543214321-4321-b456-123456789abcd").is_none());
         assert!(parse_guid_str("87654321-4321-4321-b456-123456789abz").is_none());
-    }
-
-    #[test]
-    fn sony_commands_frame_search_and_fragmented_tail_reassembly() {
-        assert_eq!(make_sony_query(1), SONY_QUERY);
-        for cmd in [
-            SONY_INIT_1,
-            SONY_INIT_2,
-            SONY_QUERY,
-            make_sony_query(0x0102),
-        ] {
-            let sum = cmd[4..11].iter().fold(0u8, |a, &b| a.wrapping_add(b));
-            assert_eq!(sum, cmd[11]);
-        }
-
-        let valid_60 = sony_battery_frame(60, 0);
-        let found = find_sony_frame(&valid_60).unwrap();
-        assert_eq!((found[12], found[11] == 1), (60, false));
-
-        // Rejects out-of-range battery (> 100 or 0xFF off) and unknown charging flag (2).
-        assert!(find_sony_frame(&sony_battery_frame(101, 0)).is_none());
-        assert!(find_sony_frame(&sony_battery_frame(0xFF, 0)).is_none());
-        assert!(find_sony_frame(&sony_battery_frame(50, 2)).is_none());
-
-        // Ported from `test_fragmented_new_frame_keeps_zero_and_sends_only_known_commands`:
-        // noise + invalid level 101 + split valid 0%-charging frame across two serial reads.
-        let frame_zero_charging = sony_battery_frame(0, 1);
-        let mut first_chunk = b"noise".to_vec();
-        first_chunk.extend_from_slice(&sony_battery_frame(101, 0));
-        first_chunk.extend_from_slice(&frame_zero_charging[..6]);
-
-        let mut tail = Vec::new();
-        assert!(reassemble_sony_chunk(&mut tail, &first_chunk).is_none());
-        assert_eq!(tail.len(), SONY_FRAME_LEN - 1);
-        assert!(reassemble_sony_chunk(&mut tail, &[]).is_none());
-        let reassembled = reassemble_sony_chunk(&mut tail, &frame_zero_charging[6..]).unwrap();
-        assert_eq!((reassembled[12], reassembled[11] == 1), (0, true));
-    }
-
-    #[test]
-    fn sony_port_selection_disambiguates_identical_com_names_and_rejects_ambiguity() {
-        let first = r"USB\VID_054C&PID_0E53\FIRST";
-        let second = r"USB\VID_054C&PID_0E53\SECOND";
-        let endpoints = [
-            ("Path-A", Some(first), Some("COM3")),
-            ("Path-B", Some(second), Some("COM3")),
-        ];
-        assert_eq!(
-            select_unique_com_interface(second, endpoints).as_deref(),
-            Some("Path-B")
-        );
-        assert_eq!(
-            select_unique_com_interface(first, endpoints).as_deref(),
-            Some("Path-A")
-        );
-        assert!(select_unique_com_interface(r"USB\VID_054C&PID_0E53\GONE", endpoints).is_none());
-
-        // Duplicate distinct device interface paths under the same physical receiver must be rejected.
-        let ambiguous = [
-            ("Path-A", Some(first), Some("COM3")),
-            ("Other-A", Some(first), Some("COM8")),
-        ];
-        assert!(select_unique_com_interface(first, ambiguous).is_none());
-
-        // Case-insensitive duplicate path spelling for the exact same interface collapses to 1.
-        let case_dup = [
-            (
-                r"\\?\usb#vid_054c&pid_0e53#a#{guid}",
-                Some(first),
-                Some("COM3"),
-            ),
-            (
-                r"\\?\USB#VID_054C&PID_0E53#A#{GUID}",
-                Some(first),
-                Some("COM3"),
-            ),
-        ];
-        assert!(select_unique_com_interface(first, case_dup).is_some());
     }
 
     #[test]
