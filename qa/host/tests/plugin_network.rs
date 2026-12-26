@@ -63,6 +63,15 @@ fn native() -> Fixture {
         local network = require "island_network"
         assert(type(network.traffic) == "function")
         network.traffic = traffic
+        local sample, count = network.sample, 0
+        network.sample = function()
+            local row = sample()
+            count = count + 1
+            if count == 2 then
+                assert(io.open(island.native("sampled"), "wb")):close()
+            end
+            return row
+        end
         return network
     "#,
     );
@@ -169,12 +178,14 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     assert_eq!(spec.settings["style"].as_str(), Some("stacked"));
     assert_eq!(spec.settings["unit"].as_str(), Some("auto"));
     assert_eq!(spec.settings.len(), 2);
-    let view = expanded(&snapshot(&host));
+    assert!(snapshot(&host).views.expanded.bottom.is_none());
     assert!(loaded());
     preview::check(&host, "network", "speed", "近 24 小时");
-    if !has(&view, "未连接网络") {
-        // 不展开、不联网；确认真实定时器仍驱动采样，但不发布分页。
-        assert!(snapshot(&host).views.expanded.bottom.is_none());
+    // 不可见时仍用真实定时器计量，但不重复建树和发布。
+    let start = Instant::now();
+    while !f.dir.join("plugins/sampled").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(host.recv_timeout(Duration::from_millis(100)).is_none());
     }
     assert_eq!(host.unload("network"), UnloadResult::Exited);
     assert!(!loaded());
@@ -273,6 +284,7 @@ fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
     let f = simulated();
     let mut host = f.start();
     let idle = snapshot(&host);
+    present(&host, Presentation::Compact);
     // 首帧发布时可能尚未注册设置监听；收到采样回执后再热切换。
     send(&host, "sample", "1 A 192.0.2.8 4000001 999009000000");
     let active = snapshot(&host);
@@ -626,6 +638,41 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
             "0 0\n3000 42000000\n3000 7000000\n{}1000 1000000000\n0 0 flush\n",
             "0 0\n".repeat(rebases.len())
         )
+    );
+}
+
+#[test]
+fn hidden_samples_keep_their_baseline_without_republishing_invisible_rates() {
+    let f = simulated();
+    let host = f.start();
+    snapshot(&host);
+    let quiet = |row| {
+        send(&host, "sample", row);
+        preview::check(&host, "network", "speed", "近 24 小时");
+        assert!(host.drain().is_empty());
+    };
+    quiet("1 A 192.0.2.8 4001000 9000000");
+    quiet("2 B 192.0.2.9 6000000 10000000");
+    quiet("3 B 192.0.2.9 6004000 10000000");
+    present(&host, Presentation::Compact);
+    let view = expanded(&snapshot(&host));
+    assert_eq!(reading(&view, "Upload:rate", None), "4.0");
+    quiet("4 B 192.0.2.9 6008001 10000000"); // 四舍五入后仍为 4.0 KB/s
+    present(&host, Presentation::Minimal);
+    snapshot(&host);
+    quiet("5 B 192.0.2.9 6015001 10000000");
+    assert!(host.send("network", PluginEvent::Presentation("speed".into(), None)));
+    quiet("6 B 192.0.2.9 6024001 10000000");
+    assert!(!f.dir.join("plugins/events").exists());
+    present(&host, Presentation::Expanded);
+    let view = expanded(&snapshot(&host));
+    assert_eq!(reading(&view, "Upload:rate", None), "9.0");
+    assert_eq!(reading(&view, "Upload:mean", Some(3)), "6.0 KB/s");
+    assert_eq!(reading(&view, "day", Some(0)), "33 KB");
+    assert_eq!(reading(&view, "lan", Some(3)), "192.0.2.9");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("plugins/traffic")).unwrap(),
+        "0 0\n1000 0\n0 0\n4000 0\n4001 0\n7000 0\n9000 0\n"
     );
 }
 

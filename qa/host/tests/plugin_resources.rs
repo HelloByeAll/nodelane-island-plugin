@@ -227,9 +227,14 @@ fn simulated() -> support::Fixture {
             end
             return d
         end
+        local opened = false
         return {open = function(options)
-            assert(options.defer_details)
-            return {sample = sample, close = function() end}
+            assert(options.defer_details and not opened)
+            opened = true
+            return {sample = sample, close = function()
+                assert(opened)
+                opened = false
+            end}
         end}
         "#,
     )
@@ -450,6 +455,54 @@ fn expanded_details_open_page_through_cores_and_return() {
 }
 
 #[test]
+fn hidden_resources_stop_sampling_and_rebuild_the_baseline_on_return() {
+    let files = simulated();
+    let host = files.start();
+    let first = snapshot(&host);
+    let hidden = || {
+        assert!(host.send(
+            "resources",
+            PluginEvent::Custom {
+                name: "sample".into(),
+                payload: None
+            }
+        ));
+        // 预览走同一个 VM，确保先前的采样事件已经处理。
+        check_preview(&preview(&host));
+        assert!(host.drain().is_empty());
+    };
+    hidden();
+    for _ in 0..2 {
+        expanded_sample(&host);
+        assert!(host.send("resources", PluginEvent::Presentation("usage".into(), None)));
+        assert_eq!(snapshot(&host).views, first.views);
+        hidden();
+    }
+}
+
+#[test]
+fn reenable_uses_last_presentation_even_when_end_and_upsert_coalesce() {
+    let files = simulated();
+    let mut host = files.start();
+    snapshot(&host);
+    assert!(host.send(
+        "resources",
+        PluginEvent::Presentation("usage".into(), Some(Presentation::Compact))
+    ));
+    snapshot(&host);
+    for hide in [false, true] {
+        configure(&mut host, "percent", &[]);
+        assert!(matches!(support::next(&host), HostCommand::End(_)));
+        if hide {
+            assert!(host.send("resources", PluginEvent::Presentation("usage".into(), None)));
+        }
+        configure(&mut host, "percent", &["cpu"]);
+        let view = compact(&snapshot(&host).views);
+        assert_eq!(text(&view), ["C", if hide { "—" } else { "20%" }]);
+    }
+}
+
+#[test]
 fn live_resources_sample_apply_settings_and_unload() {
     let files = plugin();
     let dll = files.dir.join("plugins/resources/island/resources.dll");
@@ -477,6 +530,14 @@ fn live_resources_sample_apply_settings_and_unload() {
     );
     check_preview(&preview(&host));
 
+    assert!(host.send(
+        "resources",
+        PluginEvent::Presentation("usage".into(), Some(Presentation::Compact))
+    ));
+    let baseline = expanded(&snapshot(&host).views);
+    assert!(
+        matches!(&primitive(&baseline, "cpu:pct").paint, Paint::Text(t) if t.text.content.as_ref() == "—")
+    );
     let second = snapshot(&host);
     let live = expanded(&second.views);
     assert!(
@@ -523,9 +584,15 @@ fn live_resources_sample_apply_settings_and_unload() {
         support::next(&host),
         HostCommand::End(ActivityId::new("resources", "usage"))
     );
+    assert!(host.send("resources", PluginEvent::Presentation("usage".into(), None)));
     assert!(host.recv_timeout(Duration::from_millis(1200)).is_none());
     assert_eq!(text(&compact(&preview(&host))).len(), 8);
     configure(&mut host, "percent", &["cpu"]);
+    assert_eq!(text(&compact(&snapshot(&host).views)), ["C", "—"]);
+    assert!(host.send(
+        "resources",
+        PluginEvent::Presentation("usage".into(), Some(Presentation::Compact))
+    ));
     assert_eq!(text(&compact(&snapshot(&host).views)), ["C", "—"]);
     assert!(text(&compact(&snapshot(&host).views))[1].ends_with('%'));
     assert_eq!(host.unload("resources"), UnloadResult::Exited);

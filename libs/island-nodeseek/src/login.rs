@@ -624,7 +624,26 @@ fn login_survives_the_site_removing_its_boot_script() -> WinResult<()> {
         assert!(restored.cookies == grant.cookies);
         CoUninitialize();
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    // WebView2 的辅助进程可能晚于浏览器主进程释放缓存。只重试本次测试目录的临时占用。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while let Err(error) = std::fs::remove_dir_all(&dir) {
+        use windows::Win32::Foundation::{
+            ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR,
+        };
+        let busy = error.raw_os_error().is_some_and(|code| {
+            matches!(
+                WIN32_ERROR(code as u32),
+                ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY
+            )
+        });
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            busy && !left.is_zero(),
+            "清理 {} 失败：{error}",
+            dir.display()
+        );
+        std::thread::sleep(left.min(std::time::Duration::from_millis(100)));
+    }
     Ok(())
 }
 

@@ -54,8 +54,10 @@ impl Watcher {
     }
 
     fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            // 退避和等待网络操作共用同一线程。先置位再唤醒，先于 park 到达的令牌也有效。
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -102,23 +104,21 @@ fn run(
                 }
                 let wait = RETRY[failures.min(RETRY.len() - 1)];
                 failures = failures.saturating_add(1);
-                sleep(wait, &stop);
+                wait_retry(wait, &stop, thread::park_timeout);
             }
         }
     }
 }
 
-fn sleep(wait: Duration, stop: &AtomicBool) {
+fn wait_retry(wait: Duration, stop: &AtomicBool, mut park: impl FnMut(Duration)) {
     let until = Instant::now() + wait;
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return;
+    // 仅虚假唤醒才重新等待剩余时间，不能提前重连或从头开始退避。
+    while !stop.load(Ordering::Acquire) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
         }
-        let now = Instant::now();
-        if now >= until {
-            return;
-        }
-        thread::sleep((until - now).min(Duration::from_millis(50)));
+        park(left);
     }
 }
 
@@ -192,6 +192,37 @@ fn watch_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_parks_until_deadline_and_close_wakes_it() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (ready, delays) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut first = true;
+            wait_retry(RETRY[0], &flag, |delay| {
+                if first {
+                    // 模拟一次虚假唤醒。
+                    first = false;
+                    return;
+                }
+                ready.send(delay).unwrap();
+                thread::park_timeout(delay);
+            });
+            done.send(()).unwrap();
+        });
+        let watcher = Watcher {
+            stop,
+            changed: Arc::default(),
+            thread: Some(worker),
+        };
+        let delay = delays.recv().unwrap();
+        let closer = thread::spawn(move || watcher.close());
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        closer.join().unwrap();
+        assert!(delay > Duration::from_secs(4));
+    }
 
     #[test]
     fn exits_idle_only_for_mailbox_size_changes() {
