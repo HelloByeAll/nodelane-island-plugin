@@ -42,17 +42,30 @@ const TRAFFIC: &str = r#"
 
 fn plugin(module: &str) -> Fixture {
     let f = Fixture::new();
-    fs::create_dir(f.dir.join("plugins/island")).unwrap();
+    let root = f.dir.join("plugins/network");
+    fs::create_dir_all(root.join("island")).unwrap();
+    for file in [
+        "init.lua",
+        "adapters.lua",
+        "picker.lua",
+        "meter.lua",
+        "usage.lua",
+        "compare.lua",
+    ] {
+        fs::copy(format!("../../plugins/network/{file}"), root.join(file)).unwrap();
+    }
+    // 模拟选择的存取，避免测试读取或替换用户的网卡选择。
     fs::write(
-        f.dir.join("plugins/network.lua"),
-        include_bytes!("../../../plugins/network/init.lua"),
+        root.join("storage.lua"),
+        "return { read = function() end, write = function() return true end }",
     )
     .unwrap();
     fs::write(
-        f.dir.join("plugins/island/network.lua"),
-        [TRAFFIC, module].concat(),
+        root.join("choice.lua"),
+        "return { load = function() return {} end, save = function() return true end }",
     )
     .unwrap();
+    fs::write(root.join("island/network.lua"), [TRAFFIC, module].concat()).unwrap();
     f
 }
 
@@ -76,7 +89,7 @@ fn native() -> Fixture {
     "#,
     );
     let dll = cdylib::build(&["network"], false).join("island_network.dll");
-    fs::copy(dll, f.dir.join("plugins/island_network.dll")).unwrap();
+    fs::copy(dll, f.dir.join("plugins/network/island_network.dll")).unwrap();
     f
 }
 
@@ -165,7 +178,7 @@ fn refresh(host: &PluginHost, view: &Layout) {
 #[test]
 fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     let f = native();
-    let path = HSTRING::from(f.dir.join("plugins/island_network.dll").as_path());
+    let path = HSTRING::from(f.dir.join("plugins/network/island_network.dll").as_path());
     // SAFETY: 只查询模块，不增加加载计数。
     let loaded = || unsafe { GetModuleHandleW(&path) }.is_ok();
     let mut host = f.start();
@@ -183,7 +196,7 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     preview::check(&host, "network", "speed", "近 24 小时");
     // 不可见时仍用真实定时器计量，但不重复建树和发布。
     let start = Instant::now();
-    while !f.dir.join("plugins/sampled").exists() {
+    while !f.dir.join("plugins/network/sampled").exists() {
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(host.recv_timeout(Duration::from_millis(100)).is_none());
     }
@@ -299,7 +312,7 @@ fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
     );
     send(&host, "sample", "offline");
     let offline = snapshot(&host);
-    assert!(!f.dir.join("plugins/events").exists());
+    assert!(!f.dir.join("plugins/network/events").exists());
 
     let segment = CompactKind::Segment {
         first: true,
@@ -618,7 +631,11 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
         if row == "offline" {
             assert_eq!(reading(&view, "wan", None), "未连接网络");
             assert_eq!(addresses(&view), 0);
-            assert!(view.buttons().next().is_none());
+            assert_eq!(view.buttons().count(), 1);
+            assert_eq!(
+                view.buttons().next().unwrap().id,
+                NodeId::Stable(Identity::Key("choose".into()))
+            );
         } else {
             assert_eq!(reading(&view, "Upload:mean", Some(3)), "—");
         }
@@ -633,12 +650,83 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     assert_eq!(reading(&unknown, "Upload:mean", Some(3)), "1.0 KB/s");
     assert_eq!(host.unload("network"), UnloadResult::Exited);
     assert_eq!(
-        fs::read_to_string(f.dir.join("plugins/traffic")).unwrap(),
+        fs::read_to_string(f.dir.join("plugins/network/traffic")).unwrap(),
         format!(
             "0 0\n3000 42000000\n3000 7000000\n{}1000 1000000000\n0 0 flush\n",
             "0 0\n".repeat(rebases.len())
         )
     );
+}
+
+#[test]
+fn manual_selection_combines_deltas_and_keeps_the_surviving_adapter() {
+    fn click(host: &PluginHost, view: &Layout, key: &str) -> Layout {
+        let button = primitive(view, key);
+        assert!(button.rect.width > 0. && button.rect.height > 0.);
+        assert!(host.route(StageEvent::Click {
+            serial: 1,
+            owner: Owner::Activity(ActivityId::new("network", "speed")),
+            node: button.id.clone(),
+            path: button.path.clone(),
+            toggle: None,
+        }));
+        expanded(&snapshot(host))
+    }
+
+    let f = plugin(
+        r#"
+        local at = 0
+        island.every = function(_, sample)
+            return island.on("sample", function() at = at + 1; sample() end)
+        end
+        local adapters = require "adapters"
+        adapters.list = function()
+            return { { id = "a", name = "a", online = true }, { id = "b", name = "b", online = true } }, true
+        end
+        adapters.read = function()
+            local function row(id, n)
+                return { id = id, name = id, ip = "192.0.2.1", online = true,
+                         at = at, sent = 30000 + n, received = 90000 + n * 2 }
+            end
+            return { a = row("a", at * 1000), b = at ~= 2 and row("b", at * 2000) or nil }
+        end
+        return { sample = function() end, traffic = traffic }
+        "#,
+    );
+    let mut host = f.start();
+    snapshot(&host);
+    present(&host, Presentation::Expanded);
+    let automatic = expanded(&snapshot(&host));
+    let picker = click(&host, &automatic, "choose");
+    assert!(has(&picker, "选择网卡"));
+    let one = click(&host, &picker, "pick:a");
+    assert!(has(&one, "已选 1 张"));
+    let two = click(&host, &one, "pick:b");
+    assert!(has(&two, "已选 2 张"));
+    let first = click(&host, &two, "pick-done");
+    assert!(has(&first, "2 张网卡合计"));
+    let wan = primitive(&first, "wan");
+    assert_eq!(wan.path.slot, Slot::Center);
+    assert_eq!(reading(&first, "wan", None), "未连接网络");
+    assert!(primitive(&first, "choose").rect.right() <= wan.rect.x);
+    assert!(wan.rect.right() <= primitive(&first, "Upload:rate").rect.x);
+    assert_eq!(reading(&first, "Upload:rate", None), "0");
+    send(&host, "sample", "");
+    let both = expanded(&snapshot(&host));
+    assert_eq!(reading(&both, "Upload:rate", None), "3.0");
+    assert_eq!(reading(&both, "card:1Download", Some(0)), "2.0 KB/s");
+    assert_eq!(reading(&both, "card:2Download", Some(0)), "4.0 KB/s");
+    assert_eq!(reading(&both, "overview:card:2Upload", Some(1)), "2.0 KB");
+    assert_eq!(reading(&both, "cumulative:card:1Upload", Some(2)), "1.0 KB");
+    assert_eq!(reading(&both, "rates:card:2Upload", Some(3)), "2.0 KB/s");
+    assert_eq!(reading(&both, "connection:card:1Upload", Some(4)), "1.0 KB/s");
+    for _ in 0..2 {
+        send(&host, "sample", "");
+        let view = expanded(&snapshot(&host));
+        assert_eq!(reading(&view, "Upload:rate", None), "1.0");
+        assert_eq!(reading(&view, "Download:rate", None), "2.0");
+    }
+    assert_eq!(host.unload("network"), UnloadResult::Exited);
 }
 
 #[test]
@@ -663,7 +751,7 @@ fn hidden_samples_keep_their_baseline_without_republishing_invisible_rates() {
     quiet("5 B 192.0.2.9 6015001 10000000");
     assert!(host.send("network", PluginEvent::Presentation("speed".into(), None)));
     quiet("6 B 192.0.2.9 6024001 10000000");
-    assert!(!f.dir.join("plugins/events").exists());
+    assert!(!f.dir.join("plugins/network/events").exists());
     present(&host, Presentation::Expanded);
     let view = expanded(&snapshot(&host));
     assert_eq!(reading(&view, "Upload:rate", None), "9.0");
@@ -671,7 +759,7 @@ fn hidden_samples_keep_their_baseline_without_republishing_invisible_rates() {
     assert_eq!(reading(&view, "day", Some(0)), "33 KB");
     assert_eq!(reading(&view, "lan", Some(3)), "192.0.2.9");
     assert_eq!(
-        fs::read_to_string(f.dir.join("plugins/traffic")).unwrap(),
+        fs::read_to_string(f.dir.join("plugins/network/traffic")).unwrap(),
         "0 0\n1000 0\n0 0\n4000 0\n4001 0\n7000 0\n9000 0\n"
     );
 }
@@ -786,7 +874,7 @@ fn every_expansion_queries_again_and_ignores_late_replies() {
     snapshot(&host);
     let next = || expanded(&snapshot(&host));
     preview::check(&host, "network", "speed", "203.0.113.42");
-    assert!(!f.dir.join("plugins/events").exists());
+    assert!(!f.dir.join("plugins/network/events").exists());
     present(&host, Presentation::Expanded);
     assert!(has(&next(), "查询中…"));
     send(&host, "island.network.1", "");
@@ -839,7 +927,7 @@ fn every_expansion_queries_again_and_ignores_late_replies() {
     present(&host, Presentation::Expanded);
     assert!(has(&next(), "查询中…"));
     assert_eq!(host.unload("network"), UnloadResult::Exited);
-    let trace = fs::read_to_string(f.dir.join("plugins/events")).unwrap();
+    let trace = fs::read_to_string(f.dir.join("plugins/network/events")).unwrap();
     assert_eq!(trace.matches("island.network.").count(), 7);
     assert!(trace.ends_with("island.network.7\ncancel\n"));
 }

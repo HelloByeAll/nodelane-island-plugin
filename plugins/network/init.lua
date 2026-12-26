@@ -2,13 +2,13 @@
 ==IslandPlugin==
 @id          network
 @name        网络速度
-@description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.10
+@description 在悬浮岛内快速勾选网卡，查看合计网速和逐卡明细，支持自动跟随主出口
+@version     0.2.14
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.13
 @icon        network.store/icon.png
-@tags        网络 网速 流量
+@tags        网络 网速 网卡 流量
 ==/IslandPlugin==
 
 ==Settings==
@@ -35,12 +35,16 @@ options = [
 ==Channels==
 [speed]
 label = "网络速度"
-description = "显示上传和下载速度。"
+description = "显示主出口或所选网卡的上传和下载速度。"
 kind     = "activity"
 resident = "always"
 ==/Channels==
 ]]
 local network = require "island.network"
+local adapters, meter = require "adapters", require "meter"
+local picker, choice = require "picker", require "choice"
+local compare, usage = require "compare", require "usage"
+local selected, saved, actions = choice.load(), true, {}
 local p = require "island.presentation"
 local ui, color, gap = island.ui, p.color, p.gap
 local blue, mint = "#50AEFF", "#44E3AB"
@@ -79,7 +83,7 @@ local function query(row, current)
     local event = "island.network." .. serial
     pending = island.on(event, function(text)
         cancel()
-        act:set { wan = result(act.state.row.at, text) }
+        act:set { wan = result(act.state.route.at, text) }
     end)
     if network.lookup(event) then return { loading = true, expires = row.at + 5 } end
     cancel()
@@ -87,8 +91,8 @@ local function query(row, current)
 end
 
 local function refresh()
-    if expanded and act.state.row and not pending then
-        act:set { wan = query(act.state.row) }
+    if expanded and act.state.route and not pending then
+        act:set { wan = query(act.state.route) }
     end
 end
 
@@ -187,15 +191,58 @@ local function address(ip, key)
         frame = { w = "fill", h = long and 32 or nil }, transition = "none" })
 end
 
-local function identity(s)
+local function choose(preview)
+    return ui.button(text("选网卡", "label", blue), preview and function() end or actions.open,
+        { key = "choose", accessible_name = "选择统计网卡", accent = blue, frame = { w = 62, h = 27 }, shrink = false })
+end
+
+-- 顶行中间始终展示系统路由的出口，避免随下方指标页切换。长地址在本列内滚动。
+local function outlet(s, preview)
+    local route, wan = s.route, s.wan
+    local ip = not route and "未连接网络" or wan.loading and "查询中…" or wan.ip or "外网 IP"
+    local subtitle = { spacing = gap.inline, frame = { w = "fill", h = 27 },
+        text("系统出口", "subtitle", color.secondary, "outlet-label"),
+    }
+    if route then
+        subtitle[2] = ui.text(wan.country or route.name, {
+            key = "country", style = "subtitle", color = mint, transition = "none",
+            frame = { w = "fill" }, scroll = { mode = "bounce", speed = 28, delay_ms = 900 },
+        })
+        subtitle[3] = ui.button(ui.symbol("Refresh", { size = 15 }), preview and function() end or refresh, {
+            key = "refresh", accessible_name = "刷新外网信息", loading = wan.loading,
+            frame = { w = 27, h = 27 }, shrink = false,
+        })
+    end
+    return ui.vstack { spacing = 6, align = "start", frame = { w = "fill" },
+        ui.text(ip, { key = "wan", style = "title", color = color.primary, transition = "none",
+            frame = { w = "fill" }, scroll = { mode = "bounce", speed = 32, delay_ms = 1000 } }),
+        ui.hstack(subtitle),
+    }
+end
+
+local function identity(s, preview)
+    if s.detail then
+        local n, online = #s.detail.items, s.detail.online
+        local title = n == 1 and s.detail.items[1].name or n .. " 张网卡合计"
+        local status = n == 1 and s.detail.items[1].status or online .. (n >= 10 and "/" or " / ") .. n .. " 在线"
+        return ui.hstack { spacing = 14, frame = { w = "fill" },
+            ui.vstack { spacing = 6, align = "start", frame = { w = 130 },
+                ui.text(title, { key = "selected", style = "title", color = color.primary, transition = "none",
+                    frame = { w = "fill" }, scroll = { mode = "bounce", speed = 30, delay_ms = 900 } }),
+                ui.hstack { spacing = gap.controls, text(status, "subtitle", online > 0 and mint or color.secondary),
+                    choose(preview) },
+            },
+            outlet(s, preview),
+        }
+    end
     local message = not s.row and "未连接网络" or s.wan.loading and "查询中…" or s.wan.ip or "外网 IP"
     local country = s.wan.country
     return ui.vstack { spacing = 5, align = "start",
         address(message, "wan"),
         ui.hstack { spacing = gap.inline,
             ui.symbol(country and "Location" or "Globe", { size = 15, color = mint }),
-            text(country or (s.row and s.row.name or "离线"), "title", mint, "country"),
-            country and text("·  外网 IP", "subtitle", color.secondary),
+            text(country or (s.row and s.row.name or "离线"), "subtitle", mint, "country", "fill"),
+            choose(preview),
         },
     }
 end
@@ -274,7 +321,7 @@ local function utilization(load)
     return string.format(load < 0.1 and "%.1f%%" or "%.0f%%", load * 100)
 end
 
-local function connection(s)
+local function connection(s, preview)
     local row = s.row
     if not row then
         return ui.vstack { key = "connection", spacing = gap.controls, frame = { w = "fill" },
@@ -299,7 +346,9 @@ local function connection(s)
         }
     end
     -- 网卡只报告下行链路位速率。瞬时下载按字节计，不能把上传也算进来。
-    local load = row.link and elapsed > 0 and math.min(1, s.down * 8 / row.link)
+    local link = row and row.link
+    local load = link and elapsed > 0 and math.min(1, s.down * 8 / link)
+    local title = row.ip:find(":") and "内网 IPv6" or "内网 IPv4"
     return ui.hstack { key = "connection", spacing = 24,
         ui.vstack { spacing = 2,
             ui.gauge(load or 0, { key = "link", frame = { w = 108, h = 108 }, width = 9,
@@ -308,15 +357,15 @@ local function connection(s)
                     text(utilization(load), "kpi", color.primary, "utilization"),
                     text("下行占用", "subtitle", color.secondary),
                 } }),
-            text(row.link and "链路 " .. amount(row.link, "bps") or "链路速率未知", "subtitle", color.secondary),
+            text(link and "链路 " .. amount(link, "bps") or "链路速率未知", "subtitle", color.secondary),
         },
         ui.vstack { spacing = 16, align = "start", frame = { w = "fill" },
             ui.vstack { align = "start", spacing = 0,
                 ui.hstack { spacing = gap.inline,
-                    text(row.ip:find(":") and "内网 IPv6  ·" or "内网 IPv4  ·", "subtitle", color.secondary),
+                    text(title .. "  ·", "subtitle", color.secondary),
                     text(row.name, "subtitle", color.secondary, "adapter", "fill"),
-                    ui.button(ui.symbol("Refresh", { size = p.size.icon }), refresh,
-                        { key = "refresh", accessible_name = "刷新外网信息", loading = s.wan.loading }),
+                    (s.route or preview) and ui.button(ui.symbol("Refresh", { size = p.size.icon }), preview and function() end or refresh,
+                        { key = "refresh", accessible_name = "刷新外网信息", loading = s.wan.loading }) or nil,
                 },
                 address(row.ip, "lan"),
             },
@@ -328,6 +377,23 @@ local function connection(s)
     }
 end
 
+local function pages(s, preview)
+    if s.detail then
+        return compare.pages(s, amount, rate_amount, utilization)
+    end
+    local list = { key = "pages", overview(s.traffic), cumulative(s.traffic),
+        ui.vstack { key = "rates", spacing = gap.columns, align = "start",
+            ui.hstack { spacing = 24,
+                trend("Upload", "上传峰值", blue, s.uploads),
+                trend("Download", "下载峰值", mint, s.downloads),
+            },
+            text("最近 30 次采样 · 上传与下载分别按峰值缩放", "caption", color.secondary),
+        },
+        connection(s, preview),
+    }
+    return ui.pager(list)
+end
+
 local function view(s, preview)
     local up, small_up, vertical_up = speed("Upload", s.row and blue or color.tertiary, s.up)
     local down, small_down, vertical_down = speed("Download", s.row and mint or color.tertiary, s.down)
@@ -337,33 +403,17 @@ local function view(s, preview)
     return {
         compact = compact,
         minimal = ui.symbol("Globe", { key = "network", color = s.row and color.accent or color.tertiary }),
-        expanded = {
-            size = "xl",
+        expanded = s.picker and picker.view(s.picker, selected, saved, actions) or {
+            size = s.detail and compare.size(#s.detail.items) or "xl",
             leading = globe,
-            center = identity(s),
+            center = identity(s, preview),
             trailing = ui.vstack { spacing = gap.controls, up, down },
-            -- 首行保留速率迁移；四页图表只在展开和预览时构建。
-            bottom = (expanded or preview) and ui.pager {
-                key = "pages", overview(s.traffic), cumulative(s.traffic),
-                ui.vstack { key = "rates", spacing = gap.columns, align = "start",
-                    ui.hstack { spacing = 24,
-                        trend("Upload", "上传峰值", blue, s.uploads),
-                        trend("Download", "下载峰值", mint, s.downloads),
-                    },
-                    text("最近 30 次采样 · 上传与下载分别按峰值缩放", "caption", color.secondary),
-                },
-                connection(s),
-            } or nil,
+            bottom = (expanded or preview) and pages(s, preview) or nil,
         },
     }
 end
 
-local function history(old, latest)
-    local values = {}
-    for i = 1, 29 do values[i] = old and old[i + 1] or 0 end
-    values[30] = latest
-    return values
-end
+local history = meter.history
 
 -- 计量和发布分开：未发布的最新样本仍是下一次差分的基线。
 local function publish()
@@ -378,31 +428,63 @@ local function rate_changed(a, b)
     return digits ~= other or unit ~= suffix
 end
 
-local function sample()
-    local s, row = latest or act.state, network.sample() or false
-    local minute = math.floor(os.time() / 60)
-    -- 断网也要让过期流量移出 24 小时窗口。
-    if not row and not s.row and minute == s.minute then return end
-    local same = row and s.row and row.id == s.row.id and row.ip == s.row.ip
-    local up, down, tx, rx = 0, 0, 0, 0
-    local dt
-    -- 首次、重连、切网和计数回退只建基线，不补算未观测时段。
-    if same and row.at > s.row.at and row.sent >= s.row.sent and row.received >= s.row.received then
-        dt = row.at - s.row.at
-        tx, rx = row.sent - s.row.sent, row.received - s.row.received
-        up, down = tx / dt, rx / dt
+local function read(s, reset)
+    local route = network.sample() or false
+    local row, detail, tx, rx, dt
+    local previous = not reset and s
+    if #selected == 0 then
+        row, detail = route, false
+        tx, rx, dt = meter.delta(previous and previous.row, row)
+    else
+        row, detail, tx, rx, dt = meter.combine(selected, adapters.read(selected), previous and previous.detail)
     end
+    local now = os.time()
+    local minute = math.floor(now / 60)
+    -- 断网也要让过期流量移出 24 小时窗口。
+    if not detail and not row and previous and not previous.row and minute == s.minute then return end
+    usage.record(now, detail, route, tx, rx)
+    local same = route and s and s.route and route.id == s.route.id and route.ip == s.route.ip
+    local up, down = dt and tx / dt or 0, dt and rx / dt or 0
     if not same then cancel() end
-    latest = {
-        row = row, wan = query(row, same and s.wan),
+    return {
+        row = row, detail = detail, route = route, wan = query(route, same and s.wan),
         up = up, down = down, traffic = network.traffic(tx, rx), minute = minute,
         uploads = history(dt and s.uploads, up), downloads = history(dt and s.downloads, down),
         durations = history(dt and s.durations, dt or 0),
     }
+end
+
+-- 点击一行即切换该卡。面板一直留在岛内，直到点「完成」、恢复自动或收起。
+function actions.open()
+    act:set { picker = picker.open(selected) }
+end
+actions.refresh = actions.open
+
+local function apply(cards, done)
+    local changed = not meter.same_selection(selected, cards)
+    selected = cards
+    saved = choice.save(cards)
+    if changed then
+        latest = read(latest or act.state, true)
+    end
+    latest = latest or {}
+    if done and saved then latest.picker = false end
+    publish()
+end
+function actions.toggle(card) apply(picker.toggle(selected, card), false) end
+function actions.automatic() apply({}, true) end
+function actions.done()
+    act:set { picker = false }
+end
+
+local function sample()
+    local value = read(latest or act.state)
+    if not value then return end
+    latest = value
     -- 精简态只有连接图标；紧凑态以屏幕上的单位和精度判重，展开后仍逐次更新趋势图。
     local shown = act.state
-    if expanded or (presentation and ((not row) ~= (not shown.row)
-        or presentation == "compact" and (rate_changed(up, shown.up) or rate_changed(down, shown.down)))) then
+    if expanded or (presentation and ((not value.row) ~= (not shown.row)
+        or presentation == "compact" and (rate_changed(value.up, shown.up) or rate_changed(value.down, shown.down)))) then
         publish()
     end
 end
@@ -423,8 +505,30 @@ island.preview(function(request)
             durations[i] = 1
         end
         uploads[30], downloads[30] = 680000, 8400000
+        -- 设置页预览只使用示例名称、地址和计数，预览不枚举本机接口。
+        local demo = { name = "以太网", ip = "192.0.2.18", link = 1000000000 }
+        local cards = selected
+        local detail
+        if #cards > 0 then
+            detail = { online = #cards, items = {} }
+            for i = 1, #cards do
+                detail.items[i] = {
+                    name = i == 1 and demo.name or "WLAN " .. (i - 1), status = "在线",
+                    ip = "192.0.2." .. (17 + i % 230), up = 680000 / #cards, down = 8400000 / #cards,
+                    link = demo.link, mean_up = 420000 / #cards, mean_down = 5500000 / #cards,
+                    traffic = { since = t.since, sent = t.sent / #cards, received = t.received / #cards,
+                        day_sent = t.day_sent / #cards, day_received = t.day_received / #cards, hours = t.hours,
+                        persistent = true },
+                    uploads = {}, downloads = {},
+                }
+                for j = 1, 30 do
+                    detail.items[i].uploads[j] = uploads[j] / #cards
+                    detail.items[i].downloads[j] = downloads[j] / #cards
+                end
+            end
+        end
         return { accent = color.accent, view = view({
-            row = { name = "以太网", ip = "192.0.2.18", link = 1000000000 },
+            row = demo, route = demo, detail = detail,
             wan = { ip = "203.0.113.42", country = "新加坡" },
             up = 680000, down = 8400000, traffic = t,
             uploads = uploads, downloads = downloads, durations = durations,
@@ -434,9 +538,7 @@ end)
 
 act = island.activity {
     id = "speed", channel = "speed", priority = 20, accent = color.accent, view = view,
-    state = { row = network.sample() or false, wan = {}, up = 0, down = 0, traffic = network.traffic(0, 0),
-              minute = math.floor(os.time() / 60),
-              uploads = history(nil, 0), downloads = history(nil, 0), durations = history(nil, 0) },
+    state = read(nil),
 }
 -- 即使暂时不可见也按秒计量，避免把隐藏期间的切网误算成流量。
 local tick = island.every(1000, sample)
@@ -445,8 +547,9 @@ island.on("presentation", function(id, mode)
     local was_expanded = expanded
     presentation, expanded = mode, mode == "expanded"
     if expanded or was_expanded then
-        local row = (latest or act.state).row
+        local row = (latest or act.state).route
         latest = latest or {}
+        latest.picker = false
         latest.wan = query(row)
         publish()
     elseif mode and latest then
@@ -458,4 +561,6 @@ island.on("unload", function()
     tick:cancel()
     cancel()
     network.traffic(0, 0, true)
+    usage.flush()
+    act:finish()
 end)
