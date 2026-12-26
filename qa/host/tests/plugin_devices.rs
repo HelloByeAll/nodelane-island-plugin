@@ -21,11 +21,11 @@ use island_core::{
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
     geometry::Viewport,
-    layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     prefs::SettingValue,
     scene::Anchor,
     stage::Input,
-    view::{Align, Color, Rect, Size, SymbolId, TextStyle, ViewKind},
+    view::{Align, CanvasOp, Color, Rect, Size, SymbolId, TextStyle, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -835,7 +835,8 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
     let joined = texts.join("|");
     assert_eq!(expanded.buttons().count(), 2);
     assert!(joined.contains("设备电量"), "{joined}");
-    assert!(joined.contains("共 2 台设备已连接"), "{joined}");
+    assert!(texts.iter().any(|t| t == "共 2 台设备"), "{joined}");
+    assert!(!joined.contains("已连接"), "{joined}");
     assert!(joined.contains("64%") && joined.contains("80%"), "{joined}");
     // 表头不重复最低设备的读数，每个设备只出现一个圆环和一次百分比。
     assert_eq!(
@@ -1324,20 +1325,13 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
         1920.,
         &Monospace,
     );
-    let pods_texts: Vec<String> = pods_exp
-        .primitives
-        .iter()
-        .filter_map(|p| match &p.paint {
-            Paint::Text(run) => Some(run.text.content.to_string()),
-            _ => None,
-        })
-        .collect();
-    let pods_joined = pods_texts.join("|");
-    assert!(
-        pods_joined.contains("左 80% · 右 70% 充电 · 盒 90% 充电"),
-        "{pods_joined}"
+    check_part_readings(
+        &pods_exp,
+        "airpods-pro",
+        Some(70),
+        [Some(80), Some(70), Some(90)],
+        [false, true, true],
     );
-    assert!(pods_joined.contains("≈70%"), "{pods_joined}");
 
     let page = prefs::page(&session);
     let (items, _) = forms::collection(&page);
@@ -1353,6 +1347,207 @@ fn charging_approximate_parts_and_gamepad_render_and_suppress_low_battery_alerts
     let page = prefs::page(&session);
     let (items, _) = forms::collection(&page);
     assert!(items[0].subtitle.as_ref().unwrap().contains("盒 85% 充电"));
+}
+
+fn check_part_readings(
+    layout: &Layout,
+    id: &str,
+    total: Option<u8>,
+    expected: [Option<u8>; 3],
+    charging: [bool; 3],
+) {
+    let by_key = |key: &str| {
+        placed(layout, Slot::Bottom).find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
+    };
+    let tone = |level| match level {
+        None => Color::TEXT_SECONDARY,
+        Some(0..=15) => Color::SEMANTIC_DESTRUCTIVE,
+        Some(16..=25) => Color::SEMANTIC_WARNING,
+        _ => Color::SEMANTIC_POSITIVE,
+    };
+    assert!(by_key(&format!("battery:{id}")).is_none());
+    let status = by_key(&format!("row:kind:{id}")).unwrap();
+    assert!(matches!(&status.paint, Paint::Text(t) if t.text.content.as_ref() == "真无线耳机"));
+    let name = by_key(&format!("row:name:{id}")).unwrap();
+    assert!((name.rect.x - status.rect.x).abs() < 0.01);
+    let icon = by_key(&format!("icon:{id}")).unwrap().rect;
+    assert!(icon.right() <= name.rect.x);
+    let ring = by_key(&format!("ring:{id}"));
+    assert_eq!(ring.is_some(), total.is_some());
+    if let (Some(ring), Some(level)) = (ring, total) {
+        let Paint::Ring(r) = ring.paint else {
+            panic!("缺少整机电量环")
+        };
+        assert!((r.value - f32::from(level) / 100.).abs() < 1e-6);
+        assert_eq!(r.color, Some(tone(total)));
+        assert!(ring.rect.right() <= name.rect.x);
+        assert!((ring.rect.center().0 - icon.center().0).abs() < 0.01);
+        assert!((ring.rect.center().1 - icon.center().1).abs() < 0.01);
+    }
+
+    let mut right = name.rect.right().max(status.rect.right());
+    for (i, part) in ["left", "right", "case"].into_iter().enumerate() {
+        let get = |kind| by_key(&format!("part:{kind}:{part}:{id}"));
+        let value = get("value").unwrap();
+        let Paint::Text(run) = &value.paint else {
+            panic!("缺少 {part} 电量读数")
+        };
+        let level = expected[i];
+        assert_eq!(
+            run.text.content.as_ref(),
+            level.map_or_else(|| "--".to_owned(), |n| format!("{n}%"))
+        );
+        assert_eq!(run.text.color, Some(tone(level)));
+        let label = get("label").unwrap();
+        match &label.paint {
+            Paint::Text(t) if part != "case" => assert_eq!(t.text.content.as_ref(), ["L", "R"][i]),
+            Paint::Canvas(c) if part == "case" => assert!(!c.ops.is_empty()),
+            _ => panic!("缺少 {part} 标识"),
+        }
+        assert!(value.rect.bottom() <= label.rect.y);
+        let divider = get("divider");
+        assert_eq!(divider.is_some(), i > 0);
+        if let Some(d) = divider {
+            assert!(matches!(&d.paint, Paint::Canvas(c) if !c.ops.is_empty()));
+            assert!(d.rect.height > d.rect.width && d.rect.x >= right);
+            assert!((d.rect.center().1 - icon.center().1).abs() < 0.01);
+            right = d.rect.right();
+        }
+        assert!(
+            value.rect.x >= right && label.rect.x >= right,
+            "读数列重叠 {part}"
+        );
+        let bolt = get("bolt");
+        assert_eq!(bolt.is_some(), charging[i]);
+        let label_end = if let Some(bolt) = bolt {
+            assert!(matches!(&bolt.paint, Paint::Canvas(c) if !c.ops.is_empty()
+                && !c.ops.iter().any(|op| matches!(op, CanvasOp::Rect { .. }))));
+            assert!(bolt.rect.x >= label.rect.right() && bolt.rect.y >= value.rect.bottom());
+            bolt.rect.right()
+        } else {
+            label.rect.right()
+        };
+        assert!(((label.rect.x + label_end) / 2. - value.rect.center().0).abs() < 0.01);
+        right = label_end.max(value.rect.right());
+    }
+}
+
+fn check_device_icon(layout: &Layout, id: &str, symbol: Option<&str>) {
+    let key = NodeId::Stable(Identity::Key(format!("icon:{id}").as_str().into()));
+    let icon = layout
+        .primitives
+        .iter()
+        .find(|p| p.id == key)
+        .unwrap_or_else(|| panic!("缺少设备图标 {id}"));
+    assert!(icon.rect.width > 0. && icon.rect.height > 0.);
+    match (&icon.paint, symbol) {
+        (Paint::Symbol(s), Some(name)) => assert_eq!(Some(s.id), SymbolId::parse(name)),
+        (Paint::Canvas(c), None) => assert!(c.ops.len() >= 2 && c.scroll.is_none()),
+        _ => panic!("设备 {id} 图标错误：{:?}", icon.paint),
+    }
+}
+
+#[test]
+fn earbud_connection_alerts_recognize_the_model_before_battery_data_arrives() {
+    let devices = Devices::new(Startup::Ready);
+    for change in [Connected, Disconnected] {
+        let online = matches!(change, Connected);
+        devices.changed(&format!(
+            "local t = row('clip', {online}, 'headphones'); t.name = 'HUAWEI FreeClip 2'; \
+             s.events = {{t}}; s.rows = {online} and {{t}} or {{}}"
+        ));
+        let commands = devices.settled();
+        let (compact, expanded) = layouts(alert(&commands, "clip", change));
+        for (layout, slot) in [(&compact, Slot::CompactLeading), (&expanded, Slot::Leading)] {
+            let icon = placed(layout, slot)
+                .find(|p| p.id == NodeId::Stable(Identity::Key("icon".into())))
+                .expect("耳塞图标应在两种呈现之间迁移");
+            assert!(matches!(&icon.paint, Paint::Canvas(c) if c.ops.len() >= 2));
+        }
+        check_text(
+            &compact,
+            Slot::CompactTrailing,
+            if online { "已连接" } else { "已断开" },
+            TextStyle::Label,
+            if online {
+                Color::SEMANTIC_POSITIVE
+            } else {
+                Color::TEXT_TERTIARY
+            },
+        );
+    }
+}
+
+#[test]
+fn earbuds_and_headsets_keep_distinct_icons_in_the_same_panel() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    for (buds, other, kind, symbol) in [
+        ("AirPods Pro", "AirPods Max", "headphones", "Headphones"),
+        (
+            "Galaxy Buds",
+            "HUAWEI FreeBuds Studio",
+            "headphones",
+            "Headphones",
+        ),
+        ("真无线耳机", "WH-1000XM5", "headphones", "Headphones"),
+        ("自定义名称", "蓝牙设备", "bluetooth", "Bluetooth"),
+    ] {
+        devices.data(&format!(
+            r#"s.rows = {{
+                {{ id="buds", name="{buds}", kind="headphones", connected=true, battery=60 }},
+                {{ id="other", name="{other}", kind="{kind}", connected=true, battery=80 }}
+            }}
+            if s.rows[1].name == "自定义名称" then
+                s.rows[1].battery=nil
+                s.rows[1].parts={{case={{battery=85}}}}
+            elseif s.rows[1].name == "AirPods Pro" then
+                s.rows[1].parts={{left={{battery=75}},right={{battery=60}}}}
+            end"#
+        ));
+        let commands = devices.battery_received();
+        let [HostCommand::Upsert(snapshot)] = &commands[..] else {
+            panic!("设备快照缺失 {commands:?}")
+        };
+        let views = &snapshot.views;
+        let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
+        let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+        for layout in [&compact, &expanded] {
+            check_device_icon(layout, "buds", None);
+            check_device_icon(layout, "other", Some(symbol));
+        }
+        let rect = |key: &str| {
+            placed(&expanded, Slot::Bottom)
+                .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
+                .unwrap()
+                .rect
+        };
+        assert!((rect("row:name:buds").x - rect("row:name:other").x).abs() < 0.01);
+        assert!((rect("icon:buds").center().0 - rect("icon:other").center().0).abs() < 0.01);
+        if buds != "自定义名称" {
+            let (a, b) = (rect("ring:buds"), rect("ring:other"));
+            assert_eq!((a.x, a.width, a.height), (b.x, b.width, b.height));
+        }
+        let other_label = if kind == "headphones" {
+            "头戴式耳机"
+        } else {
+            "蓝牙设备"
+        };
+        for (id, label) in [("buds", "真无线耳机"), ("other", other_label)] {
+            let key = NodeId::Stable(Identity::Key(format!("row:kind:{id}").as_str().into()));
+            let subtitle = placed(&expanded, Slot::Bottom)
+                .find(|p| p.id == key)
+                .unwrap();
+            assert!(matches!(&subtitle.paint, Paint::Text(t) if t.text.content.as_ref() == label));
+        }
+        // 仅上报盒电量时，整机电量未知，极简态应优先展示有整机读数的设备。
+        let minimal = layout::minimal(views, None, &Monospace);
+        if buds == "自定义名称" {
+            check_device_icon(&minimal, "other", Some(symbol));
+        } else {
+            check_device_icon(&minimal, "buds", None);
+        }
+    }
 }
 
 #[test]
@@ -1371,7 +1566,7 @@ fn freeclip_parts_refresh_when_the_case_disappears_or_only_the_case_is_known() {
         battery=96, parts={left={battery=99},right={battery=96},case={battery=69}}
     }}"#,
     );
-    let check = |expected: &str, unknown_total: bool| {
+    let check = |expected: &str, total, levels, case_charging: bool| {
         let commands = devices.battery_received();
         let HostCommand::Upsert(snapshot) = commands.iter().find(|c| battery_command(c)).unwrap()
         else {
@@ -1379,19 +1574,39 @@ fn freeclip_parts_refresh_when_the_case_disappears_or_only_the_case_is_known() {
         };
         let views = &snapshot.views;
         let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
-        assert!(
-            expanded
-                .primitives
-                .iter()
-                .any(|p| matches!(&p.paint,Paint::Text(t) if t.text.content.as_ref()==expected)),
-            "{expected}"
-        );
+        if let Some(parts) = levels {
+            check_part_readings(
+                &expanded,
+                "clip",
+                total,
+                parts,
+                [false, false, case_charging],
+            );
+        } else {
+            check_text(
+                &expanded,
+                Slot::Bottom,
+                "真无线耳机",
+                TextStyle::Caption,
+                Color::TEXT_SECONDARY,
+            );
+            check_text(
+                &expanded,
+                Slot::Bottom,
+                &format!("{}%", total.unwrap()),
+                TextStyle::Kpi,
+                Color::SEMANTIC_POSITIVE,
+            );
+        }
         let page = prefs::page(&session);
         let (items, _) = forms::collection(&page);
         assert!(items[0].subtitle.as_ref().unwrap().contains(expected));
-        if unknown_total {
-            let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
-            symbol(&compact, Slot::CompactLeading, "Headphones");
+        let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
+        let minimal = layout::minimal(views, None, &Monospace);
+        for layout in [&compact, &minimal, &expanded] {
+            check_device_icon(layout, "clip", None);
+        }
+        if total.is_none() {
             assert!(
                 !compact
                     .primitives
@@ -1401,13 +1616,113 @@ fn freeclip_parts_refresh_when_the_case_disappears_or_only_the_case_is_known() {
         }
         assert!(alerts_only(commands).is_empty());
     };
-    check("左 99% · 右 96% · 盒 69%", false);
+    check(
+        "左 99% · 右 96% · 盒 69%",
+        Some(96),
+        Some([Some(99), Some(96), Some(69)]),
+        false,
+    );
     devices.data("s.rows[1].parts.case=nil");
-    check("左 99% · 右 96%", false);
+    check(
+        "左 99% · 右 96%",
+        Some(96),
+        Some([Some(99), Some(96), None]),
+        false,
+    );
     devices.data("s.rows[1].battery=nil; s.rows[1].parts={case={battery=8,charging=true}}");
-    check("盒 8% 充电", true);
+    check("盒 8% 充电", None, Some([None, None, Some(8)]), true);
     devices.data("s.rows[1].battery=86; s.rows[1].parts=nil");
-    check("耳机", false);
+    check("真无线耳机", Some(86), None, false);
+}
+
+#[test]
+fn earbud_columns_distinguish_zero_from_missing_even_in_dense_rows() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    devices.data(
+        r#"s.rows = {{
+        id="clip", name="HUAWEI FreeClip 2", kind="headphones", connected=true,
+        battery=95, parts={left={battery=95},case={battery=66}}
+    }}"#,
+    );
+    for count in 1..=5 {
+        if count > 1 {
+            devices.data(&format!(
+                r#"
+                s.rows[1].parts.right={{battery=0, charging=true}}
+                s.rows[1].charging=true
+                s.rows[1].parts.case={{battery=18, charging=true}}
+                s.rows[1].name=string.rep("HUAWEI FreeClip 2 ",4)
+                s.rows[{count}]=row("other{count}",true,"mouse")
+                s.rows[{count}].battery=100"#
+            ));
+        }
+        let commands = devices.battery_received();
+        let [HostCommand::Upsert(snapshot)] = &commands[..] else {
+            panic!("设备快照缺失 {commands:?}")
+        };
+        let views = &snapshot.views;
+        let levels = if count == 1 {
+            [Some(95), None, Some(66)]
+        } else {
+            [Some(95), Some(0), Some(18)]
+        };
+        for width in [1920., 320.] {
+            let layout = layout::expanded(views, views.expanded.size, width, &Monospace);
+            check_part_readings(
+                &layout,
+                if count > 4 { "page:clip" } else { "clip" },
+                Some(95),
+                levels,
+                [false, count > 1, count > 1],
+            );
+            // 分体列只显示在展开卡片内，顶部和侧边不能残留总环、读数或充电徽标。
+            let anchor =
+                layout::compact(views, 320., CompactKind::Single, Some(&layout), &Monospace);
+            assert!(
+                !anchor.has_elements(),
+                "展开后残留总览 {count}: {:?}",
+                anchor.primitives
+            );
+            assert!(!layout::minimal(views, Some(&layout), &Monospace).has_elements());
+            if count == 1 {
+                assert_eq!(
+                    placed(&layout, Slot::Bottom)
+                        .filter(|p| matches!(p.paint, Paint::Ring(_)))
+                        .count(),
+                    1
+                );
+            }
+        }
+        let compact = layout::compact(views, 320., CompactKind::Single, None, &Monospace);
+        check_text(
+            &compact,
+            Slot::CompactLeading,
+            "95%",
+            TextStyle::Label,
+            Color::SEMANTIC_POSITIVE,
+        );
+    }
+    // 设备只报告整体在充电时，不可凭空为某一侧添加充电状态。
+    devices.data(
+        "s.rows={s.rows[1]}; s.rows[1].parts.right.charging=nil; s.rows[1].parts.case.charging=nil",
+    );
+    let commands = devices.battery_received();
+    let [HostCommand::Upsert(snapshot)] = &commands[..] else {
+        panic!("缺少充电状态更新")
+    };
+    let views = &snapshot.views;
+    let layout = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+    check_part_readings(
+        &layout,
+        "clip",
+        Some(95),
+        [Some(95), Some(0), Some(18)],
+        [false; 3],
+    );
+    assert!(placed(&layout, Slot::Bottom).any(|p| p.id
+        == NodeId::Stable(Identity::Key("bolt:clip".into()))
+        && matches!(p.paint, Paint::Canvas(_))));
 }
 
 #[test]
