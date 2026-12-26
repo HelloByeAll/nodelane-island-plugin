@@ -310,6 +310,18 @@ mod tests {
     }
 
     #[test]
+    fn flydigi_receivers_are_gamepads_even_with_a_keyboard_interface() {
+        for pid in [0x2401, 0x2414, 0x2501, 0x2502, 0x2601] {
+            let (name, kind) =
+                identify_receiver(0x37D7, pid, || None, || false, || Some(Kind::Keyboard)).unwrap();
+            assert_eq!(kind, Kind::Gamepad);
+            if pid == 0x2502 {
+                assert_eq!(name, "飞智八爪鱼 6 系列手柄");
+            }
+        }
+    }
+
+    #[test]
     fn gamesir_receiver_takes_priority_over_composite_keyboard_and_mouse() {
         let (_, kind) = identify_receiver(
             0x3537,

@@ -278,6 +278,8 @@ fn probe_usb_receiver(
     let mut readings = providers::query_receiver(&receiver, activity, batch).unwrap_or_default();
     readings.retain(|r| r.battery.is_none_or(|b| b <= 100));
     if readings.is_empty()
+        // 八爪鱼 6 的电量只认已校验的 GET_INFO，不能把游戏输入接口当作电池。
+        && (vid, pid) != (0x37D7, 0x2502)
         && let Some(std_reading) = read_standard_from_collections(&receiver.collections, batch)
     {
         readings.push(std_reading);
@@ -482,7 +484,10 @@ impl Cache {
                     entry.fallback_kind = fallback_kind;
                     entry.next_try = Instant::now() + MIN_INTERVAL;
                 } else {
-                    // Keep last known charge while sleeping until physical unplug, with backoff.
+                    // 八爪鱼 6 接收器在手柄休眠后仍在，避免把上次的电量当成当前读数。
+                    if (vid, pid) == (0x37D7, 0x2502) {
+                        entry.readings.clear();
+                    }
                     entry.next_try = Instant::now() + RETRY_AFTER;
                 }
             }

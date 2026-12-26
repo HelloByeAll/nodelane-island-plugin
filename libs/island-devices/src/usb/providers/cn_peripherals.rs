@@ -153,7 +153,9 @@ pub(crate) fn query(
         (0x374A, 0xA329) => query_valkyrie_vk_m5_pro(receiver, batch),
         // 飞智新旧协议；Xbox 兼容 ID 不能单独用来判定品牌。
         (0x04B4, 0x2412) => query_flydigi_v1(receiver, batch),
-        (0x37D7, 0x2401 | 0x2414 | 0x2601) | (0x045E, 0x028E) => query_flydigi_v2(receiver, batch),
+        (0x37D7, 0x2401 | 0x2414 | 0x2502 | 0x2601) | (0x045E, 0x028E) => {
+            query_flydigi_v2(receiver, batch)
+        }
         (0x37D7, 0x2501) => query_flydigi_apex(receiver, batch),
         // Lofree Hyzen
         (0x388D, 0x0025) => query_lofree_hyzen(receiver, batch),
@@ -2772,52 +2774,43 @@ fn parse_flydigi_v2(frame: &[u8]) -> Option<UsbReading> {
 }
 
 fn query_flydigi_v2(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReading> {
-    for col in &receiver.collections {
-        if (col.vid, col.pid) != (receiver.vid, receiver.pid)
-            || col.usage_page != 0xFFA0
-            || col.usage > 1
-            || col.input_len < 17
-            || col.output_len < 6
-        {
-            continue;
-        }
-        // 045E:028E 也用于真正的 Xbox 手柄，只有明确标为飞智的厂商接口才可查询。
-        if receiver.vid == 0x045E
-            && !receiver.product_lower().contains("flydigi")
-            && !col.product_lower().contains("flydigi")
-            && !col.manufacturer.to_ascii_lowercase().contains("flydigi")
-        {
-            continue;
-        }
-        let Some(mut handle) = col.open_read_write() else {
-            continue;
-        };
-        if !drain_bounded(&mut handle, batch, 40) {
-            return None;
-        }
-        let reports = if col.supports_output(3) && !col.supports_output(0) {
-            [3, 0]
-        } else {
-            [0, 3]
-        };
-        let arch = [reports[0], 0x5A, 0xA5, 7, 0, 0];
-        let _ = handle.write(batch, &arch, Duration::from_millis(200));
-        for id in reports {
-            let req = [id, 0x5A, 0xA5, 1, 2, 0];
-            if !handle.write(batch, &req, Duration::from_millis(200)) {
-                continue;
-            }
-            for _ in 0..20 {
-                let Some(frame) = handle.read_hidapi(batch, 32, Duration::from_millis(25)) else {
-                    continue;
-                };
-                if let Some(reading) = parse_flydigi_v2(&frame) {
-                    return Some(reading);
-                }
-            }
-        }
+    // 同一手柄还暴露游戏输入和 FFEE 集合。先确认厂商集合唯一，再核对其描述符。
+    let col = unique_collection(receiver, |c| {
+        c.usage_page == 0xFFA0 && (c.usage == 1 || (receiver.pid != 0x2502 && c.usage == 0))
+    })?;
+    // 045E:028E 也用于真正的 Xbox 手柄，只有明确标为飞智的厂商接口才可查询。
+    if receiver.vid == 0x045E
+        && !receiver.product_lower().contains("flydigi")
+        && !col.product_lower().contains("flydigi")
+        && !col.manufacturer.to_ascii_lowercase().contains("flydigi")
+    {
+        return None;
     }
-    None
+    if receiver.vid == 0x37D7
+        && (receiver.pid == 0x2502 || (col.usage == 1 && col.supports_pair(0, 0)))
+    {
+        return query_flydigi_unnumbered(col, batch);
+    }
+    // 保留旧固件的有编号接口与 usage 0，但不要猜报告 ID，也无需发 07 查询代际。
+    if col.input_len < 17 || col.output_len < 6 {
+        return None;
+    }
+    let id = if col.supports_output(3) && (col.supports_input(4) || col.supports_input(3)) {
+        3
+    } else if col.supports_pair(0, 0) {
+        0
+    } else {
+        return None;
+    };
+    interrupt_query(
+        &mut col.open_read_write()?,
+        batch,
+        &[id, 0x5A, 0xA5, 1, 2, 0],
+        40,
+        20,
+        Duration::from_millis(500),
+        parse_flydigi_v2,
+    )
 }
 
 fn parse_flydigi_apex5_reply(reply: &[u8]) -> Option<(Option<u8>, bool)> {
@@ -2830,7 +2823,7 @@ fn parse_flydigi_apex5_reply(reply: &[u8]) -> Option<(Option<u8>, bool)> {
     }
     let charging = reply[12] >> 4;
     let tier = reply[12] & 0x0F;
-    if charging == 1 && tier <= 6 {
+    if charging == 1 {
         return Some((None, true));
     }
     if charging == 0 && tier <= 5 {
@@ -2862,6 +2855,100 @@ fn query_flydigi_apex(receiver: &UsbReceiver, batch: &Batch) -> Option<UsbReadin
             parse_flydigi_v2(reply)
         },
     )
+}
+
+fn parse_flydigi_apex6(frame: &[u8]) -> Option<UsbReading> {
+    // 仅接受单包 GET_INFO。校验覆盖命令到最后一个数据字节，排除回显及截断包。
+    if frame.len() != 32
+        || !frame.starts_with(&[0x5A, 0xA5, 1, 1, 0])
+        || !matches!(frame[5], 0x95 | 0x96 | 0x98 | 0x99)
+        || !matches!(frame[6], 0 | 1) // USB 直连或接收器
+        || sum_u8(&frame[2..31]) != frame[31]
+    {
+        return None;
+    }
+    let tier = frame[11] & 0x0F;
+    let (battery, charging) = match (frame[11] >> 4, tier) {
+        // 尚未上报档位时不触发低电告警；满电是独立状态，不能把坏档位钳到 100%。
+        (1, 0) => (None, true),
+        (state @ 0..=1, 1..=10) => (Some(tier * 10), state == 1),
+        (2, 0..=10) => (Some(100), false),
+        _ => return None,
+    };
+    Some(flydigi_reading("飞智八爪鱼 6 系列手柄", battery, charging))
+}
+
+fn parse_flydigi_unnumbered(pid: u16, frame: &[u8]) -> Option<UsbReading> {
+    // 八爪鱼 6 必须独立校验，绝不能把无效包交给旧的五档解析器。
+    if pid == 0x2502 {
+        return parse_flydigi_apex6(frame);
+    }
+    if let Some(reading) = parse_flydigi_v2(frame) {
+        return Some(reading);
+    }
+    // 部分黑武士、冰原狼省略型号。只对专有 PID、首包及空型号兜底。
+    let name = match pid {
+        0x2401 => "飞智黑武士 4/5 Pro",
+        0x2414 | 0x2601 => "飞智冰原狼 4",
+        _ => return None,
+    };
+    if !matches!(frame, [0x5A, 0xA5, 1, 0 | 1, 0, 0, ..]) {
+        return None;
+    }
+    let power = *frame.get(11)?;
+    match (power >> 4, power & 15) {
+        (state @ 0..=1, tier @ 1..=5) => Some(flydigi_reading(name, Some(tier * 20), state == 1)),
+        (2, 0..=5) => Some(UsbReading::named(name, Kind::Gamepad, 100, Some(false))),
+        _ => None,
+    }
+}
+
+fn flydigi_info_requests(pid: u16, input: usize, output: usize) -> Option<[&'static [u8]; 2]> {
+    // GPA6 的校验在帧尾，早期协议紧跟长度字段，另有省略校验的旧接收器。
+    const INFO: [u8; 6] = [0, 0x5A, 0xA5, 1, 2, 3];
+    const GPA6: [u8; 33] = {
+        let mut data = [0; 33];
+        data.split_at_mut(5).0.copy_from_slice(INFO.split_at(5).0);
+        data[32] = 3;
+        data
+    };
+    // Windows 的报告长度含首字节 00，写入时其余字节按实际输出长度补零。
+    match (pid, input, output) {
+        (0x2502, 33, 33) => Some([&GPA6, &INFO]),
+        (0x2401 | 0x2414 | 0x2601, 32..=65, 32..=65) => Some([&INFO, &INFO[..5]]),
+        _ => None,
+    }
+}
+
+fn query_flydigi_unnumbered(col: &Collection, batch: &Batch) -> Option<UsbReading> {
+    let requests = flydigi_info_requests(col.pid, col.input_len, col.output_len)?;
+    if !col.supports_pair(0, 0)
+        || (1..=u8::MAX).any(|id| col.supports_input(id) || col.supports_output(id))
+    {
+        return None;
+    }
+    let mut handle = col.open_read_write()?;
+    for request in requests {
+        if !handle.flush_queue() || !handle.write(batch, request, Duration::from_millis(200)) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(350);
+        for _ in 0..20 {
+            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let Some(report) = handle.read_raw(batch, wait) else {
+                break;
+            };
+            if report.len() == col.input_len
+                && let Some(data) = report.strip_prefix(&[0])
+                && let Some(reading) = parse_flydigi_unnumbered(col.pid, data)
+            {
+                return Some(reading);
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -4024,6 +4111,108 @@ mod tests {
             assert_eq!((reading.battery, reading.charging), (Some(80), Some(false)));
         }
         assert!(parse_flydigi_v2(&hex_padded("5A A5 07 01 00 84 01 00 00 00 00 04", 32)).is_none());
+    }
+
+    #[test]
+    fn flydigi_get_info_matches_windows_report_lengths() {
+        let [gpa6, compact] = flydigi_info_requests(0x2502, 33, 33).unwrap();
+        assert_eq!(compact, [0, 0x5A, 0xA5, 1, 2, 3]);
+        assert_eq!(gpa6.len(), 33);
+        assert_eq!(&gpa6[..5], &compact[..5]);
+        assert_eq!(&gpa6[5..32], &[0; 27]);
+        assert_eq!(gpa6[32], sum_u8(&gpa6[3..32]));
+        for len in [0, 31, 32, 34, 65, 66] {
+            assert!(flydigi_info_requests(0x2502, len, 33).is_none());
+            assert!(flydigi_info_requests(0x2502, 33, len).is_none());
+        }
+        assert!(flydigi_info_requests(0x2501, 32, 32).is_none());
+        assert_eq!(
+            flydigi_info_requests(0x2401, 32, 65),
+            Some([compact, &compact[..5]])
+        );
+    }
+
+    #[test]
+    fn apex6_checks_packet_and_decodes_ten_steps_over_usb_and_receiver() {
+        // openflydigi 的 9.0.6.8 实机回包：接收器上报 100%，有线充电时为 70%。
+        let mut frame = hex_padded(
+            "5A A5 01 01 00 96 01 00 00 00 00 0A 45 01 00 90 68 05 09 01 09 00 00 01 42 00 00 10 63 9F 00 4E",
+            32,
+        );
+        let wired = hex_padded(
+            "5A A5 01 01 00 96 00 00 00 00 00 17 45 01 00 90 68 00 00 01 09 00 00 01 42 00 00 10 63 9F 00 4C",
+            32,
+        );
+        let name = "飞智八爪鱼 6 系列手柄";
+        assert_eq!(
+            parse_flydigi_apex6(&frame),
+            Some(UsbReading::named(name, Kind::Gamepad, 100, Some(false)).with_approximate(true))
+        );
+        assert_eq!(
+            parse_flydigi_apex6(&wired),
+            Some(flydigi_reading(name, Some(70), true))
+        );
+        assert!(parse_flydigi_apex6(&frame[..31]).is_none());
+        frame[31] ^= 1;
+        assert!(parse_flydigi_apex6(&frame).is_none());
+        let decode = |index, value| {
+            let mut data = frame.clone();
+            data[index] = value;
+            data[31] = sum_u8(&data[2..31]);
+            parse_flydigi_apex6(&data)
+        };
+        for tier in 1..=10 {
+            assert_eq!(decode(11, tier).unwrap().battery, Some(tier * 10));
+            assert_eq!(
+                decode(11, 0x10 | tier),
+                Some(flydigi_reading(name, Some(tier * 10), true))
+            );
+        }
+        for model in [0x95, 0x96, 0x98, 0x99] {
+            assert!(decode(5, model).is_some());
+        }
+        assert_eq!(decode(11, 0x10), Some(flydigi_reading(name, None, true)));
+        assert_eq!(
+            decode(11, 0x20),
+            Some(flydigi_reading(name, Some(100), false))
+        );
+        for (index, invalid) in [
+            (2, 7),
+            (3, 2),
+            (4, 1),
+            (5, 0),
+            (5, 0x80),
+            (6, 0xFF),
+            (11, 0),
+            (11, 11),
+            (11, 0x2B),
+            (11, 0x31),
+        ] {
+            assert!(decode(index, invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn flydigi_missing_model_only_falls_back_on_the_matching_receiver() {
+        let mut frame = hex_padded("5A A5 01 00 00 00 00 00 00 00 00 04", 32);
+        for pid in [0x2401, 0x2414, 0x2601] {
+            assert_eq!(
+                parse_flydigi_unnumbered(pid, &frame).unwrap().battery,
+                Some(80)
+            );
+        }
+        for pid in [0x2501, 0x2502, 0x028E] {
+            assert!(parse_flydigi_unnumbered(pid, &frame).is_none());
+        }
+        frame[11] = 0x20;
+        let full = parse_flydigi_unnumbered(0x2401, &frame).unwrap();
+        assert_eq!((full.battery, full.charging), (Some(100), Some(false)));
+        for invalid in [0, 6, 0x2F, 0x30] {
+            frame[11] = invalid;
+            assert!(parse_flydigi_unnumbered(0x2401, &frame).is_none());
+        }
+        let charging = hex_padded("04 5A A5 01 01 00 80 02 00 00 00 00 1F", 32);
+        assert_eq!(parse_flydigi_apex5_reply(&charging), Some((None, true)));
     }
 
     #[test]
