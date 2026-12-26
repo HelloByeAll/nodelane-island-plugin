@@ -343,17 +343,16 @@ impl Monitor {
             if GetForegroundWindow() != hwnd && !window_responds(hwnd) {
                 return false;
             }
-            if GetForegroundWindow() == hwnd {
-                return true;
-            }
-            // 岛的点击不获取焦点。系统拒绝首次置前时，仅在原前台未切换的情况下补试一次。
-            if previous.is_invalid()
-                || !window_responds(previous)
-                || self.cancelled()
-                || GetForegroundWindow() != previous
-                || window_pid(hwnd) != self.main_pid
-            {
+            // 检查原前台响应期间也可能完成异步激活。只有原前台仍在且可响应时才补试。
+            let activation =
+                check_activation(hwnd, previous, || GetForegroundWindow(), window_responds);
+            if self.cancelled() || window_pid(hwnd) != self.main_pid {
                 return false;
+            }
+            match activation {
+                Activation::Reached => return true,
+                Activation::Stop => return false,
+                Activation::Retry => {}
             }
             let worker = GetCurrentThreadId();
             let foreground = GetWindowThreadProcessId(previous, None);
@@ -364,7 +363,9 @@ impl Monitor {
                 return false;
             }
             // 只在提升窗口层级期间共享前台输入队列，等待确认和 UIA 操作前必须解绑。
-            let _ = BringWindowToTop(hwnd);
+            if GetForegroundWindow() == previous {
+                let _ = BringWindowToTop(hwnd);
+            }
             let _ = AttachThreadInput(worker, foreground, false);
             GetForegroundWindow() == hwnd
                 || (window_responds(hwnd) && GetForegroundWindow() == hwnd)
@@ -567,6 +568,35 @@ impl Monitor {
             }
             sleep(Duration::from_millis(60));
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Activation {
+    Reached,
+    Retry,
+    Stop,
+}
+
+fn check_activation(
+    target: HWND,
+    previous: HWND,
+    mut foreground: impl FnMut() -> HWND,
+    responds: impl FnOnce(HWND) -> bool,
+) -> Activation {
+    let mut current = foreground();
+    if current == previous && !previous.is_invalid() {
+        let responsive = responds(previous);
+        current = foreground();
+        if responsive && current == previous {
+            return Activation::Retry;
+        }
+    }
+    if current == target {
+        Activation::Reached
+    } else {
+        // 前台已切到第三个窗口或无法确认，不能抢回输入焦点。
+        Activation::Stop
     }
 }
 
@@ -1103,6 +1133,35 @@ mod tests {
         },
         core::w,
     };
+
+    #[test]
+    fn activation_rechecks_the_foreground_after_probing_the_previous_window() {
+        // 仅模拟窗口句柄的比较，不能传给系统 API。
+        let [previous, target, other] = [1usize, 2, 3].map(|id| HWND(id as _));
+        let check = |after, responsive| {
+            let foreground = std::cell::Cell::new(previous);
+            check_activation(
+                target,
+                previous,
+                || foreground.get(),
+                |h| {
+                    assert_eq!(h, previous);
+                    foreground.set(after);
+                    responsive
+                },
+            )
+        };
+        assert_eq!(check(target, true), Activation::Reached);
+        assert_eq!(check(target, false), Activation::Reached);
+        assert_eq!(check(previous, true), Activation::Retry);
+        assert_eq!(check(previous, false), Activation::Stop);
+        assert_eq!(check(other, true), Activation::Stop);
+        assert_eq!(check(HWND::default(), true), Activation::Stop);
+        assert_eq!(
+            check_activation(target, previous, || other, |_| unreachable!()),
+            Activation::Stop
+        );
+    }
 
     fn encode_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
