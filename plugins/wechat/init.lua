@@ -3,7 +3,7 @@
 @id          wechat
 @name        微信消息
 @description 通过 UI Automation 读取微信 4.x 会话未读消息，分类提醒并支持点按直达或唤醒微信
-@version     0.1.23
+@version     0.1.24
 @author      NodeLane
 @api         1
 @min_host    0.4.2
