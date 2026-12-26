@@ -3,7 +3,7 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.5.3
+@version     0.5.4
 @author      NodeLane
 @api         1
 @min_host    0.4.12
@@ -153,8 +153,8 @@ local kinds = {
 }
 
 local PART_KEYS = {
-  { "left",  "左" },
-  { "right", "右" },
+  { "left",  "左", "L" },
+  { "right", "右", "R" },
   { "case",  "盒" },
 }
 
@@ -175,6 +175,39 @@ local function normalize_parts(raw)
   return has_any and out or nil
 end
 
+-- 分体读数优先。连接提示或首次采样可能只有名称，不能把所有蓝牙耳机都当成耳塞。
+local function is_earbuds(dev, parts)
+  if parts then return true end
+  if dev.kind ~= "headphones" and dev.kind ~= "bluetooth" and dev.kind ~= "wireless" then return false end
+  local name = type(dev.name) == "string" and dev.name:lower() or ""
+  local model = name:gsub("[%s_%-]", "")
+  if model:find("airpodsmax") or model:find("freebudsstudio")
+      or model:find("头戴") or model:find("頭戴") then return false end
+  return (model:find("freeclip") or model:find("freearc") or model:find("airpods")
+    or model:find("buds") or model:find("openfit") or model:find("opendots")
+    or model:find("真无线") or model:find("真無線") or name:find("%f[%a]tws%f[%A]")
+    or name:find("%f[%a]wf[%s%-]?%d")) ~= nil
+end
+
+-- 两只耳塞的短柄朝内，最小的 12 DIP 图标也保留中间的间隙。
+local function earbud_icon(key, size, tint)
+  local u = size / 20
+  return ui.canvas(size, size, function(g)
+    local head = { corner = 4 * u, color = tint }
+    local stem = { corner = 1.25 * u, color = tint }
+    g:rect(0, 2 * u, 8 * u, 8 * u, head)
+    g:rect(5.5 * u, 6 * u, 2.5 * u, 12 * u, stem)
+    g:rect(12 * u, 2 * u, 8 * u, 8 * u, head)
+    g:rect(12 * u, 6 * u, 2.5 * u, 12 * u, stem)
+  end, { key = key })
+end
+
+local function device_icon(item, id, size, tint)
+  local key = "icon:" .. id
+  if item.earbuds then return earbud_icon(key, size, color.primary) end
+  return ui.symbol(item.symbol, { key = key, size = size, color = tint })
+end
+
 local function same_parts(a, b)
   if a == nil and b == nil then return true end
   if a == nil or b == nil then return false end
@@ -189,31 +222,21 @@ local function same_parts(a, b)
   return true
 end
 
-local function device_subtitle(item, plain)
-  local segs, charging = {}, false
+local function preference_subtitle(item)
+  local text = item.kind_label
+  if item.battery then
+    text = text .. " · " .. (item.approximate and "≈" or "") .. item.battery .. "%"
+  end
+  local parts, charging = {}, false
   for _, spec in ipairs(PART_KEYS) do
     local part = item.parts and item.parts[spec[1]]
     if part then
-      -- 单独给正在充电的部件着色，避免把充电盒状态当作整副耳机状态。
-      if #segs > 0 then segs[#segs + 1] = " · " end
-      local text = spec[2] .. " " .. part.battery .. "%" .. (part.charging and " 充电" or "")
-      segs[#segs + 1] = not plain and part.charging and { text = text, color = cfg.battery_color } or text
+      parts[#parts + 1] = spec[2] .. " " .. part.battery .. "%" .. (part.charging and " 充电" or "")
       charging = charging or part.charging
     end
   end
-  if plain then
-    local text = item.kind_label
-    if item.battery then
-      text = text .. " · " .. (item.approximate and "≈" or "") .. item.battery .. "%"
-    end
-    if #segs > 0 then text = text .. "（" .. table.concat(segs) .. "）" end
-    return text .. (item.charging and not charging and " · 充电中" or "")
-  end
-  if #segs == 0 then segs[1] = item.kind_label end
-  if item.charging and not charging then
-    segs[#segs + 1] = { text = " · 充电中", color = cfg.battery_color }
-  end
-  return segs
+  if #parts > 0 then text = text .. "（" .. table.concat(parts, " · ") .. "）" end
+  return text .. (item.charging and not charging and " · 充电中" or "")
 end
 
 local function base_device_id(id)
@@ -267,14 +290,38 @@ end
 local function compact_ring(item)
   local id = item.id
   if not item.battery then
-    if item.charging then return charging_only(id) end
+    if item.charging and not item.earbuds then return charging_only(id) end
     -- 只有充电盒读数时保留设备图标，不把盒电量当作耳机电量或充电状态。
-    return ui.symbol(item.symbol, { key = "icon:" .. id, size = 16, color = cfg.accent })
+    local icon = device_icon(item, id, 16, cfg.accent)
+    if item.charging then return ui.zstack { icon, bolt("bolt:" .. id, true) } end
+    return icon
   end
   local ring = battery_ring(item.battery, battery_tone(item.battery), 22, 3, "ring:" .. id,
-    ui.symbol(item.symbol, { key = "icon:" .. id, size = 12, color = cfg.accent }))
+    device_icon(item, id, 12, cfg.accent))
   if not item.charging then return ring end
   return ui.zstack { ring, bolt("bolt:" .. id, true) }
+end
+
+local function connection_alert(dev, spec)
+  if not is_earbuds(dev, normalize_parts(dev.parts)) then return p.alert(spec) end
+  -- p.alert 的 icon 只接收系统符号，耳塞在提示中也使用与电量卡片相同的图形。
+  local background = spec.background or spec.color
+  return {
+    compact = {
+      leading = ui.hstack { spacing = p.gap.inline, earbud_icon("icon", p.size.icon, spec.color),
+        ui.text(spec.title, { key = "title", color = color.primary, transition = "fade" }) },
+      trailing = spec.status,
+    },
+    expanded = {
+      size = spec.size, center = p.titles(spec.title, spec.subtitle), trailing = spec.trailing,
+      leading = ui.zstack {
+        ui.canvas(52, 52, function(g)
+          g:rect(0, 0, 52, 52, { corner = 14, color = background })
+        end, { opacity = spec.background and 1 or 0.2 }),
+        earbud_icon("icon", 24, spec.color),
+      },
+    },
+  }
 end
 
 local function connected_view(dev, kind)
@@ -292,19 +339,19 @@ local function connected_view(dev, kind)
     compact_trailing = ui.text("已连接", { color = color.positive })
     expanded_trailing = ui.symbol("Check", { size = 20, color = color.positive })
   end
-  return p.alert {
+  return connection_alert(dev, {
     size = "s", icon = kind.symbol or "Bluetooth", color = cfg.accent, compact_title = true,
     title = dev.name, subtitle = "已连接 · " .. kind.label .. (dev.charging == true and " · 充电中" or ""),
     status = compact_trailing, trailing = expanded_trailing,
-  }
+  })
 end
 
 local function disconnected_view(dev, kind)
-  return p.alert {
+  return connection_alert(dev, {
     size = "s", icon = kind.symbol or "Bluetooth", color = color.secondary, background = color.surface,
     title = dev.name, subtitle = kind.label .. "已断开连接", compact_title = true,
     status = ui.text("已断开", { color = color.tertiary }),
-  }
+  })
 end
 
 local function device_options()
@@ -326,12 +373,16 @@ local function battery_items(rows)
       local name = type(dev.name) == "string" and dev.name ~= "" and dev.name or info.label
       local id = tostring(dev.id or name)
       local opt = options[id] or {}
+      local earbuds = is_earbuds(dev, parts)
+      -- 偏好列表只支持系统符号，仅明确通过蓝牙连接的耳塞才显示蓝牙标识。
+      local symbol = earbuds and dev.bluetooth and "Bluetooth" or info.symbol
       list[#list + 1] = {
-        id = id, name = name, kind = dev.kind, symbol = info.symbol or "Bluetooth",
-        kind_label = info.label, battery = dev.battery,
+        id = id, name = name, kind = dev.kind, symbol = symbol,
+        kind_label = earbuds and "真无线耳机" or dev.kind == "headphones" and "头戴式耳机" or info.label,
+        battery = dev.battery,
         charging = type(dev.charging) == "boolean" and dev.charging or nil,
         approximate = dev.approximate == true,
-        parts = parts,
+        parts = parts, earbuds = earbuds,
         show = opt.show ~= false,
       }
     end
@@ -374,12 +425,9 @@ end
 
 local refresh_devices
 
-local function device_row(item, height, paged)
-  -- 单页让胶囊图元按设备 ID 迁入对应行；分页时固定顶栏接收迁移，页内副本另用 Key。
-  local id, level = (paged and "page:" or "") .. item.id, item.battery
+local function device_reading(item, id)
+  local level = item.battery
   local tone = battery_tone(level)
-  local side = math.min(height - 8, 44)
-  local icon = ui.symbol(item.symbol, { key = "icon:" .. id, size = side / 2, color = color.primary })
   local value = level and (item.approximate and "≈" or "") .. level .. "%"
   local reading = { spacing = 5, frame = { w = "fit" }, shrink = false }
   if item.charging then
@@ -396,19 +444,90 @@ local function device_row(item, height, paged)
     reading[#reading + 1] = ui.text(value, { key = "battery:" .. id, style = "kpi",
       color = tone, transition = "numeric" })
   end
+  return ui.hstack(reading)
+end
+
+local function part_readings(parts, id, height)
+  local column_width, divider = 38, math.min(32, height - 12)
+  local charging = false
+  -- 胶囊的总读数由整组接收，不能把总电量迁到某一只耳机或充电盒。
+  local columns = { key = "battery:" .. id, spacing = 3, frame = { w = "fit" }, shrink = false }
+  for i, spec in ipairs(PART_KEYS) do
+    local key = spec[1] .. ":" .. id
+    local part = parts[spec[1]]
+    local level = part and part.battery
+    if i > 1 then
+      columns[#columns + 1] = ui.canvas(1, divider, function(g)
+        g:rect(0, 0, 1, divider, { color = "#FFFFFF26" })
+      end, { key = "part:divider:" .. key })
+    end
+    local label
+    if spec[1] == "case" then
+      -- 盒盖与盒身之间留一条透明缝，随卡片底色变化。
+      label = ui.canvas(12, 10, function(g)
+        g:rect(0, 0, 12, 4, { corner = 2, color = color.secondary })
+        g:rect(0, 2, 12, 2, { color = color.secondary })
+        g:rect(0, 5, 12, 5, { corner = 2.5, color = color.secondary })
+        g:rect(0, 5, 12, 2.5, { color = color.secondary })
+      end, { key = "part:label:" .. key })
+    else
+      label = ui.text(spec[3], { key = "part:label:" .. key, style = "label", color = color.secondary })
+    end
+    if part and part.charging then
+      charging = true
+      label = ui.hstack { spacing = 2, frame = { w = "fit" }, label, bolt("part:bolt:" .. key) }
+    end
+    -- 固定三列和标签行高度，缺失读数与真实的 0% 分开处理。
+    columns[#columns + 1] = ui.vstack { spacing = height <= 40 and 0 or 1, frame = { w = column_width },
+      ui.text(level and level .. "%" or "--", { key = "part:value:" .. key,
+        style = "title", transition = "numeric", color = level and battery_tone(level) or color.secondary }),
+      ui.zstack { frame = { w = column_width, h = 16 }, label },
+    }
+  end
+  return ui.hstack(columns), charging
+end
+
+local function device_row(item, height, paged)
+  -- 单页让胶囊图元按设备 ID 迁入对应行；分页时固定顶栏接收迁移，页内副本另用 Key。
+  local id, level = (paged and "page:" or "") .. item.id, item.battery
+  local side = math.min(height - 8, 38)
+  -- 系统符号自带留白，实心耳塞占满画布，按可见轮廓对齐大小。
+  local icon = device_icon(item, id, side * (item.earbuds and 0.46 or 0.56), color.primary)
+  if level then
+    icon = battery_ring(level, battery_tone(level), side, 3, "ring:" .. id, icon)
+  else
+    icon = ui.zstack { frame = { w = side, h = side }, icon }
+  end
+  local subtitle, reading
+  local charging = not item.parts and item.charging
+  if item.parts then
+    local part_charging
+    reading, part_charging = part_readings(item.parts, id, height)
+    subtitle = ui.hstack { key = part_charging and "bolt:" .. id or nil, spacing = 5,
+      ui.text(item.kind_label, { key = "row:kind:" .. id, style = "caption", color = color.secondary }),
+      -- 只有整机上报充电时保留设备级提示，避免给未确认的部件加闪电。
+      item.charging and not part_charging and bolt("bolt:" .. id) or nil,
+    }
+  else
+    local label = { item.kind_label }
+    if charging then label[2] = { text = " · 充电中", color = cfg.battery_color } end
+    subtitle = ui.text(label, { key = "row:kind:" .. id, style = "caption", color = color.secondary,
+      scroll = { mode = "bounce", speed = 20, delay_ms = 1200 } })
+    reading = device_reading(item, id)
+  end
   return ui.zstack { key = "row:" .. id, frame = { w = "fill", h = height },
     ui.canvas(340, height, function(g)
-      g:rect(0, 0, 340, height, { corner = 13, color = item.charging and cfg.battery_color or color.primary })
-    end, { frame = { w = "fill", h = height }, opacity = item.charging and 0.11 or 0.08 }),
-    ui.hstack { spacing = 12, padding = { left = 10, right = 14 }, frame = { w = "fill" },
-      level and battery_ring(level, tone, side, 3, "ring:" .. id, icon) or icon,
+      g:rect(0, 0, 340, height, { corner = 13, color = charging and cfg.battery_color or color.primary })
+    end, { frame = { w = "fill", h = height }, opacity = charging and 0.11 or 0.08 }),
+    ui.hstack { spacing = 10, padding = { left = 10, right = item.parts and 10 or 14 },
+      frame = { w = "fill" },
+      icon,
       ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
         ui.text(item.name:gsub("[\r\n]+", " "), { key = "row:name:" .. id, style = "title", color = color.primary,
           frame = { w = "fill" }, scroll = { mode = "bounce", speed = 24, delay_ms = 1200 } }),
-        ui.text(device_subtitle(item), { key = "row:kind:" .. id, style = "caption", color = color.secondary,
-          scroll = { mode = "bounce", speed = 20, delay_ms = 1200 } }),
+        subtitle,
       },
-      ui.hstack(reading),
+      reading,
     },
   }
 end
@@ -474,7 +593,7 @@ local function battery_views(state)
       style = "caption", color = color.secondary })
   end
   compact.vertical = ui.vstack(vertical)
-  local center = ui.text("共 " .. #active .. " 台设备已连接", { key = "count", style = "label", color = color.secondary })
+  local center = ui.text("共 " .. #active .. " 台设备", { key = "count", style = "label", color = color.secondary })
   if #active > 4 then
     local summary = { spacing = 6, row[1], row[2] }
     for i = 3, shown do summary[#summary + 1] = rings[i] end
@@ -804,7 +923,7 @@ local function device_section(ctx)
     rows[#rows + 1] = prefs.entity_item {
       id = digest(item.id),
       title = item.name,
-      subtitle = device_subtitle(item, true),
+      subtitle = preference_subtitle(item),
       icon = item.symbol,
       enabled = item.show,
       on_toggle = function(value)

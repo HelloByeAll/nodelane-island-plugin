@@ -23,6 +23,8 @@ island.on("unload", function() watch:cancel() end)
 
 `battery` 为 0–100 的整数，未知时为 `nil`；已知充电状态时附带布尔字段 `charging`，由档位或电压曲线估算时附带 `approximate = true`，分体耳机（如 AirPods、ROG Cetra、Sony PULSE Explore）附带 `parts = { left?, right?, case? }`（每项含 `battery` 与可选 `charging`）。设备 `kind` 含 `headphones`、`speaker`、`microphone`、`phone`、`camera`、`bluetooth`、`mouse`、`keyboard`、`gamepad`、`wireless`。
 
+「显示与设备」在胶囊、展开卡片和连接提示中使用双耳塞图标表示真无线耳机。优先根据分体读数判断，只有总电量时按 FreeClip、AirPods 等常见名称识别。头戴式耳机和无法判断的普通耳机仍使用原图标。电量卡片和偏好页按图标类型标注「真无线耳机」或「头戴式耳机」，卡片顶栏只显示设备数量。展开后，左侧图标外的电量环显示设备总电量，总电量未知时只显示图标。分体耳机右侧按左耳（L）、右耳（R）、充电盒分三列显示电量，各列按自身电量显示预警和告警颜色。闪电标在正在充电的部件旁，仅有整机充电状态时标在设备类型旁。缺少读数时显示灰色 `--`，设备明确上报的 `0%` 仍按零电量显示。收起时沿用耳机总电量，偏好页保留分体文字明细。
+
 连接发现与电量采集覆盖蓝牙、音频端点、Xbox 无线适配器与 338+ 款已核实 2.4G USB 接收器：
 - **蓝牙与分体耳机**：优先合并 Windows PnP 节点属性 `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` 与 AEP 属性；支持 BLE GATT 电池服务（BAS 1.1 `0x180F`：`0x2A19` 电量与 `0x2BED` 充电状态）以及已配对 AirPods 的 Apple `0x004C` 连续互通被动广播（左耳、右耳、充电盒独立电量与充电标记）。
 - **华为真无线耳机**：对已连接且名称匹配的经典蓝牙耳机（如 HUAWEI FreeClip 2、FreeClip、FreeArc、FreeBuds Pro 2 等）通过标准串口服务短暂查询电量。按设备报告的顺序展示左耳、右耳、充电盒和各自的充电状态，不推断实际佩戴方向。总电量优先用耳机报告值，缺失时采用有读数的耳机中较低的电量。盒电量不参与耳机低电量提醒。仅返回总电量或通道被其他程序占用时可回退到系统读数。FreeBuds 5i 不启用此查询。
